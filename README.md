@@ -33,11 +33,21 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 
 这是官方 tsubasa 的服务端程序，不是 TsuXray 的。TsuXray 只是安卓客户端，连的就是这个服务端。一台能开 TUN 的 VPS 就行，容器机大概率不行。安全组放行 UDP + TCP 20000（UDP 为主，TCP 为兜底）。
 
+### 一键脚本（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
+```
+
+菜单式管理：安装/更新、查看状态与导入链接、换密码、换端口、重启、日志、卸载。安装时随机生成强密码（更新沿用旧密码/端口），装完直接打印 `tsubasa://` 导入链接，复制到 App 导入即可。systemd / Alpine 自动识别，服务带自动重启保活（systemd `Restart=always`，Alpine supervise-daemon 托管），并自动把自己装成快捷命令 `tsu`，以后敲 `tsu` 打开菜单。小内存机器自动加 swap 兜底、开 BBR。
+
+### 手动安装
+
 先去官方下 release（当前 v1.0.0-rc.2.5）：https://github.com/AFK-in-RL/tsubasa/releases
 
 解压把 `tsubasa-tun` 放到 `/usr/local/bin/`，密码改成自己的，App 里填同一个。然后按系统二选一：
 
-### systemd（Debian/Ubuntu 等）
+#### systemd（Debian/Ubuntu 等）
 
 ```bash
 cat > /etc/systemd/system/tsubasa.service <<'EOF'
@@ -54,7 +64,7 @@ EOF
 systemctl daemon-reload && systemctl enable --now tsubasa
 ```
 
-### Alpine（OpenRC）
+#### Alpine（OpenRC）
 
 ```bash
 apk add --no-cache iproute2 iptables
