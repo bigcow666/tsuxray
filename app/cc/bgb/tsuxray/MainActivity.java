@@ -859,9 +859,9 @@ public class MainActivity extends Activity {
         heartbeatSpinner = spinner(HEARTBEAT_MODES,
                 prefs.getInt("heartbeatMode", 0));
         coreCard.addView(heartbeatSpinner);
-        coreCard.addView(label("FEC 残余丢包目标 (默认 0.001 均衡, "
-                + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量)"));
-        fecTargetInput = input(prefs.getString("fecTarget", "0.001"), "0.001");
+        coreCard.addView(label("FEC 残余丢包目标 (默认 0.0005 强力, "
+                + "0.001 均衡, 0.0001 极致; 越小补越多、越费流量)"));
+        fecTargetInput = input(prefs.getString("fecTarget", "0.0005"), "0.0005");
         fecTargetInput.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         coreCard.addView(fecTargetInput);
@@ -2610,10 +2610,10 @@ public class MainActivity extends Activity {
                 && prefs.getBoolean("runtimeIntegrated", false);
     }
 
-    // FEC target: 用户可改数值, 默认 0.001 (均衡); 0.0005 强力,
+    // FEC target: 用户可改数值, 默认 0.0005 (强力); 0.001 均衡,
     // 0.0001 极致。非法/越界回退默认, 规范化去尾零。
     private String fecTargetText() {
-        return normalizeFecTarget(prefs.getString("fecTarget", "0.001"));
+        return normalizeFecTarget(prefs.getString("fecTarget", "0.0005"));
     }
 
     private static String normalizeFecTarget(String s) {
@@ -2622,11 +2622,11 @@ public class MainActivity extends Activity {
                     s == null ? "" : s.trim());
             if (v.signum() <= 0
                     || v.compareTo(new java.math.BigDecimal("0.1")) > 0) {
-                return "0.001";
+                return "0.0005";
             }
             return v.stripTrailingZeros().toPlainString();
         } catch (Exception e) {
-            return "0.001";
+            return "0.0005";
         }
     }
 
