@@ -39,7 +39,7 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 ```
 
-菜单式管理：安装/更新、查看状态与导入链接、换密码、换端口、重启、日志、卸载。安装时随机生成强密码（更新沿用旧密码/端口），装完直接打印 `tsubasa://` 导入链接，复制到 App 导入即可。systemd / Alpine 自动识别，服务带自动重启保活（systemd `Restart=always`，Alpine supervise-daemon 托管），并自动把自己装成快捷命令 `tsu`，以后敲 `tsu` 打开菜单。小内存机器自动加 swap 兜底、开 BBR。
+菜单式管理：安装/更新、查看状态与导入链接、换密码、换端口、重启、日志、卸载。安装时随机生成强密码（更新沿用旧密码/端口），装完直接打印 `tsubasa://` 导入链接，复制到 App 导入即可。systemd / Alpine 自动识别，服务带自动重启保活（systemd `Restart=always`，Alpine supervise-daemon 托管），并自动把自己装成快捷命令 `ts`，以后敲 `ts` 打开菜单。小内存机器自动加 swap 兜底、开 BBR。
 
 ### 手动安装
 

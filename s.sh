@@ -11,7 +11,7 @@ SWAPFILE=/swapfile-tsubasa
 PORT=20000
 PASSWORD=""
 MIGRATED=""
-SCRIPT_VERSION=3
+SCRIPT_VERSION=4
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -376,19 +376,21 @@ do_uninstall() {
         rm -f "$SWAPFILE"
         sed -i "\#$SWAPFILE#d" /etc/fstab 2>/dev/null
     fi
-    echo "已卸载（快捷命令 tsu 保留）"
+    echo "已卸载（快捷命令 ts 保留）"
 }
 
 install_shortcut() {
-    # 自更新拉不到时的兜底：把当前脚本装成 /usr/local/bin/tsu
-    if [ -f "$0" ] && [ "$0" != "/usr/local/bin/tsu" ]; then
-        cp "$0" /usr/local/bin/tsu 2>/dev/null && chmod +x /usr/local/bin/tsu
+    # 自更新拉不到时的兜底：把当前脚本装成 /usr/local/bin/ts
+    if [ -f "$0" ] && [ "$0" != "/usr/local/bin/ts" ]; then
+        cp "$0" /usr/local/bin/ts 2>/dev/null && chmod +x /usr/local/bin/ts
     fi
+    rm -f /usr/local/bin/tsu 2>/dev/null
 }
 
 self_update() {
-    # 打开菜单前拉最新版：有新版替换 tsu 快捷命令并 exec 新版；失败不影响菜单
-    [ -n "${TSU_SELF_UPDATED:-}" ] && return
+    # 打开菜单前拉最新版：有新版替换 ts 快捷命令并 exec 新版；失败不影响菜单
+    [ "$0" = "/usr/local/bin/ts" ] && rm -f /usr/local/bin/tsu 2>/dev/null
+    [ -n "${TSU_SELF_UPDATED:-}${TS_SELF_UPDATED:-}" ] && return
     command -v curl >/dev/null 2>&1 || { install_shortcut; return; }
     local tmp; tmp=$(mktemp) || { install_shortcut; return; }
     if ! curl -fsSL --connect-timeout 3 --max-time 5 "$SCRIPT_URL?$(date +%s)" -o "$tmp" 2>/dev/null \
@@ -404,14 +406,15 @@ self_update() {
     fi
     if [ -f "$0" ] && cmp -s "$0" "$tmp"; then
         # 当前已是最新，只同步快捷命令
-        cmp -s "$tmp" /usr/local/bin/tsu 2>/dev/null || install -m 755 "$tmp" /usr/local/bin/tsu 2>/dev/null
+        cmp -s "$tmp" /usr/local/bin/ts 2>/dev/null || install -m 755 "$tmp" /usr/local/bin/ts 2>/dev/null
+        rm -f /usr/local/bin/tsu 2>/dev/null
         rm -f "$tmp"; return
     fi
-    # 有新版（或 curl 管道首次运行，当前内容未知）：装为 tsu 并 exec 新版
-    if install -m 755 "$tmp" /usr/local/bin/tsu 2>/dev/null; then
+    # 有新版（或 curl 管道首次运行，当前内容未知）：装为 ts 并 exec 新版
+    if install -m 755 "$tmp" /usr/local/bin/ts 2>/dev/null; then
         rm -f "$tmp"
         echo "脚本已自更新到最新版"
-        TSU_SELF_UPDATED=1 exec /usr/local/bin/tsu "$@"
+        TSU_SELF_UPDATED=1 TS_SELF_UPDATED=1 exec /usr/local/bin/ts "$@"
     fi
     rm -f "$tmp"; install_shortcut
 }
