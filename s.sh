@@ -11,7 +11,7 @@ SWAPFILE=/swapfile-tsubasa
 PORT=20000
 PASSWORD=""
 MIGRATED=""
-SCRIPT_VERSION=2
+SCRIPT_VERSION=3
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -242,6 +242,22 @@ svc() { # svc start|stop|restart|status
     fi
 }
 
+tun_pid() { # 主进程 pid（busybox pgrep -x 查不到，改全命令行锚定匹配，排除 supervise-daemon 行）
+    local pid
+    pid=$(pgrep -f '^/usr/local/bin/tsubasa-tun -mode' 2>/dev/null | head -n1)
+    [ -z "$pid" ] && pid=$(pidof tsubasa-tun 2>/dev/null | awk '{print $1}')
+    echo "$pid"
+}
+
+svc_running() { # 优先问服务管理器，兜底查进程
+    if is_systemd; then
+        systemctl is-active --quiet tsubasa 2>/dev/null && return 0
+    elif is_alpine; then
+        rc-service tsubasa status >/dev/null 2>&1 && return 0
+    fi
+    [ -n "$(tun_pid)" ]
+}
+
 do_install() {
     load_conf
     local old_port="$PORT"
@@ -266,7 +282,7 @@ do_install() {
     svc restart
     sleep 2
     echo
-    if pgrep -x tsubasa-tun >/dev/null 2>&1; then
+    if svc_running; then
         echo "安装完成，服务运行中"
     else
         echo "服务未起来，看日志菜单 [6]"
@@ -290,7 +306,7 @@ do_status() {
         rc-service tsubasa status
     fi
     local pid
-    pid=$(pgrep -x tsubasa-tun | head -n1)
+    pid=$(tun_pid)
     if [ -n "$pid" ]; then
         echo "进程: pid=$pid 内存 $(awk '/VmRSS/{print int($2/1024)"MB"}' /proc/"$pid"/status 2>/dev/null)"
     else
@@ -328,7 +344,7 @@ do_restart() {
     installed || { echo "未安装，先选 [1]"; return; }
     svc restart
     sleep 1
-    pgrep -x tsubasa-tun >/dev/null 2>&1 && echo "已重启，运行中" || echo "重启后未运行，看日志 [6]"
+    svc_running && echo "已重启，运行中" || echo "重启后未运行，看日志 [6]"
 }
 
 do_log() {
