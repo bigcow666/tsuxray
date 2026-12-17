@@ -3,6 +3,7 @@ package cc.bgb.tsuxray;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -16,6 +17,10 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
+import android.view.Window;
+import android.view.WindowManager;
 import android.net.TrafficStats;
 import android.net.Uri;
 import android.net.VpnService;
@@ -47,7 +52,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.PopupMenu;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.Switch;
@@ -72,6 +77,7 @@ import java.net.URLDecoder;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -82,7 +88,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -91,6 +96,7 @@ public class MainActivity extends Activity {
     // 主题颜色变量, onCreate 时按日间/夜间模式赋值, 切换后 recreate 重绘。
     private static int BG, CARD, FIELD, TXT, SUB, ACCENT, GREEN;
     private static int TABBG, GOOD, BTNBG, SELROW, LOGTXT, LABEL2, HINT, BTNTXT2, SWITCHOFF, IDLEBTN;
+    private static int OUTLINE, DANGER, WARN, CHIPBG;
     private static boolean darkTheme = true;
     private static final String[] THEME_MODES = {"跟随系统", "浅色", "深色"};
 
@@ -100,25 +106,44 @@ public class MainActivity extends Activity {
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         darkTheme = mode == 2 || (mode == 0 && sysDark);
         if (darkTheme) {
-            BG = Color.rgb(18, 20, 26); CARD = Color.rgb(28, 31, 40);
-            FIELD = Color.rgb(38, 42, 54); TXT = Color.rgb(230, 235, 242);
-            SUB = Color.rgb(150, 160, 175); ACCENT = Color.rgb(120, 200, 255);
-            GREEN = Color.rgb(46, 160, 90); TABBG = Color.rgb(24, 27, 35);
-            GOOD = Color.rgb(120, 220, 160); BTNBG = Color.rgb(44, 84, 120);
-            SELROW = Color.rgb(34, 52, 44); LOGTXT = Color.rgb(170, 220, 180);
-            LABEL2 = Color.rgb(175, 185, 200); HINT = Color.rgb(155, 165, 180);
-            BTNTXT2 = Color.rgb(180, 190, 205); SWITCHOFF = Color.rgb(90, 100, 118);
-            IDLEBTN = Color.rgb(90, 98, 112);
+            BG = Color.rgb(24, 31, 28); CARD = Color.rgb(35, 44, 40);
+            FIELD = Color.rgb(46, 57, 52); TXT = Color.rgb(248, 250, 246);
+            SUB = Color.rgb(198, 210, 202); ACCENT = Color.rgb(140, 220, 190);
+            GREEN = Color.rgb(70, 190, 120); TABBG = Color.rgb(29, 38, 34);
+            GOOD = Color.rgb(140, 235, 175); BTNBG = Color.rgb(38, 110, 84);
+            SELROW = Color.rgb(42, 66, 54); LOGTXT = Color.rgb(195, 240, 205);
+            LABEL2 = Color.rgb(220, 230, 222); HINT = Color.rgb(190, 202, 194);
+            BTNTXT2 = Color.rgb(225, 235, 228); SWITCHOFF = Color.rgb(130, 145, 138);
+            IDLEBTN = Color.rgb(125, 140, 132);
+            OUTLINE = Color.rgb(78, 94, 86); DANGER = Color.rgb(255, 165, 155);
+            WARN = Color.rgb(255, 224, 150); CHIPBG = Color.rgb(48, 66, 58);
         } else {
-            BG = Color.rgb(244, 246, 250); CARD = Color.rgb(255, 255, 255);
-            FIELD = Color.rgb(232, 236, 243); TXT = Color.rgb(24, 28, 36);
-            SUB = Color.rgb(96, 106, 122); ACCENT = Color.rgb(0, 105, 190);
-            GREEN = Color.rgb(34, 140, 76); TABBG = Color.rgb(255, 255, 255);
-            GOOD = Color.rgb(20, 130, 70); BTNBG = Color.rgb(0, 105, 190);
-            SELROW = Color.rgb(220, 242, 228); LOGTXT = Color.rgb(30, 90, 50);
-            LABEL2 = Color.rgb(70, 80, 96); HINT = Color.rgb(130, 140, 155);
-            BTNTXT2 = Color.rgb(50, 62, 80); SWITCHOFF = Color.rgb(170, 178, 190);
-            IDLEBTN = Color.rgb(130, 140, 155);
+            BG = Color.rgb(246, 241, 230); CARD = Color.rgb(255, 252, 244);
+            FIELD = Color.rgb(238, 231, 216); TXT = Color.rgb(38, 36, 30);
+            SUB = Color.rgb(92, 88, 76); ACCENT = Color.rgb(0, 105, 90);
+            GREEN = Color.rgb(34, 140, 76); TABBG = Color.rgb(252, 248, 238);
+            GOOD = Color.rgb(18, 120, 64); BTNBG = Color.rgb(0, 105, 90);
+            SELROW = Color.rgb(224, 240, 222); LOGTXT = Color.rgb(30, 90, 50);
+            LABEL2 = Color.rgb(66, 62, 52); HINT = Color.rgb(110, 104, 90);
+            BTNTXT2 = Color.rgb(52, 58, 50); SWITCHOFF = Color.rgb(165, 158, 142);
+            IDLEBTN = Color.rgb(125, 120, 106);
+            OUTLINE = Color.rgb(220, 212, 194); DANGER = Color.rgb(186, 26, 26);
+            WARN = Color.rgb(146, 96, 0); CHIPBG = Color.rgb(228, 238, 226);
+        }
+        // Material You: Android 12+ 跟随壁纸动态取色 (accent1)。
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                int dyn = getColor(darkTheme
+                        ? android.R.color.system_accent1_200
+                        : android.R.color.system_accent1_600);
+                ACCENT = dyn;
+                BTNBG = getColor(darkTheme
+                        ? android.R.color.system_accent1_300
+                        : android.R.color.system_accent1_600);
+                CHIPBG = Color.argb(darkTheme ? 52 : 36,
+                        Color.red(dyn), Color.green(dyn), Color.blue(dyn));
+                SELROW = CHIPBG;
+            } catch (Exception ignored) {}
         }
     }
 
@@ -133,6 +158,9 @@ public class MainActivity extends Activity {
             {"自动 (隧道节点禁, 普通节点放行)", "禁止 (全部逼回 IPv4)", "允许"};
     private static final String[] APP_MODES = {"全部应用", "白名单只代理选中", "绕过选中"};
     private static final String[] LOG_LEVELS = {"info", "warning", "error"};
+    // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
+    private static final String[] HEARTBEAT_MODES =
+            {"省电 10 秒 (默认)", "均衡 5 秒", "快速 2 秒"};
     private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
     private static final String[] TRANSPORT_LABELS =
             {"自动 auto (UDP 优先, 失败切 TCP)", "仅 UDP", "仅 TCP"};
@@ -207,16 +235,19 @@ public class MainActivity extends Activity {
     private TextView logView;
     private ScrollView logScroll;
     // settings
-    private EditText dnsDirectInput, dnsProxyInput, portInput;
+    private EditText dnsDirectInput, dnsProxyInput, portInput, fecTargetInput;
     private TextView xrayEntrySub, yamaEntrySub;
     private LinearLayout xrayCoreList, yamaCoreList;
     private TextView xrayCoreStatus, yamaCoreStatus;
-    private EditText xrayCustomUrl, yamaCustomUrl;
+    private EditText xrayCustomUrl, yamaCustomUrl, gojniCustomUrl;
     private final List<String[]> xrayReleases = new ArrayList<>(); // tag, assetUrl
-    private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl
+    private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl, digest
+    // TUN 集成核心 (.so) 与 SOCKS 核心分开存: 同一 release 两个资产独立选版。
+    private final List<String[]> gojniReleases = new ArrayList<>(); // tag, assetUrl, digest
+    private boolean yamaReleasesFetched = false;
     private Switch tunSwitch;
     private Switch bootSwitch;
-    private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner;
+    private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner;
     private TextView appEntrySummary, versionView, updateView, geodataView;
     private Button geodataBtn;
     private boolean geodataUpdating = false;
@@ -231,12 +262,9 @@ public class MainActivity extends Activity {
 
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
     private long lastRx = -1, lastTx = -1, lastTime = 0;
-    // 隧道延迟兜底: control stats 的 rtt/min_rtt 为 0 时, 经本机 SOCKS 实测。
-    private final AtomicBoolean socksProbing = new AtomicBoolean(false);
+    // 隧道延迟只靠 control stats (tsubasa 恒集成 TUN 无 SOCKS
+    // 监听, 不做 SOCKS 探针兜底)。
     private volatile boolean controlRttValid = false;
-    private volatile String fallbackRtt = "--";
-    private volatile long fallbackRttAt = 0;
-    private volatile long lastSocksProbeAt = 0;
     // control 轮询降频: 速度 1 秒差分, control 每 3 秒查一次, 中间显示缓存。
     private long lastControlPollAt = 0;
     private volatile String cachedLoss = "--";
@@ -244,6 +272,11 @@ public class MainActivity extends Activity {
     private volatile String cachedLossNote = "上行丢包 -- · 残余丢包 --";
     private volatile String cachedPathsJson = "";
     private volatile String cachedRtt = "--";
+    // 统计代次: 切节点/重启/停止时递增, 旧轮询线程结果作废,
+    // 防旧会话样本混进新会话窗口 (丢包 50%/补回 0 的来源之一)。
+    private volatile int statsEpoch = 0;
+    private int lastStatsPort = -1;
+    private long lastSwitchDoneAt = 0;
     // 残余丢包采样窗: 最近约 60 秒的 control 轮询样本 (3 秒一次)。
     private static final class LossSample {
         final long at, delivered, recovered;
@@ -257,6 +290,7 @@ public class MainActivity extends Activity {
     private final List<LossSample> lossSamples = new ArrayList<>();
     private String lastStatusDiagKey = "";
     private long lastStatusDiagAt = 0;
+    private long lastStatusDiagAnyAt = 0;
     // 配置变更自动重启: 多次改动合并成一次, 重启中再改则排队补一次。
     private boolean suppressAutoRestart = false;
     private boolean restartInProgress = false;
@@ -290,10 +324,31 @@ public class MainActivity extends Activity {
         e.apply();
     }
 
+    // Xray 连接失败原因 (failed to dial 等) 只在 info 级日志里有,
+    // 旧默认 warning 下普通节点断联看不到原因。一次性把旧默认
+    // warning 迁到 info (逐连接噪声由 LogBus 聚合限流, 不刷屏);
+    // 标记置位后不再动, 用户之后手动改回 warning 也不会被改走。
+    private void migrateLogLevelDefault() {
+        if (prefs.getBoolean("logLevelInfoMigrated", false)) return;
+        SharedPreferences.Editor e = prefs.edit()
+                .putBoolean("logLevelInfoMigrated", true);
+        if (prefs.getInt("logLevel", 0) == 1) {
+            e.putInt("logLevel", 0);
+            LogBus.add("Xray 日志级别已改为 info (看连接失败原因, 逐连接噪声自动聚合; 设置里可改回)");
+        }
+        e.apply();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        // 日志落盘恢复 (进程被杀后重开能看到断联前日志) + 上次进程
+        // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
+        // 才能进 rebuildLogView。
+        LogBus.init(this);
+        CoreService.logExitReasons(this, "App 启动");
+        migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
         // 不立即下载 (内置还新), 15 天后才自动更新。
         if (prefs.getLong("geodataBaseAt", 0) == 0) {
@@ -327,13 +382,15 @@ public class MainActivity extends Activity {
         toggleBar = new LinearLayout(this);
         toggleBar.setOrientation(LinearLayout.VERTICAL);
         toggleBar.setBackgroundColor(BG);
-        toggleBar.setPadding(dp(16), dp(10), dp(16), dp(22));
+        toggleBar.setPadding(dp(20), dp(4), dp(20), dp(10));
         toggleButton = new Button(this);
         toggleButton.setTextSize(17);
         toggleButton.setTypeface(Typeface.DEFAULT_BOLD);
         toggleButton.setTextColor(Color.WHITE);
         toggleButton.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+        toggleButton.setElevation(dp(4));
+        toggleButton.setLetterSpacing(0.08f);
         toggleButton.setOnClickListener(v -> toggle());
         toggleBar.addView(toggleButton);
         root.addView(toggleBar);
@@ -341,13 +398,19 @@ public class MainActivity extends Activity {
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setBackgroundColor(TABBG);
-        String[] tabs = {"主页", "节点", "日志", "设置"};
+        tabBar.setPadding(dp(12), dp(4), dp(12), dp(6));
+        tabBar.setElevation(dp(8));
+        String[] tabs = {"⌂\n主页", "⬢\n节点", "☰\n日志", "⚙\n设置"};
         for (int i = 0; i < 4; i++) {
             Button b = new Button(this);
             b.setText(tabs[i]);
-            b.setTextSize(15);
+            b.setTextSize(12);
+            b.setLineSpacing(0, 1.15f);
+            b.setAllCaps(false);
             b.setBackgroundColor(Color.TRANSPARENT);
-            b.setLayoutParams(new LinearLayout.LayoutParams(0, dp(56), 1f));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(52), 1f);
+            tlp.leftMargin = dp(4); tlp.rightMargin = dp(4);
+            b.setLayoutParams(tlp);
             final int idx = i;
             b.setOnClickListener(v -> showTab(idx));
             tabBtns[i] = b;
@@ -375,6 +438,9 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
         maybeAutoCheckAppUpdate();
+        // 集成模式直连域名规则: 首次启动后台生成 direct-domains.txt,
+        // 已有且不旧于 geosite.dat 时不重复生成。
+        GeositeCn.ensureAsync(this);
         maybeAutoUpdateGeodata();
     }
 
@@ -423,7 +489,7 @@ public class MainActivity extends Activity {
 
     private ScrollView scrollPage(LinearLayout inner) {
         inner.setOrientation(LinearLayout.VERTICAL);
-        inner.setPadding(dp(16), dp(16), dp(16), dp(16));
+        inner.setPadding(dp(20), dp(20), dp(20), dp(20));
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(BG);
         sv.addView(inner);
@@ -434,27 +500,61 @@ public class MainActivity extends Activity {
 
     private View buildHomePage() {
         LinearLayout page = new LinearLayout(this);
-        TextView title = text("TsuXray", 24, TXT, true);
-        page.addView(title);
-        TextView sub = text("抗丢包隧道 · 规则分流", 13, SUB, false);
-        sub.setPadding(0, dp(2), 0, dp(14));
-        page.addView(sub);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(10), dp(16), dp(6));
+        page.setBackgroundColor(BG);
+        page.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout headRow = new LinearLayout(this);
+        headRow.setOrientation(LinearLayout.HORIZONTAL);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        headRow.setPadding(dp(4), 0, dp(4), dp(8));
+        TextView title = text("TsuXray", 22, TXT, true);
+        title.setLetterSpacing(-0.01f);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        headRow.addView(title);
+        TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
+        headRow.addView(sub);
+        page.addView(headRow);
 
-        LinearLayout stateCard = card(page, "连接状态 (点卡片切换节点)");
+        LinearLayout stateCard = new LinearLayout(this);
+        stateCard.setOrientation(LinearLayout.VERTICAL);
+        stateCard.setBackground(rounded(CARD, dp(20)));
+        stateCard.setElevation(dp(2));
+        stateCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        sclp.bottomMargin = dp(8);
+        stateCard.setLayoutParams(sclp);
+        page.addView(stateCard);
         homeState = text("未连接", 22, SUB, true);
         stateCard.addView(homeState);
-        homeNode = text("", 17, TXT, true);
-        homeNode.setPadding(0, dp(8), 0, 0);
+        homeNode = text("", 15, TXT, true);
+        homeNode.setPadding(0, dp(4), 0, 0);
         stateCard.addView(homeNode);
-        homeNodeType = text("", 14, ACCENT, false);
-        homeNodeType.setPadding(0, dp(4), 0, 0);
+        homeNodeType = text("", 12, ACCENT, true);
+        homeNodeType.setBackground(rounded(CHIPBG, dp(999)));
+        homeNodeType.setPadding(dp(10), dp(3), dp(10), dp(3));
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipLp.topMargin = dp(6);
+        homeNodeType.setLayoutParams(chipLp);
         stateCard.addView(homeNodeType);
-        homeRule = text("", 13, SUB, false);
-        homeRule.setPadding(0, dp(4), 0, 0);
-        stateCard.addView(homeRule);
-        homeTransport = text("", 14, ACCENT, true);
-        homeTransport.setPadding(0, dp(4), 0, 0);
-        stateCard.addView(homeTransport);
+        LinearLayout ruleRow = new LinearLayout(this);
+        ruleRow.setOrientation(LinearLayout.HORIZONTAL);
+        ruleRow.setGravity(Gravity.CENTER_VERTICAL);
+        ruleRow.setPadding(dp(2), dp(6), 0, 0);
+        homeRule = text("", 12, SUB, false);
+        homeRule.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ruleRow.addView(homeRule);
+        homeTransport = text("", 12, GOOD, true);
+        ruleRow.addView(homeTransport);
+        stateCard.addView(ruleRow);
         // TCP 回退时才出现的手动重试 UDP 提示行 (重启重试, 现有连接会断几秒)。
         udpSwitchRow = new LinearLayout(this);
         udpSwitchRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -462,7 +562,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams udpRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        udpRowLp.topMargin = dp(10);
+        udpRowLp.topMargin = dp(6);
         udpSwitchRow.setLayoutParams(udpRowLp);
         TextView udpPrompt = text("当前 TCP 回退，是否切换到 UDP？", 14, TXT, false);
         udpPrompt.setLayoutParams(new LinearLayout.LayoutParams(0,
@@ -472,21 +572,23 @@ public class MainActivity extends Activity {
         udpSwitchBtn.setText("切换到 UDP");
         udpSwitchBtn.setTextSize(14);
         udpSwitchBtn.setTextColor(TXT);
-        udpSwitchBtn.setBackground(rounded(FIELD, dp(10)));
+        udpSwitchBtn.setBackground(rippleBg(CHIPBG, dp(16)));
         udpSwitchBtn.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
         udpSwitchBtn.setOnClickListener(v -> manualSwitchToUdp());
         udpSwitchRow.addView(udpSwitchBtn);
         udpSwitchRow.setVisibility(View.GONE);
         stateCard.addView(udpSwitchRow);
         Button switchBtn = new Button(this);
-        switchBtn.setText("切换节点 ›");
-        switchBtn.setTextSize(15);
+        switchBtn.setText("切换节点");
+        switchBtn.setTextSize(14);
         switchBtn.setTextColor(TXT);
-        switchBtn.setBackground(rounded(FIELD, dp(10)));
+        switchBtn.setBackground(rippleBg(FIELD, dp(16)));
+        switchBtn.setTextColor(ACCENT);
+        switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        swlp.topMargin = dp(12);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        swlp.topMargin = dp(8);
         switchBtn.setLayoutParams(swlp);
         switchBtn.setOnClickListener(v -> showNodePicker());
         stateCard.addView(switchBtn);
@@ -502,35 +604,36 @@ public class MainActivity extends Activity {
         rttLabel = rttLabelOut[0];
         LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stlp.bottomMargin = dp(8);
+        stlp.bottomMargin = dp(4);
         stats.setLayoutParams(stlp);
         page.addView(stats);
 
-        homeLossNote = text("上行丢包 -- · 残余丢包 --", 12, SUB, false);
+        homeLossNote = text("上行丢包 -- · 残余丢包 --", 11, SUB, false);
         homeLossNote.setGravity(Gravity.CENTER);
-        homeLossNote.setPadding(dp(4), 0, dp(4), dp(8));
+        homeLossNote.setPadding(dp(4), 0, dp(4), dp(6));
         page.addView(homeLossNote);
 
         // 多路径轨道卡: control paths 数组驱动, 无 paths 时整卡隐藏。
         pathsCard = new LinearLayout(this);
         pathsCard.setOrientation(LinearLayout.VERTICAL);
-        pathsCard.setBackground(rounded(CARD, dp(16)));
-        pathsCard.setPadding(dp(16), dp(12), dp(16), dp(14));
+        pathsCard.setBackground(rounded(CARD, dp(24)));
+        pathsCard.setElevation(dp(2));
+        pathsCard.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         pclp.leftMargin = dp(4);
         pclp.rightMargin = dp(4);
-        pclp.bottomMargin = dp(12);
+        pclp.bottomMargin = dp(6);
         pathsCard.setLayoutParams(pclp);
         LinearLayout pathsHead = new LinearLayout(this);
         pathsHead.setOrientation(LinearLayout.HORIZONTAL);
         pathsHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView pathsTitle = text("多路径轨道", 15, TXT, true);
+        TextView pathsTitle = text("多路径", 13, TXT, true);
         pathsTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         pathsHead.addView(pathsTitle);
-        pathsActiveLabel = text("", 12, SUB, false);
+        pathsActiveLabel = text("", 11, SUB, false);
         pathsHead.addView(pathsActiveLabel);
         pathsCard.addView(pathsHead);
         pathsRows = new LinearLayout(this);
@@ -539,10 +642,13 @@ public class MainActivity extends Activity {
         pathsCard.setVisibility(View.GONE);
         page.addView(pathsCard);
 
-        homeDelayNote = text("", 12, SUB, false);
-        homeDelayNote.setPadding(dp(4), 0, dp(4), dp(12));
+        homeDelayNote = text("", 11, SUB, false);
+        homeDelayNote.setSingleLine(true);
+        homeDelayNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        homeDelayNote.setPadding(dp(4), 0, dp(4), 0);
         page.addView(homeDelayNote);
-        return scrollPage(page);
+        // 主页一屏显示全, 不滚动 (内容已压缩; 断开按钮在 toggleBar)。
+        return page;
     }
 
     private TextView statCell(LinearLayout parent, String label, String value,
@@ -550,8 +656,9 @@ public class MainActivity extends Activity {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER);
-        cell.setBackground(rounded(CARD, dp(14)));
-        cell.setPadding(dp(4), dp(12), dp(4), dp(12));
+        cell.setBackground(rounded(CARD, dp(20)));
+        cell.setElevation(dp(2));
+        cell.setPadding(dp(4), dp(8), dp(4), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.leftMargin = dp(4);
@@ -562,10 +669,10 @@ public class MainActivity extends Activity {
         v.setTypeface(Typeface.MONOSPACE);
         v.setSingleLine(true);
         cell.addView(v);
-        TextView l = text(label, 11, SUB, false);
+        TextView l = text(label, 10, SUB, false);
         l.setSingleLine(true);
         l.setGravity(Gravity.CENTER);
-        l.setPadding(0, dp(4), 0, 0);
+        l.setPadding(0, dp(2), 0, 0);
         cell.addView(l);
         if (labelOut != null) labelOut[0] = l;
         parent.addView(cell);
@@ -596,7 +703,7 @@ public class MainActivity extends Activity {
         head.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView t = text("节点", 22, TXT, true);
+        TextView t = text("节点", 26, TXT, true);
         t.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(t);
@@ -604,29 +711,20 @@ public class MainActivity extends Activity {
         menuBtn.setText("⋮");
         menuBtn.setTextSize(24);
         menuBtn.setTextColor(TXT);
-        menuBtn.setBackground(rounded(FIELD, dp(12)));
+        menuBtn.setBackground(rippleBg(FIELD, dp(16)));
         menuBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
-        menuBtn.setOnClickListener(v -> {
-            PopupMenu menu = new PopupMenu(this, v);
-            menu.getMenu().add(0, 1, 0, "粘贴导入");
-            menu.getMenu().add(0, 2, 1, "剪贴板导入");
-            menu.getMenu().add(0, 3, 2, "订阅导入");
-            menu.getMenu().add(0, 4, 3, "手动添加");
-            menu.getMenu().add(0, 5, 4, "测全部延迟");
-            menu.getMenu().add(0, 6, 5, "导出全部节点");
-            menu.setOnMenuItemClickListener(item -> {
-                switch (item.getItemId()) {
-                    case 1: importLinkDialog(); return true;
-                    case 2: importFromClipboard(); return true;
-                    case 3: subscriptionDialog(); return true;
-                    case 4: editNodeDialog(-1); return true;
-                    case 5: testAllDelays(); return true;
-                    case 6: exportAllNodes(); return true;
-                    default: return false;
-                }
-            });
-            menu.show();
-        });
+        menuBtn.setOnClickListener(v -> showThemedMenu(v,
+                new String[]{"粘贴导入", "剪贴板导入", "订阅导入",
+                        "手动添加", "测全部延迟", "导出全部节点"}, -1, pick -> {
+                    switch (pick) {
+                        case 0: importLinkDialog(); break;
+                        case 1: importFromClipboard(); break;
+                        case 2: subscriptionDialog(); break;
+                        case 3: editNodeDialog(-1); break;
+                        case 4: testAllDelays(); break;
+                        case 5: exportAllNodes(); break;
+                    }
+                }));
         head.addView(menuBtn);
         head.setPadding(0, 0, 0, dp(12));
         page.addView(head);
@@ -635,7 +733,7 @@ public class MainActivity extends Activity {
         nodeList.setOrientation(LinearLayout.VERTICAL);
         page.addView(nodeList);
 
-        TextView note = text("点节点选中, 长按复制链接, 点延迟数字单测; 导入/导出在右上角菜单。",
+        TextView note = text("点选节点 · 点延迟测速 · 长按更多操作",
                 12, SUB, false);
         note.setPadding(dp(4), dp(2), dp(4), dp(12));
         page.addView(note);
@@ -653,7 +751,7 @@ public class MainActivity extends Activity {
         head.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView t = text("日志", 22, TXT, true);
+        TextView t = text("日志", 26, TXT, true);
         t.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(t);
@@ -687,7 +785,8 @@ public class MainActivity extends Activity {
         logView.setTextColor(LOGTXT);
         logView.setTextIsSelectable(true);
         logScroll = new ScrollView(this);
-        logScroll.setBackground(rounded(CARD, dp(14)));
+        logScroll.setBackground(rounded(CARD, dp(24)));
+        logScroll.setElevation(dp(2));
         logScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
         logScroll.addView(logView);
         logScroll.setLayoutParams(new LinearLayout.LayoutParams(
@@ -700,7 +799,7 @@ public class MainActivity extends Activity {
 
     private View buildSettingsPage() {
         LinearLayout page = new LinearLayout(this);
-        page.addView(text("设置", 22, TXT, true));
+        page.addView(text("设置", 26, TXT, true));
         LinearLayout spacer = new LinearLayout(this);
         spacer.setLayoutParams(new LinearLayout.LayoutParams(1, dp(12)));
         page.addView(spacer);
@@ -722,7 +821,7 @@ public class MainActivity extends Activity {
         dnsCard.addView(dnsProxyInput);
 
         LinearLayout ruleCard = card(page, "规则与分应用");
-        tunSwitch = switchRow(ruleCard, "TUN 全局模式 (局域网直连)",
+        tunSwitch = switchRow(ruleCard, "TUN 全局模式 (只影响 Xray 普通节点, tsubasa 节点始终 TUN 网关)",
                 prefs.getBoolean("tun", true));
         ruleCard.addView(label("规则模式"));
         ruleSpinner = spinner(RULE_MODES, prefs.getInt("ruleMode", 0));
@@ -732,7 +831,7 @@ public class MainActivity extends Activity {
         ruleCard.addView(ipv6Spinner);
         Button appEntry = new Button(this);
         appEntry.setTextColor(TXT);
-        appEntry.setBackground(rounded(FIELD, dp(10)));
+        appEntry.setBackground(rounded(FIELD, dp(16)));
         appEntry.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         appEntry.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams aelp = new LinearLayout.LayoutParams(
@@ -754,8 +853,18 @@ public class MainActivity extends Activity {
         portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         coreCard.addView(portInput);
         coreCard.addView(label("Xray 日志级别"));
-        logSpinner = spinner(LOG_LEVELS, prefs.getInt("logLevel", 1));
+        logSpinner = spinner(LOG_LEVELS, prefs.getInt("logLevel", 0));
         coreCard.addView(logSpinner);
+        coreCard.addView(label("心跳间隔 (TUN 判活, 省电档待机唤醒少)"));
+        heartbeatSpinner = spinner(HEARTBEAT_MODES,
+                prefs.getInt("heartbeatMode", 0));
+        coreCard.addView(heartbeatSpinner);
+        coreCard.addView(label("FEC 残余丢包目标 (默认 0.001 均衡, "
+                + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量)"));
+        fecTargetInput = input(prefs.getString("fecTarget", "0.001"), "0.001");
+        fecTargetInput.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        coreCard.addView(fecTargetInput);
         Button battery = smallButton("忽略电池优化");
         battery.setOnClickListener(v -> requestIgnoreBattery());
         coreCard.addView(battery);
@@ -795,12 +904,26 @@ public class MainActivity extends Activity {
         Button checkBtn = smallButton("检查更新 (App + 核心)");
         checkBtn.setOnClickListener(v -> checkUpdates());
         verCard.addView(checkBtn);
-        TextView note = text("隧道核心默认源 bigcow666/yamabiko 的 GitHub releases"
-                + "(自动编译), 也可自定义 URL 下载或本地导入;"
-                + "hev 是 JNI 库不能热替换。下载/导入版经 linker64 执行, 起不来自动回退内置。",
+        TextView note = text("TUN 集成核心默认源 bigcow666/yamabiko 的 GitHub releases"
+                + "(自动编译), 也可自定义 URL 下载或本地导入。"
+                + "hev 是 JNI 库不能热替换。",
                 12, SUB, false);
         note.setPadding(0, dp(8), 0, 0);
         verCard.addView(note);
+        TextView ghNote = text("本 App 项目地址:", 12, SUB, false);
+        ghNote.setPadding(0, dp(8), 0, 0);
+        verCard.addView(ghNote);
+        Button ghBtn = smallButton("https://github.com/bigcow666/tsuxray");
+        ghBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        android.net.Uri.parse(
+                                "https://github.com/bigcow666/tsuxray")));
+            } catch (Exception e) {
+                toast("打不开浏览器");
+            }
+        });
+        verCard.addView(ghBtn);
         refreshVersions();
         refreshAppEntry();
         attachSettingsListeners();
@@ -925,6 +1048,11 @@ public class MainActivity extends Activity {
                 ? View.VISIBLE : View.GONE);
         proxyForm.setVisibility("tsubasa".equals(type)
                 ? View.GONE : View.VISIBLE);
+        // 全屏编辑页里表单包在分组卡片中, 整卡同步显隐。
+        if (tunnelForm.getParent() instanceof View)
+            ((View) tunnelForm.getParent()).setVisibility(tunnelForm.getVisibility());
+        if (proxyForm.getParent() instanceof View)
+            ((View) proxyForm.getParent()).setVisibility(proxyForm.getVisibility());
         for (Map.Entry<String, View> e : rows.entrySet()) {
             e.getValue().setVisibility(
                     fieldVisible(type, net, sec, e.getKey())
@@ -1136,71 +1264,112 @@ public class MainActivity extends Activity {
         if (nodeList == null) return;
         nodeList.removeAllViews();
         if (nodes.length() == 0) {
-            nodeList.addView(text("暂无节点, 点右上角菜单导入或添加", 14, SUB, false));
+            LinearLayout empty = new LinearLayout(this);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setGravity(Gravity.CENTER);
+            empty.setBackground(rounded(CARD, dp(24)));
+            empty.setElevation(dp(2));
+            empty.setPadding(dp(24), dp(36), dp(24), dp(36));
+            TextView icon = text("⬢", 36, SUB, false);
+            icon.setGravity(Gravity.CENTER);
+            empty.addView(icon);
+            TextView t1 = text("暂无节点", 17, TXT, true);
+            t1.setGravity(Gravity.CENTER);
+            t1.setPadding(0, dp(10), 0, dp(4));
+            empty.addView(t1);
+            TextView t2 = text("点右上角菜单导入或添加", 13, SUB, false);
+            t2.setGravity(Gravity.CENTER);
+            empty.addView(t2);
+            nodeList.addView(empty);
             return;
         }
         for (int i = 0; i < nodes.length(); i++) {
             JSONObject n = nodes.optJSONObject(i);
             if (n == null) continue;
             final int idx = i;
+            boolean selected = i == nodeSel;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(rounded(i == nodeSel ? SELROW : CARD, dp(14)));
-            row.setPadding(dp(16), dp(12), dp(8), dp(12));
+            row.setBackground(selected
+                    ? roundedStroke(SELROW, dp(20), ACCENT, dp(2))
+                    : rounded(CARD, dp(20)));
+            row.setElevation(selected ? dp(4) : dp(2));
+            row.setPadding(dp(14), dp(14), dp(4), dp(14));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.bottomMargin = dp(10);
             row.setLayoutParams(lp);
+
+            // 选中指示圆点
+            TextView dot = text(selected ? "●" : "○", 13,
+                    selected ? ACCENT : SUB, false);
+            dot.setPadding(0, 0, dp(10), 0);
+            row.addView(dot);
+
             LinearLayout texts = new LinearLayout(this);
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            texts.addView(text((i == nodeSel ? "● " : "○ ") + n.optString("remark", "节点"),
-                    16, TXT, true));
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name = text(n.optString("remark", "节点"), 16, TXT, true);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            nameLp.rightMargin = dp(8);
+            name.setLayoutParams(nameLp);
+            titleRow.addView(name);
+            titleRow.addView(badge(nodeTypeLabel(nodeType(n)), ACCENT, CHIPBG));
+            if (selected) titleRow.addView(badge("使用中", GOOD,
+                    alphaOf(GOOD, darkTheme ? 46 : 34)));
+            texts.addView(titleRow);
             String summary = nodeSummary(n);
+            // 摘要去掉类型前缀 (徽标已显示), 只留传输与地址。
+            String typeLabel = nodeTypeLabel(nodeType(n));
+            if (summary.startsWith(typeLabel + " · "))
+                summary = summary.substring(typeLabel.length() + 3);
             if ("tsubasa".equals(nodeType(n))) {
                 summary += "\nFEC " + (nodeFec(n) ? "开" : "关")
                         + " · 混淆 " + (nodeObfs(n) ? "开" : "关")
                         + " · Copa " + (nodeCc(n) ? "开" : "关")
                         + " · " + nodeTransport(n);
             }
-            texts.addView(text(summary, 13, SUB, false));
+            for (String line : summary.split("\n")) {
+                TextView sub = text(line, 13, SUB, false);
+                sub.setSingleLine(true);
+                sub.setEllipsize(TextUtils.TruncateAt.END);
+                sub.setPadding(0, dp(3), 0, 0);
+                texts.addView(sub);
+            }
             row.addView(texts);
-            TextView delay = text(delayText(n, true), 14,
-                    delayColor(n), true);
+
+            // 延迟胶囊 (点按单测), 颜色分级底色。
+            int dc = delayColor(n);
+            TextView delay = text(delayText(n, true), 12, dc, true);
             delay.setTypeface(Typeface.MONOSPACE);
             delay.setGravity(Gravity.CENTER);
-            delay.setPadding(dp(6), dp(10), dp(6), dp(10));
+            delay.setBackground(rippleBg(alphaOf(dc, darkTheme ? 40 : 30), dp(999)));
+            delay.setPadding(dp(8), dp(5), dp(8), dp(5));
+            delay.setSingleLine(true);
             delay.setOnClickListener(v -> testOneDelay(idx));
             row.addView(delay);
-            Button edit = smallButton("编辑");
-            edit.setOnClickListener(v -> editNodeDialog(idx));
-            row.addView(edit);
-            Button del = smallButton("删除");
-            del.setOnClickListener(v -> {
-                boolean wasSelected = idx == nodeSel;
-                nodes.remove(idx);
-                if (idx < nodeSel) nodeSel--;
-                if (nodeSel >= nodes.length()) nodeSel = Math.max(0, nodes.length() - 1);
-                saveNodes();
-                rebuildNodeList();
-                refreshHome();
-                if (wasSelected && CoreService.running) {
-                    if (nodes.length() == 0) {
-                        cancelAutoRestart();
-                        Intent stop = new Intent(this, CoreService.class);
-                        stop.setAction(CoreService.ACTION_STOP);
-                        startService(stop);
-                        toast("当前节点已删除, 已停止连接");
-                    } else {
-                        scheduleAutoRestart("当前节点已删除");
-                    }
-                }
-            });
-            row.addView(del);
+
+            // 更多操作 (编辑/复制/测速/删除), 删除隐藏防误触。
+            Button more = new Button(this);
+            more.setText("⋮");
+            more.setTextSize(20);
+            more.setTextColor(SUB);
+            more.setAllCaps(false);
+            more.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
+            more.setLayoutParams(new LinearLayout.LayoutParams(dp(34), dp(48)));
+            more.setOnClickListener(v -> showNodeMenu(v, idx, n));
+            row.addView(more);
+
             row.setOnLongClickListener(v -> {
-                copyNodeLink(n);
+                showNodeMenu(v, idx, n);
                 return true;
             });
             row.setOnClickListener(v -> {
@@ -1214,6 +1383,87 @@ public class MainActivity extends Activity {
             });
             nodeList.addView(row);
         }
+    }
+
+
+    private void showThemedMenu(View anchor, String[] labels, int dangerIndex,
+                                java.util.function.IntConsumer onPick) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundedStroke(CARD, dp(18), OUTLINE, dp(1)));
+        box.setPadding(dp(6), dp(6), dp(6), dp(6));
+        box.setElevation(dp(8));
+        // 阴影跟随圆角轮廓, 容器裁剪圆角, 防四角露出直角阴影/底色。
+        box.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View v, android.graphics.Outline o) {
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(18));
+            }
+        });
+        box.setClipToOutline(true);
+        // 透明边距给阴影留空间, 免得被弹窗边界裁成直角。
+        android.widget.FrameLayout wrap = new android.widget.FrameLayout(this);
+        wrap.setPadding(dp(14), dp(10), dp(14), dp(16));
+        wrap.setClipChildren(false);
+        wrap.setClipToPadding(false);
+        wrap.addView(box);
+        PopupWindow pop = new PopupWindow(wrap, dp(210) + dp(28),
+                ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        pop.setElevation(0);
+        pop.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+                Color.TRANSPARENT));
+        pop.setOutsideTouchable(true);
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            TextView item = text(labels[i], 15,
+                    i == dangerIndex ? DANGER : TXT, false);
+            item.setPadding(dp(16), dp(13), dp(16), dp(13));
+            item.setBackground(rippleBg(Color.TRANSPARENT, dp(12)));
+            item.setOnClickListener(v -> { pop.dismiss(); onPick.accept(idx); });
+            box.addView(item);
+        }
+        pop.showAsDropDown(anchor, -dp(174), -dp(6));
+    }
+
+    private void showNodeMenu(View anchor, int idx, JSONObject n) {
+        showThemedMenu(anchor,
+                new String[]{"编辑", "复制链接", "测延迟", "删除"}, 3, pick -> {
+                    switch (pick) {
+                        case 0: editNodeDialog(idx); break;
+                        case 1: copyNodeLink(n); break;
+                        case 2: testOneDelay(idx); break;
+                        case 3: confirmDeleteNode(idx, n); break;
+                    }
+                });
+    }
+
+    private void confirmDeleteNode(int idx, JSONObject n) {
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("删除节点")
+                .setMessage("确定删除「" + n.optString("remark", "节点")
+                        + "」? 此操作不可恢复。")
+                .setPositiveButton("删除", (d, w) -> {
+                    boolean wasSelected = idx == nodeSel;
+                    nodes.remove(idx);
+                    if (idx < nodeSel) nodeSel--;
+                    if (nodeSel >= nodes.length())
+                        nodeSel = Math.max(0, nodes.length() - 1);
+                    saveNodes();
+                    rebuildNodeList();
+                    refreshHome();
+                    if (wasSelected && CoreService.running) {
+                        if (nodes.length() == 0) {
+                            cancelAutoRestart();
+                            Intent stop = new Intent(this, CoreService.class);
+                            stop.setAction(CoreService.ACTION_STOP);
+                            startService(stop);
+                            toast("当前节点已删除, 已停止连接");
+                        } else {
+                            scheduleAutoRestart("当前节点已删除");
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ---------- 节点延迟 (手动 TCP 连接计时, 结果存节点 JSON 随 prefs 持久化) ----------
@@ -1330,13 +1580,13 @@ public class MainActivity extends Activity {
         }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(20), dp(8), dp(20), dp(12));
-        form.setBackgroundColor(CARD);
+        form.setPadding(dp(20), dp(6), dp(20), dp(24));
+        form.setBackgroundColor(BG);
         int typeIdx = Math.max(0, indexOf(NODE_TYPES, oldType));
         Spinner typeSpinner = spinner(NODE_TYPE_LABELS, typeIdx);
-        EditText remark = input(old == null ? "" : old.optString("remark", ""), "备注, 如 新加坡");
-        EditText server = input(old == null ? "" : old.optString("server", ""), "IP:20000 或 域名:443");
-        EditText password = input(old == null ? "" : old.optString("password", ""), "密码 / UUID (SOCKS 可填 user:pass)");
+        EditText remark = input(old == null ? "" : old.optString("remark", ""), "如 新加坡");
+        EditText server = input(old == null ? "" : old.optString("server", ""), "IP:端口 或 域名:端口");
+        EditText password = input(old == null ? "" : old.optString("password", ""), "密码 / UUID");
 
         // 隧道节点表单: FEC/混淆/传输, 新建默认开/开/auto。
         LinearLayout tunnelForm = new LinearLayout(this);
@@ -1347,9 +1597,8 @@ public class MainActivity extends Activity {
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
         Switch nodeObfsSwitch = switchRow(tunnelForm, "混淆 obfs", initObfs);
         Switch nodeCcSwitch = switchRow(tunnelForm,
-                "Copa 拥塞控制 cc", old != null && nodeCc(old));
-        TextView ccNote = text("实验功能, 默认关; 服务端须同步加 -cc,"
-                + " 两端都开才生效", 12, SUB, false);
+                "Copa 拥塞控制", old != null && nodeCc(old));
+        TextView ccNote = text("实验功能 · 服务端须同步开启 -cc", 12, SUB, false);
         ccNote.setPadding(0, 0, 0, dp(4));
         tunnelForm.addView(ccNote);
         tunnelForm.addView(label("传输方式"));
@@ -1377,14 +1626,14 @@ public class MainActivity extends Activity {
                 fields.optString("flow", ""));
         rows.put("flow", fieldRow(proxyForm, "Flow", flowSpinner));
         EditText pbk = input(fields.optString("pbk", ""), "Reality publicKey");
-        rows.put("pbk", fieldRow(proxyForm, "pbk (Reality 公钥)", pbk));
+        rows.put("pbk", fieldRow(proxyForm, "Reality 公钥 pbk", pbk));
         EditText sid = input(fields.optString("sid", ""), "Reality shortId");
-        rows.put("sid", fieldRow(proxyForm, "sid (Reality shortId)", sid));
+        rows.put("sid", fieldRow(proxyForm, "Reality shortId sid", sid));
         EditText spx = input(fields.optString("spx", ""), "spiderX, 如 /");
-        rows.put("spx", fieldRow(proxyForm, "spx (spiderX)", spx));
+        rows.put("spx", fieldRow(proxyForm, "spiderX spx", spx));
         Spinner fpSpinner = valueSpinner(FP_VALUES,
                 fields.optString("fp", ""));
-        rows.put("fp", fieldRow(proxyForm, "指纹 fp (uTLS)", fpSpinner));
+        rows.put("fp", fieldRow(proxyForm, "uTLS 指纹 fp", fpSpinner));
         EditText alpn = input(fields.optString("alpn", ""), "h2,http/1.1");
         rows.put("alpn", fieldRow(proxyForm, "ALPN", alpn));
         Spinner methodSpinner = valueSpinner(SS_METHODS,
@@ -1437,8 +1686,7 @@ public class MainActivity extends Activity {
         EditText advanced = input(advancedText,
                 "表单外参数, 如 insecure=1&foo=bar");
         advanced.setSingleLine(false);
-        rows.put("advanced", fieldRow(proxyForm,
-                "高级参数 (其余 params, 原样保留)", advanced));
+        rows.put("advanced", fieldRow(proxyForm, "高级参数", advanced));
 
         NodeFormListener formListener = new NodeFormListener(this,
                 typeSpinner, netSpinner, secSpinner, tunnelForm, proxyForm,
@@ -1449,18 +1697,71 @@ public class MainActivity extends Activity {
         updateNodeFormVisibility(typeSpinner, netSpinner, secSpinner,
                 tunnelForm, proxyForm, rows);
 
-        form.addView(label("类型")); form.addView(typeSpinner);
-        form.addView(label("备注")); form.addView(remark);
-        form.addView(label("服务器地址:端口")); form.addView(server);
-        form.addView(label("密码 / UUID")); form.addView(password);
-        form.addView(tunnelForm);
-        form.addView(proxyForm);
+        LinearLayout basicCard = card(form, "基本信息");
+        basicCard.addView(label("协议")); basicCard.addView(typeSpinner);
+        basicCard.addView(label("备注")); basicCard.addView(remark);
+        basicCard.addView(label("服务器")); basicCard.addView(server);
+        basicCard.addView(label("密码 / UUID")); basicCard.addView(password);
+        LinearLayout tunnelCard = card(form, "隧道参数");
+        tunnelCard.addView(tunnelForm);
+        LinearLayout proxyCard = card(form, "传输与安全");
+        proxyCard.addView(proxyForm);
+        // 隧道/普通表单整卡显隐与内层一致 (监听器切 tunnelForm/proxyForm,
+        // 这里用观察者同步卡片可见性)。
+        tunnelForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) ->
+                tunnelCard.setVisibility(tunnelForm.getVisibility()));
+        proxyForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) ->
+                proxyCard.setVisibility(proxyForm.getVisibility()));
+        tunnelCard.setVisibility(tunnelForm.getVisibility());
+        proxyCard.setVisibility(proxyForm.getVisibility());
+
+        // 全屏编辑页: 顶栏返回/标题/保存, 表单滚动。
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(8), dp(10), dp(16), dp(6));
+        Button backBtn = new Button(this);
+        backBtn.setText("←");
+        backBtn.setTextSize(22);
+        backBtn.setTextColor(TXT);
+        backBtn.setAllCaps(false);
+        backBtn.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
+        backBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        backBtn.setOnClickListener(v -> dlg.dismiss());
+        topBar.addView(backBtn);
+        TextView editTitle = text(idx >= 0 ? "编辑节点" : "新增节点", 20, TXT, true);
+        editTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(editTitle);
+        Button saveBtn = new Button(this);
+        saveBtn.setText("保存");
+        saveBtn.setTextSize(15);
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setAllCaps(false);
+        saveBtn.setBackground(rippleBg(BTNBG, dp(999)));
+        saveBtn.setElevation(dp(3));
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(44)));
+        topBar.addView(saveBtn);
+        root.addView(topBar);
         ScrollView sv = new ScrollView(this);
         sv.addView(form);
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle(idx >= 0 ? "编辑节点" : "新增节点")
-                .setView(sv)
-                .setPositiveButton("保存", (d, w) -> {
+        root.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        dlg.setContentView(root);
+        Window dw = dlg.getWindow();
+        if (dw != null) {
+            dw.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
+            dw.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+            dw.setWindowAnimations(android.R.style.Animation_Translucent);
+        }
+        saveBtn.setOnClickListener(v -> {
                     String srv = server.getText().toString().trim();
                     String type = NODE_TYPES[typeSpinner.getSelectedItemPosition()];
                     try {
@@ -1554,10 +1855,10 @@ public class MainActivity extends Activity {
                         refreshHome();
                         if (affectsCurrent) scheduleAutoRestart(
                                 idx >= 0 ? "编辑当前节点" : "新增并选中节点");
+                        dlg.dismiss();
                     } catch (Exception e) { toast("保存失败: " + e.getMessage()); }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
+        dlg.show();
     }
 
     private static String hostOf(String server) {
@@ -1568,6 +1869,7 @@ public class MainActivity extends Activity {
     // ---------- tabs / home ----------
 
     private void showTab(int idx) {
+        boolean changed = curTab != idx;
         curTab = idx;
         if (toggleBar != null) {
             toggleBar.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
@@ -1575,8 +1877,19 @@ public class MainActivity extends Activity {
         saveSettingsQuiet();
         for (int i = 0; i < pages.length; i++)
             pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-        for (int i = 0; i < 4; i++)
+        if (changed && idx < pages.length) {
+            View pg = pages[idx];
+            pg.setAlpha(0f);
+            pg.setTranslationY(dp(14));
+            pg.animate().alpha(1f).translationY(0f).setDuration(220).start();
+        }
+        for (int i = 0; i < 4; i++) {
             tabBtns[i].setTextColor(i == idx ? ACCENT : SUB);
+            tabBtns[i].setBackground(i == idx
+                    ? rounded(CHIPBG, dp(999)) : null);
+            tabBtns[i].setTypeface(i == idx
+                    ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
         if (idx == 0) refreshHome();
         if (idx == 1) rebuildNodeList();
     }
@@ -1617,16 +1930,16 @@ public class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(5), 0, dp(5));
-            TextView name = text("轨道 " + (id + 1), 13, TXT, false);
-            name.setLayoutParams(new LinearLayout.LayoutParams(dp(52),
+            row.setPadding(0, dp(3), 0, dp(3));
+            TextView name = text("轨道 " + (id + 1), 12, TXT, false);
+            name.setLayoutParams(new LinearLayout.LayoutParams(dp(44),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(name);
             int statusColor = dead ? Color.rgb(220, 90, 90)
                     : active ? GOOD : SUB;
             TextView status = text("● " + (dead ? "已死"
-                    : active ? "活跃" : "未用"), 12, statusColor, false);
-            status.setLayoutParams(new LinearLayout.LayoutParams(dp(58),
+                    : active ? "活跃" : "未用"), 11, statusColor, false);
+            status.setLayoutParams(new LinearLayout.LayoutParams(dp(50),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(status);
             // 条形: 本轨收发包总量相对最忙轨道的占比。
@@ -1638,7 +1951,7 @@ public class MainActivity extends Activity {
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setBackground(rounded(FIELD, dp(3)));
             LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0,
-                    dp(6), 1f);
+                    dp(5), 1f);
             barLp.leftMargin = dp(6);
             barLp.rightMargin = dp(10);
             bar.setLayoutParams(barLp);
@@ -1654,19 +1967,27 @@ public class MainActivity extends Activity {
             row.addView(bar);
             long rttMs = pa.optLong("rtt_ms", 0);
             TextView rtt = text(rttMs > 0 ? rttMs + " ms" : "--",
-                    12, TXT, false);
+                    11, TXT, false);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
-            rtt.setLayoutParams(new LinearLayout.LayoutParams(dp(62),
+            rtt.setLayoutParams(new LinearLayout.LayoutParams(dp(54),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(rtt);
-            TextView loss = text(pa.has("loss")
+            // 方向标注: 上=本轨上行丢包 (loss), 下=本轨下行丢包
+            // (recv_loss, Go 新增字段, 老核心缺失显示 --)。
+            String upLoss = pa.has("loss")
                     ? String.format(java.util.Locale.US, "%.1f%%",
                             pa.optDouble("loss", 0) * 100)
-                    : "--", 12, SUB, false);
+                    : "--";
+            String downLoss = pa.has("recv_loss")
+                    ? String.format(java.util.Locale.US, "%.1f%%",
+                            pa.optDouble("recv_loss", 0) * 100)
+                    : "--";
+            TextView loss = text("上" + upLoss + " 下" + downLoss,
+                    11, SUB, false);
             loss.setTypeface(Typeface.MONOSPACE);
             loss.setGravity(Gravity.END);
-            loss.setLayoutParams(new LinearLayout.LayoutParams(dp(52),
+            loss.setLayoutParams(new LinearLayout.LayoutParams(dp(104),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(loss);
             pathsRows.addView(row);
@@ -1678,19 +1999,23 @@ public class MainActivity extends Activity {
     private void refreshHome() {
         if (homeState == null) return;
         boolean running = CoreService.running;
-        homeState.setText(running ? "已连接" : "未连接");
+        homeState.setText(running ? "● 已连接" : "○ 未连接");
         homeState.setTextColor(running ? GOOD : SUB);
         JSONObject n = selNode();
         homeNode.setText(n == null ? "暂无节点, 去节点页添加/导入"
                 : n.optString("remark", "节点"));
         if (homeNodeType != null) {
-            homeNodeType.setText(n == null ? ""
-                    : "类型: " + nodeSummary(n));
+            homeNodeType.setText(n == null ? "" : nodeSummary(n));
+            homeNodeType.setVisibility(n == null ? View.GONE : View.VISIBLE);
         }
         int mode = prefs.getInt("ruleMode", 0);
-        homeRule.setText("规则: " + RULE_MODES[Math.min(mode, 2)]
-                + (prefs.getBoolean("tun", true) ? " · TUN 全局" : " · 纯 SOCKS"));
         boolean tunnel = n != null && "tsubasa".equals(nodeType(n));
+        // tsubasa 恒集成 TUN (TUN 开关只影响普通节点), 关开关
+        // 也不显示纯 SOCKS; 普通节点才按开关分 TUN/纯 SOCKS。
+        homeRule.setText(RULE_MODES[Math.min(mode, 2)]
+                + (tunnel ? " · TUN 集成核心"
+                        : prefs.getBoolean("tun", true)
+                                ? " · TUN 全局" : " · 纯 SOCKS"));
         refreshTransportLabel(tunnel, running);
         if (rttLabel != null) {
             rttLabel.setText(tunnel && running
@@ -1698,10 +2023,8 @@ public class MainActivity extends Activity {
         }
         if (homeDelayNote != null) {
             homeDelayNote.setText(tunnel
-                    ? "延迟说明: 隧道节点连接后自动实测 (隧道往返, 每秒刷新);"
-                            + "未连接时显示节点页手动测速值。"
-                    : "延迟说明: 普通节点显示手动测速值, 去节点页点「测全部延迟」更新;"
-                            + "丢包只隧道节点有。");
+                    ? "延迟为隧道往返实测 · 未连接时显示手动测速值"
+                    : "延迟为手动测速值 · 丢包统计仅隧道节点");
         }
         if (!running || !tunnel) {
             // 未连接或普通节点: 主页延迟显示手动测速值, 不等自动实测
@@ -1716,8 +2039,14 @@ public class MainActivity extends Activity {
             renderPaths("");
         }
         if (toggleButton != null) {
-            toggleButton.setText(running ? "■ 停止" : "▶ 启动");
-            toggleButton.setBackground(rounded(running ? GREEN : IDLEBTN, dp(14)));
+            toggleButton.setText(running ? "断开" : "连接");
+            // 已连接保持绿色; 未连接淡灰区分, 深色文字保证可读。
+            toggleButton.setBackground(rippleBg(running ? GREEN
+                    : (darkTheme ? Color.rgb(74, 82, 78)
+                            : Color.rgb(214, 216, 210)), dp(999)));
+            toggleButton.setTextColor(running ? Color.WHITE
+                    : (darkTheme ? Color.rgb(232, 236, 232)
+                            : Color.rgb(82, 88, 84)));
         }
     }
 
@@ -1768,32 +2097,110 @@ public class MainActivity extends Activity {
             showTab(1);
             return;
         }
-        String[] items = new String[nodes.length()];
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(BG, dp(28)));
+        root.setPadding(dp(20), dp(18), dp(20), dp(14));
+        TextView title = text("切换节点", 19, TXT, true);
+        title.setPadding(dp(2), 0, 0, dp(12));
+        root.addView(title);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
         for (int i = 0; i < nodes.length(); i++) {
             JSONObject n = nodes.optJSONObject(i);
-            if (n == null) { items[i] = "?"; continue; }
-            items[i] = n.optString("remark", "节点") + "  ·  "
-                    + nodeSummary(n) + "  ·  "
-                    + delayText(n, true);
+            if (n == null) continue;
+            final int idx = i;
+            boolean selected = i == nodeSel;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(selected
+                    ? roundedStroke(SELROW, dp(18), ACCENT, dp(2))
+                    : rippleBg(CARD, dp(18)));
+            row.setElevation(dp(2));
+            row.setPadding(dp(16), dp(13), dp(14), dp(13));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(9);
+            row.setLayoutParams(lp);
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name = text(n.optString("remark", "节点"), 16, TXT, true);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            nameLp.rightMargin = dp(8);
+            name.setLayoutParams(nameLp);
+            titleRow.addView(name);
+            titleRow.addView(badge(nodeTypeLabel(nodeType(n)), ACCENT, CHIPBG));
+            texts.addView(titleRow);
+            TextView sub = text(n.optString("server", ""), 13, SUB, false);
+            sub.setPadding(0, dp(3), 0, 0);
+            texts.addView(sub);
+            row.addView(texts);
+            int dc = delayColor(n);
+            TextView delay = text(delayText(n, false), 12, dc, true);
+            delay.setTypeface(Typeface.MONOSPACE);
+            delay.setBackground(rounded(alphaOf(dc, darkTheme ? 40 : 30), dp(999)));
+            delay.setPadding(dp(8), dp(5), dp(8), dp(5));
+            delay.setSingleLine(true);
+            row.addView(delay);
+            if (selected) {
+                TextView check = text("✓", 18, ACCENT, true);
+                check.setPadding(dp(10), 0, 0, 0);
+                row.addView(check);
+            }
+            row.setOnClickListener(v -> {
+                boolean changed = nodeSel != idx;
+                nodeSel = idx;
+                saveNodes();
+                rebuildNodeList();
+                refreshHome();
+                toast("已选中 " + n.optString("remark", "")
+                        + " (" + nodeTypeLabel(nodeType(n)) + ")");
+                dlg.dismiss();
+                if (changed) scheduleAutoRestart("切换节点");
+            });
+            list.addView(row);
         }
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("切换节点")
-                .setSingleChoiceItems(items, nodeSel, (d, which) -> {
-                    boolean changed = nodeSel != which;
-                    nodeSel = which;
-                    saveNodes();
-                    rebuildNodeList();
-                    refreshHome();
-                    JSONObject n = selNode();
-                    toast("已选中 " + (n == null ? ""
-                            : n.optString("remark", "") + " ("
-                                    + nodeTypeLabel(nodeType(n)) + ")"));
-                    d.dismiss();
-                    if (changed) scheduleAutoRestart("切换节点");
-                })
-                .setNeutralButton("去节点页", (d, w) -> showTab(1))
-                .setNegativeButton("取消", null)
-                .show();
+        sv.addView(list);
+        root.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        Button toNodes = new Button(this);
+        toNodes.setText("管理节点");
+        toNodes.setTextColor(ACCENT);
+        toNodes.setTypeface(Typeface.DEFAULT_BOLD);
+        toNodes.setAllCaps(false);
+        toNodes.setBackground(rippleBg(FIELD, dp(999)));
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        btnLp.topMargin = dp(6);
+        toNodes.setLayoutParams(btnLp);
+        toNodes.setOnClickListener(v -> { dlg.dismiss(); showTab(1); });
+        root.addView(toNodes);
+        dlg.setContentView(root);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+                    Color.TRANSPARENT));
+            WindowManager.LayoutParams wl = w.getAttributes();
+            wl.width = WindowManager.LayoutParams.MATCH_PARENT;
+            wl.height = (int) (getResources().getDisplayMetrics().heightPixels * 0.78f);
+            wl.gravity = Gravity.BOTTOM;
+            w.setAttributes(wl);
+            w.setWindowAnimations(android.R.style.Animation_InputMethod);
+        }
+        dlg.show();
     }
 
     @Override
@@ -1844,13 +2251,12 @@ public class MainActivity extends Activity {
         final String speed = "↑" + up + " ↓" + down;
         JSONObject sel = selNode();
         boolean tunnel = sel != null && "tsubasa".equals(nodeType(sel));
-        refreshTransportLabel(tunnel, CoreService.running);
+        // 每秒刷新主页状态行: VPN 撤销/核心异常后 running 变
+        // false, 主页及时改未连接不留 stale 的已连接。
+        refreshHome();
         if (!CoreService.running || !tunnel) {
             // 普通节点没有隧道控制面: 延迟显示手动测速值, 丢包无数据
             controlRttValid = false;
-            fallbackRtt = "--";
-            fallbackRttAt = 0;
-            lastSocksProbeAt = 0;
             lastControlPollAt = 0;
             cachedLoss = "--";
             cachedRecovered = "--";
@@ -1869,18 +2275,39 @@ public class MainActivity extends Activity {
         }
         if (rttLabel != null) rttLabel.setText("延迟");
         speedView.setText(speed);
-        maybeSocksProbe();
+        // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计
+        // 再轮询, 防新旧计数差分混算 (新 delivered 快速超过旧
+        // 样本时计数回退检测抓不到, 窗口会串会话)。
+        int curPort = prefs.getInt("runtimeControlPort", 9301);
+        if (CoreService.switchDoneAt != lastSwitchDoneAt
+                || (lastStatsPort != -1 && curPort != lastStatsPort)) {
+            lastSwitchDoneAt = CoreService.switchDoneAt;
+            resetStatsDisplay();
+        }
+        lastStatsPort = curPort;
+        if (restartInProgress || CoreService.switchInProgress) {
+            // 切换中旧 control 已死/新 control 未起: 显示 --,
+            // 不轮询旧会话、不把旧样本塞回窗口。
+            lossView.setText("--");
+            recoveredView.setText("--");
+            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+            renderPaths("");
+            rttView.setText(cachedRtt);
+            return;
+        }
+        // tsubasa 恒集成 TUN 无 SOCKS 监听, 延迟只靠 control,
+        // TUN 开关关也不启动 SOCKS 延迟探针。
         // control 每 3 秒查一次; 未到时间只刷新速度, 丢包/延迟显示缓存。
         if (now - lastControlPollAt < 3000) {
             lossView.setText(cachedLoss);
             recoveredView.setText(cachedRecovered);
             if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
             renderPaths(cachedPathsJson);
-            rttView.setText(!"--".equals(cachedRtt) ? cachedRtt
-                    : (now - fallbackRttAt < 30000 ? fallbackRtt : "--"));
+            rttView.setText(cachedRtt);
             return;
         }
         lastControlPollAt = now;
+        final int epoch = statsEpoch;
         new Thread(() -> {
             String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", rtt = "--";
             String pathsJson = "";
@@ -1912,20 +2339,43 @@ public class MainActivity extends Activity {
                 }
                 if (stats != null) {
                     long delivered = Math.max(0, stats.optLong("delivered", 0));
-                    long recovered = Math.max(0, stats.optLong("recovered", 0));
-                    // 已补回: recovered 是 delivered 的子集 (delivered 已含补回包)。
-                    if (delivered > 0) {
-                        recoveredText = String.format(java.util.Locale.US, "%.1f%%",
-                                recovered * 100.0 / delivered);
-                    }
+                    // 合并口径: TCP 走 streams 绕过 FEC, FEC 数据报
+                    // 样本太少 (真机 fec_delivered=8) 单独算恒 --。
+                    // 已补回 = (fec_recovered + stream_rebuilt)
+                    // / delivered, 残余 L 用 wire loss_pct 同步合并。
+                    long fecRecovered = stats.has("fec_recovered")
+                            ? Math.max(0, stats.optLong("fec_recovered", 0))
+                            : Math.max(0, stats.optLong("recovered", 0));
+                    long streamRebuilt = Math.max(0,
+                            stats.optLong("stream_rebuilt", 0));
+                    long mergedRecovered = fecRecovered + streamRebuilt;
+                    // 新会话初期: delivered 涨得快但 wire 丢包估计
+                    // 还没样本, loss_pct 是 FEC/stream 回退值 (可达
+                    // 50%), 补回计数还没起来恒 0。loss_known 为假
+                    // 时三项都显示 --, 不拿回退值冒充实测。
+                    boolean lossKnown = stats.has("loss_known")
+                            ? stats.optBoolean("loss_known", false)
+                            : delivered >= 200;
+                    boolean enoughSamples = delivered >= 50 && lossKnown;
                     // 下行丢包只用 stats.loss_pct (下行原始丢包), 不再被 paths 上行覆盖。
-                    boolean hasLoss = stats.has("loss_pct");
-                    double lossPct = hasLoss ? stats.optDouble("loss_pct", 0) : 0;
-                    if (delivered > 0 && hasLoss) {
+                    boolean hasLoss = stats.has("loss_pct") && lossKnown;
+                    double lossPct = stats.has("loss_pct")
+                            ? stats.optDouble("loss_pct", 0) : 0;
+                    if (hasLoss && enoughSamples) {
                         loss = String.format(java.util.Locale.US, "%.1f%%", lossPct);
                     }
-                    residualText = updateResidualWindow(System.currentTimeMillis(),
-                            delivered, recovered, lossPct, hasLoss);
+                    String residualRaw = updateResidualWindow(
+                            System.currentTimeMillis(),
+                            delivered, mergedRecovered, lossPct, hasLoss);
+                    residualText = enoughSamples ? residualRaw : "--";
+                    // 已补回用窗口差分 (近 60 秒 Δrecovered/Δdelivered),
+                    // 不用累计: 累计分母含切换后早期未补偿流量,
+                    // 补回会被长期稀释成 0。窗口样本不足才累计兜底,
+                    // 且 delivered<200 不显示 (初期恒 0 无意义)。
+                    if (enoughSamples) {
+                        recoveredText = windowRecoveredText(
+                                delivered, mergedRecovered);
+                    }
                     double r = stats.optDouble("rtt_ms", 0);
                     if (r <= 0) r = stats.optDouble("min_rtt_ms", 0);
                     if (r > 0) {
@@ -1937,22 +2387,28 @@ public class MainActivity extends Activity {
                     pathsJson = paths.toString();
                 }
                 if (paths != null && paths.length() > 0) {
-                    double bestLoss = -1;
                     long bestRtt = -1;
+                    // 上行丢包: 活跃轨按 sent 加权平均 (paths.loss 是
+                    // 本端发出、对方报告的上行丢包), 不取最小值报喜;
+                    // 无活跃轨或活跃轨 sent 合计 0 显示 --。
+                    double weightedLoss = 0;
+                    long sentSum = 0;
                     for (int i = 0; i < paths.length(); i++) {
                         JSONObject pa = paths.optJSONObject(i);
                         if (pa == null || pa.optBoolean("dead", false)) continue;
-                        if (pa.has("received") && pa.optLong("received", 0) == 0) continue;
-                        if (pa.has("loss")) {
-                            double l = pa.optDouble("loss", 0) * 100;
-                            if (bestLoss < 0 || l < bestLoss) bestLoss = l;
+                        if (pa.optBoolean("active", false) && pa.has("loss")) {
+                            long sent = Math.max(0, pa.optLong("sent", 0));
+                            weightedLoss += pa.optDouble("loss", 0) * sent;
+                            sentSum += sent;
                         }
+                        if (pa.has("received") && pa.optLong("received", 0) == 0) continue;
                         long r = pa.optLong("rtt_ms", -1);
                         if (r > 0 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
                     }
-                    if (bestLoss >= 0) {
-                        // paths 是上行丢包 (本端发出、对方报告), 只进小字行。
-                        uplinkText = String.format(java.util.Locale.US, "%.1f%%", bestLoss);
+                    if (sentSum > 0) {
+                        double upPct = weightedLoss / sentSum * 100;
+                        uplinkText = upPct > 0 && upPct < 0.05 ? "<0.1%"
+                                : String.format(java.util.Locale.US, "%.1f%%", upPct);
                     }
                     if (bestRtt > 0) rtt = bestRtt + " ms";
                 }
@@ -1961,12 +2417,13 @@ public class MainActivity extends Activity {
                     statusDiag(controlRttValid ? "stats-ok" : "stats-zero",
                             "延迟诊断: control stats=" + truncate(stats.toString(), 500)
                                     + ", paths=" + (paths == null ? 0 : paths.length())
+                            + " " + truncate(pathsJson, 400)
                                     + ", 解析延迟=" + rtt + ", 解析下行丢包=" + loss
                                     + ", 解析已补回=" + recoveredText
                                     + ", 解析上行丢包=" + uplinkText
                                     + ", 解析残余丢包=" + residualText
                                     + (controlRttValid ? ""
-                                            : ", 改用 SOCKS+HTTP HEAD 首字节兜底实测"));
+                                            : " (集成模式无 SOCKS 探针, 延迟等 control)"));
                 }
             } catch (Exception e) {
                 controlRttValid = false;
@@ -1974,15 +2431,14 @@ public class MainActivity extends Activity {
                         "延迟诊断: control /status 请求失败: "
                                 + e.getClass().getSimpleName()
                                 + (e.getMessage() == null ? "" : ": " + e.getMessage())
-                                + ", 改用 SOCKS+HTTP HEAD 首字节兜底实测");
+                                + " (集成模式无 SOCKS 探针, 延迟等 control)");
             }
+            if (epoch != statsEpoch) return; // 切换已发生, 旧结果作废
             final String lossF = loss;
             final String recoveredF = recoveredText;
             final String lossNoteF = "上行丢包 " + uplinkText
                     + " · 残余丢包 " + residualText;
-            final String rttF = !"--".equals(rtt) ? rtt
-                    : (System.currentTimeMillis() - fallbackRttAt < 30000
-                            ? fallbackRtt : "--");
+            final String rttF = rtt;
             cachedLoss = lossF;
             cachedRecovered = recoveredF;
             cachedLossNote = lossNoteF;
@@ -2003,6 +2459,24 @@ public class MainActivity extends Activity {
         synchronized (lossSamples) { lossSamples.clear(); }
     }
 
+    // 切节点/重启/停止: 统计全清零显示 --, 旧轮询结果作废。
+    // 只清采样窗不够: 缓存的旧丢包/补回会一直显示到下次轮询,
+    // 切换期间轮询旧 control 还会把旧会话样本重新塞回窗口。
+    private void resetStatsDisplay() {
+        statsEpoch++;
+        clearLossWindow();
+        cachedLoss = "--";
+        cachedRecovered = "--";
+        cachedLossNote = "上行丢包 -- · 残余丢包 --";
+        cachedPathsJson = "";
+        cachedRtt = "--";
+        lastControlPollAt = 0;
+        if (lossView != null) lossView.setText("--");
+        if (recoveredView != null) recoveredView.setText("--");
+        if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+        renderPaths("");
+    }
+
     // 残余丢包换算 (纯逻辑, 供自检): L=窗口平均下行原始丢包 (小数),
     // M=窗口内 Δrecovered/Δdelivered。残余=(L-M)/(1-M) 夹 0..1;
     // 样本不足或 loss_pct 全 0 但 recovered 有增量 (数据矛盾) 返回 null 显示 --。
@@ -2019,11 +2493,11 @@ public class MainActivity extends Activity {
     }
 
     // 累计兜底 (闲置/轻流量窗口 Δdelivered<20 时用): M=累计 recovered/delivered,
-    // L=窗口平均 loss_pct。delivered<5 样本太少仍 --; loss_pct 全 0 但 recovered>0
-    // 数据矛盾仍 --。例: delivered=7、recovered=1、loss 14.3% -> 残余 0.0%。
+    // L=窗口平均 loss_pct。delivered<50 样本太少仍 -- (与主页显示
+    // 门槛一致); loss_pct 全 0 但 recovered>0 数据矛盾仍 --。
     static Double residualCumulativeFraction(double avgLoss, long delivered,
                                              long recovered, boolean lossAllZero) {
-        if (delivered < 5) return null;
+        if (delivered < 50) return null;
         if (lossAllZero && recovered > 0) return null;
         double m = recovered / (double) delivered;
         if (m >= 1) return null;
@@ -2075,15 +2549,40 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 同类诊断最多每 60 秒写一次; 类别变化时立即写, 避免每秒轮询刷屏。
+    // 窗口补回比例: 采样窗首尾差分; 窗口 Δdelivered<50 时
+    // 累计兜底 (delivered>=200 才有意义)。
+    private String windowRecoveredText(long delivered, long recovered) {
+        synchronized (lossSamples) {
+            if (lossSamples.size() >= 2) {
+                LossSample first = lossSamples.get(0);
+                long dd = delivered - first.delivered;
+                long dr = recovered - first.recovered;
+                if (dd >= 50 && dr >= 0) {
+                    return String.format(java.util.Locale.US, "%.1f%%",
+                            dr * 100.0 / dd);
+                }
+            }
+        }
+        if (delivered >= 200) {
+            return String.format(java.util.Locale.US, "%.1f%%",
+                    recovered * 100.0 / delivered);
+        }
+        return "--";
+    }
+
+    // 延迟诊断限流: 同类最多每 60 秒一条; 类别变化 (ok/zero/error
+    // 来回跳) 也受全局 30 秒下限, 否则状态抖动时每 3 秒一条,
+    // 500 行日志几分钟就被诊断冲掉, 断联原因找不回来。
     private void statusDiag(String key, String message) {
         long now = System.currentTimeMillis();
         synchronized (this) {
+            if (now - lastStatusDiagAnyAt < 30000) return;
             if (key.equals(lastStatusDiagKey) && now - lastStatusDiagAt < 60000) {
                 return;
             }
             lastStatusDiagKey = key;
             lastStatusDiagAt = now;
+            lastStatusDiagAnyAt = now;
         }
         LogBus.add(message);
     }
@@ -2102,126 +2601,55 @@ public class MainActivity extends Activity {
         }
     }
 
-    // control stats 没给出 RTT 时的兜底: 每 15 秒经本机 SOCKS5 连
-    // 1.1.1.1:80 发 HTTP HEAD, 等响应首字节计时。yamabiko 可能本地
-    // 立即回 SOCKS CONNECT 成功, 只测 CONNECT 会变成本机握手时间;
-    // 等 HTTP 响应首字节才包含经隧道到目标再返回的真实往返。
-    private void maybeSocksProbe() {
-        if (controlRttValid) return;
-        long now = System.currentTimeMillis();
-        if (now - lastSocksProbeAt < 15000) return;
-        if (!socksProbing.compareAndSet(false, true)) return;
-        lastSocksProbeAt = now;
-        final int port = socksPortPref();
-        new Thread(() -> {
-            try {
-                long ms = socksHttpHeadProbe(port);
-                fallbackRtt = ms + " ms";
-                fallbackRttAt = System.currentTimeMillis();
-                statusDiag("fallback-ok",
-                        "延迟诊断: SOCKS 127.0.0.1:" + port
-                                + " -> HTTP HEAD 1.1.1.1:80 首字节兜底实测=" + ms + " ms");
-                runOnUiThread(() -> {
-                    JSONObject sel = selNode();
-                    if (CoreService.running && sel != null
-                            && "tsubasa".equals(nodeType(sel))
-                            && !controlRttValid) {
-                        rttView.setText(fallbackRtt);
-                        if (rttLabel != null) rttLabel.setText("延迟");
-                    }
-                });
-            } catch (Exception e) {
-                fallbackRtt = "--";
-                fallbackRttAt = 0;
-                statusDiag("fallback-error:" + e.getClass().getSimpleName(),
-                        "延迟诊断: SOCKS 127.0.0.1:" + port
-                                + " -> HTTP HEAD 1.1.1.1:80 首字节兜底实测失败: "
-                                + e.getClass().getSimpleName()
-                                + (e.getMessage() == null ? "" : ": " + e.getMessage()));
-            } finally {
-                socksProbing.set(false);
-            }
-        }, "socks-rtt-probe").start();
-    }
-
-    private static long socksHttpHeadProbe(int port) throws Exception {
-        long start = System.nanoTime();
-        try (Socket sock = new Socket()) {
-            sock.connect(new InetSocketAddress("127.0.0.1", port), 1500);
-            sock.setSoTimeout(3000);
-            OutputStream out = sock.getOutputStream();
-            InputStream in = sock.getInputStream();
-            // SOCKS5 greeting: VER=5, one method, NO AUTH.
-            out.write(new byte[]{0x05, 0x01, 0x00});
-            out.flush();
-            byte[] greeting = readExactly(in, 2);
-            if (greeting[0] != 0x05 || greeting[1] != 0x00) {
-                throw new IllegalStateException("SOCKS greeting rejected");
-            }
-            // CONNECT 1.1.1.1:80 (IPv4).
-            out.write(new byte[]{0x05, 0x01, 0x00, 0x01,
-                    0x01, 0x01, 0x01, 0x01, 0x00, 0x50});
-            out.flush();
-            byte[] head = readExactly(in, 4);
-            if (head[0] != 0x05) {
-                throw new IllegalStateException("SOCKS reply version " + head[0]);
-            }
-            if (head[1] != 0x00) {
-                throw new IllegalStateException("SOCKS CONNECT rep=" + head[1]);
-            }
-            int atyp = head[3] & 0xFF;
-            if (atyp == 0x01) {
-                readExactly(in, 6); // IPv4 + port
-            } else if (atyp == 0x03) {
-                int len = in.read();
-                if (len < 0) throw new IllegalStateException("SOCKS reply truncated");
-                readExactly(in, len + 2); // domain + port
-            } else if (atyp == 0x04) {
-                readExactly(in, 18); // IPv6 + port
-            } else {
-                throw new IllegalStateException("SOCKS reply atyp=" + atyp);
-            }
-            // SOCKS 成功可能只是 yamabiko 本地回的, 不代表已到目标。
-            // 发 HTTP HEAD 并等响应首字节, 这才走完整条隧道往返。
-            out.write(("HEAD / HTTP/1.1\r\n"
-                    + "Host: one.one.one.one\r\n"
-                    + "User-Agent: TsuXray/1.0\r\n"
-                    + "Connection: close\r\n\r\n")
-                    .getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-            int first = in.read();
-            if (first < 0) {
-                throw new IllegalStateException("HTTP HEAD 无响应");
-            }
-            if (first != 'H') {
-                throw new IllegalStateException(
-                        "HTTP HEAD 响应首字节异常: " + first);
-            }
-            return Math.max(1, (System.nanoTime() - start) / 1000000L);
-        }
-    }
-
-    private static byte[] readExactly(InputStream in, int n) throws Exception {
-        byte[] buf = new byte[n];
-        int off = 0;
-        while (off < n) {
-            int r = in.read(buf, off, n - off);
-            if (r < 0) throw new IllegalStateException("SOCKS reply truncated");
-            off += r;
-        }
-        return buf;
-    }
-
     // ---------- settings / toggle ----------
 
+    // 当前活动栈是否集成模式 (以 CoreService 落盘的 runtime
+    // 规格为准, 不是界面选中节点: 切换未完成时活动栈才是真模式)。
+    private boolean runningIntegrated() {
+        return CoreService.running
+                && prefs.getBoolean("runtimeIntegrated", false);
+    }
+
+    // FEC target: 用户可改数值, 默认 0.001 (均衡); 0.0005 强力,
+    // 0.0001 极致。非法/越界回退默认, 规范化去尾零。
+    private String fecTargetText() {
+        return normalizeFecTarget(prefs.getString("fecTarget", "0.001"));
+    }
+
+    private static String normalizeFecTarget(String s) {
+        try {
+            java.math.BigDecimal v = new java.math.BigDecimal(
+                    s == null ? "" : s.trim());
+            if (v.signum() <= 0
+                    || v.compareTo(new java.math.BigDecimal("0.1")) > 0) {
+                return "0.001";
+            }
+            return v.stripTrailingZeros().toPlainString();
+        } catch (Exception e) {
+            return "0.001";
+        }
+    }
+
     private String settingsSignature() {
+        if (runningIntegrated()) {
+            // 集成核心只吃规则模式/IPv6/心跳/分应用; DNS、SOCKS
+            // 端口、TUN 开关、Xray 日志改了不触发无关重启
+            // (下次切普通节点/手动重启时自然生效)。
+            return "integrated|"
+                    + prefs.getInt("ruleMode", 0) + "|"
+                    + prefs.getInt("ipv6Mode", 0) + "|"
+                    + prefs.getInt("heartbeatMode", 0) + "|"
+                    + fecTargetText() + "|"
+                    + prefs.getInt("appMode", 0);
+        }
         return prefs.getString("dnsDirect", DEFAULT_DNS_DIRECT) + "|"
                 + prefs.getString("dnsProxy", "https://1.1.1.1/dns-query") + "|"
                 + prefs.getString("port", "1080") + "|"
                 + prefs.getBoolean("tun", true) + "|"
                 + prefs.getInt("ruleMode", 0) + "|"
                 + prefs.getInt("ipv6Mode", 0) + "|"
-                + prefs.getInt("logLevel", 1) + "|"
+                + prefs.getInt("logLevel", 0) + "|"
+                + prefs.getInt("heartbeatMode", 0) + "|"
                 + prefs.getInt("appMode", 0);
     }
 
@@ -2233,6 +2661,9 @@ public class MainActivity extends Activity {
             ipv6Spinner.setOnItemSelectedListener(spinnerListener);
         }
         logSpinner.setOnItemSelectedListener(spinnerListener);
+        if (heartbeatSpinner != null) {
+            heartbeatSpinner.setOnItemSelectedListener(spinnerListener);
+        }
         for (Switch sw : new Switch[]{tunSwitch}) {
             sw.setOnCheckedChangeListener((b, checked) -> saveSettings());
         }
@@ -2248,6 +2679,9 @@ public class MainActivity extends Activity {
         dnsDirectInput.setOnFocusChangeListener(focusListener);
         dnsProxyInput.setOnFocusChangeListener(focusListener);
         portInput.setOnFocusChangeListener(focusListener);
+        if (fecTargetInput != null) {
+            fecTargetInput.setOnFocusChangeListener(focusListener);
+        }
     }
 
     private void saveSettings() {
@@ -2263,12 +2697,24 @@ public class MainActivity extends Activity {
                         ? prefs.getInt("ipv6Mode", 0)
                         : ipv6Spinner.getSelectedItemPosition())
                 .putInt("logLevel", logSpinner == null
-                        ? prefs.getInt("logLevel", 1)
+                        ? prefs.getInt("logLevel", 0)
                         : logSpinner.getSelectedItemPosition())
+                .putInt("heartbeatMode", heartbeatSpinner == null
+                        ? prefs.getInt("heartbeatMode", 0)
+                        : heartbeatSpinner.getSelectedItemPosition())
                 .putInt("appMode", appModeSpinner2 == null
                         ? prefs.getInt("appMode", 0)
                         : appModeSpinner2.getSelectedItemPosition())
+                .putString("fecTarget", fecTargetInput == null
+                        ? fecTargetText()
+                        : normalizeFecTarget(
+                                fecTargetInput.getText().toString()))
                 .apply();
+        if (fecTargetInput != null
+                && !fecTargetText().equals(
+                        fecTargetInput.getText().toString().trim())) {
+            fecTargetInput.setText(fecTargetText());
+        }
         refreshAppEntry();
         refreshHome();
         if (!before.equals(settingsSignature())) {
@@ -2283,7 +2729,7 @@ public class MainActivity extends Activity {
     // 运行中改配置自动重启生效; 未运行只保存。短时间多次改动合并成一次。
     private void scheduleAutoRestart(String reason) {
         if (suppressAutoRestart || !CoreService.running) return;
-        clearLossWindow(); // 重启/切节点后采样窗不串旧数据
+        resetStatsDisplay(); // 重启/切节点后统计不串旧会话
         LogBus.add("配置变更 (" + reason + "), 将自动重启生效");
         if (restartInProgress) {
             restartQueued = true;
@@ -2329,8 +2775,14 @@ public class MainActivity extends Activity {
         poll[0] = () -> {
             boolean done = !CoreService.switchInProgress
                     && CoreService.switchDoneAt >= startedAt - 1000;
-            if (!done && System.currentTimeMillis() - startedAt < 25000
-                    && CoreService.running) {
+            // 集成顺序切换启动最长约 25 秒, mismatch/下载版回退
+            // 重试再约 25 秒, 失败回滚再约 25 秒: 至少等 95 秒,
+            // 且切换还在进行就继续等 (180 秒硬顶防标志卡死)。
+            long waited = System.currentTimeMillis() - startedAt;
+            if (!done && CoreService.running
+                    && (waited < 95000
+                            || (CoreService.switchInProgress
+                                    && waited < 180000))) {
                 statusHandler.postDelayed(poll[0], 400);
                 return;
             }
@@ -2357,6 +2809,7 @@ public class MainActivity extends Activity {
     private void toggle() {
         if (CoreService.running) {
             cancelAutoRestart();
+            resetStatsDisplay();
             Intent i = new Intent(this, CoreService.class);
             i.setAction(CoreService.ACTION_STOP);
             startService(i);
@@ -2435,14 +2888,20 @@ public class MainActivity extends Activity {
             specXrayPort = xrayBase;
             specControlPort = 9301;
         }
+        // 双模式判定: tsubasa 恒集成核心 TUN 直喂 (TUN 开关只
+        // 影响普通节点); 普通节点 = Xray+hev (TUN 关纯 SOCKS)。
+        boolean integrated = tsubasaNode;
         try {
             if (tsubasaNode) {
                 writeConfig(n, server, password, specCoreSocksPort,
                         specControlPort,
-                        specSet == 0 ? "config.toml" : "config-next.toml");
+                        specSet == 0 ? "config.toml" : "config-next.toml",
+                        integrated);
             }
-            writeXrayConfig(specCoreSocksPort, n, specXrayPort,
-                    specSet == 0 ? "xray.json" : "xray-next.json");
+            if (!integrated) {
+                writeXrayConfig(specCoreSocksPort, n, specXrayPort,
+                        specSet == 0 ? "xray.json" : "xray-next.json");
+            }
         } catch (Exception e) {
             toast("写配置失败: " + e);
             return false;
@@ -2450,22 +2909,38 @@ public class MainActivity extends Activity {
         if (restart) {
             LogBus.add("自动重启核心, 应用新配置…");
         } else {
-            LogBus.clear();
-            logView.setText("");
+            // 不清日志: 上次断联的记录 (含落盘恢复的) 要留着看原因,
+            // 只加分隔行。显式清空在日志页按钮。
+            LogBus.add("—— 新连接 ——");
         }
-        LogBus.add(ipv6LogLine(prefs.getInt("ipv6Mode", 0),
-                "tsubasa".equals(type)));
+        if (integrated) {
+            int ruleMode = Math.min(2, Math.max(0,
+                    prefs.getInt("ruleMode", 0)));
+            LogBus.add("集成模式: tsubasa 集成核心 TUN 直喂 (不启动 "
+                    + "Xray/hev/yamabiko 子进程), 规则="
+                    + RULE_MODES[ruleMode] + " (android.mode="
+                    + new String[]{"split", "global", "direct"}[ruleMode]
+                    + "), control=127.0.0.1:" + specControlPort
+                    + ", MTU 1380, 无 SOCKS 监听");
+            int ipv6Mode = prefs.getInt("ipv6Mode", 0);
+            LogBus.add("IPv6: 集成配置 route.ipv6="
+                    + (ipv6Mode == 2 ? "direct (允许, 绕隧道直连)"
+                            : "block (自动/禁止, 隧道内拒绝逼回 IPv4)"));
+        } else {
+            LogBus.add(ipv6LogLine(prefs.getInt("ipv6Mode", 0),
+                    "tsubasa".equals(type)));
+        }
         if ("tsubasa".equals(type)) {
             LogBus.add("隧道多路径 paths=4 (UDP 生效, TCP 回退时不生效;"
                     + " control paths 数组长度可核对)");
             LogBus.add(nodeCc(n)
                     ? "Copa 拥塞控制 cc 开 (实验功能, 服务端须同步 -cc)"
                     : "Copa 拥塞控制 cc 关");
-            LogBus.add("FEC target=0.001 (残余丢包预算)"
+            LogBus.add("FEC target=" + fecTargetText() + " (残余丢包预算)"
                     + (nodeObfs(n) ? ", obfs prefix=tls (伪装 TLS 记录头)"
                             : ", obfs 关"));
         }
-        if (tunSwitch.isChecked()) {
+        if (integrated || tunSwitch.isChecked()) {
             Intent vpn = VpnService.prepare(this);
             if (vpn != null) {
                 pendingVpnRestart = restart;
@@ -2481,11 +2956,13 @@ public class MainActivity extends Activity {
     private void startCoreService(int portNum, boolean restart) {
         Intent i = new Intent(this, CoreService.class);
         i.setAction(restart ? CoreService.ACTION_RESTART : CoreService.ACTION_START);
-        i.putExtra("tun", tunSwitch.isChecked());
-        i.putExtra("port", portNum);
         JSONObject sel = selNode();
+        boolean tsu = sel != null && "tsubasa".equals(nodeType(sel));
+        i.putExtra("tun", tsu || tunSwitch.isChecked());
+        i.putExtra("port", portNum);
         i.putExtra("noYamabiko",
                 sel != null && !"tsubasa".equals(nodeType(sel)));
+i.putExtra("integrated", tsu);
         i.putExtra("bypass", prefs.getString("bypass", ""));
         i.putExtra("appMode", prefs.getInt("appMode", 0));
         i.putExtra("specSet", specSet);
@@ -2504,10 +2981,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if ((requestCode == 10 || requestCode == 11)
+        if ((requestCode == 10 || requestCode == 11 || requestCode == 12)
                 && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
-            importCore(data.getData(), requestCode == 10 ? "xray" : "yamabiko");
+            importCore(data.getData(), requestCode == 10 ? "xray"
+                    : requestCode == 12 ? "gojni" : "yamabiko");
             return;
         }
         if (requestCode == 2) {
@@ -2527,13 +3005,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    // yamabiko/集成核心共用配置。集成模式 (tsubasa 恒集成): 去掉
+    // socks-listen (TUN fd 直喂, 无 SOCKS 监听), control 初次启动
+    // 9301 (切换时用备用端口避开旧栈, 主页按 runtimeControlPort
+    // 轮询), 加 android.mode 规则映射与 direct-domains 路径,
+    // tun-mtu=1380 与 TunService establish MTU 对齐。其余节点
+    // 参数 (paths=4/fec/obfs/cc/transport) 两模式一致。
     private void writeConfig(JSONObject node, String server, String password,
-                             int port, int controlPort, String file)
+                             int port, int controlPort, String file,
+                             boolean integrated)
             throws Exception {
+        int ruleMode = Math.min(2, Math.max(0, prefs.getInt("ruleMode", 0)));
+        String androidMode = new String[]{"split", "global", "direct"}[ruleMode];
         String cfg = "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
                 + "password = \"" + tomlEscape(password) + "\"\n"
-                + "socks-listen = \"127.0.0.1:" + port + "\"\n"
+                + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
                 + "tun-addr = \"10.9.0.2/24\"\n"
+                + (integrated ? "tun-mtu = 1380\n" : "")
                 + "transport = \"" + nodeTransport(node) + "\"\n"
                 // 官方多路径: 4 条 socket/源端口各测丢包选优 (顶层字段,
                 // configvalidate 允许 1..16)。auto/tcp 在 relay 层都映射
@@ -2546,13 +3034,30 @@ public class MainActivity extends Activity {
                 // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
                 // TLS 记录头, 服务端两种都能解、不需改服务端。
                 + "\n[fec]\nenabled = " + nodeFec(node)
-                + "\ntarget = 0.001\n"
+                + "\ntarget = " + fecTargetText() + "\n"
                 + "\n[obfs]\nenabled = " + nodeObfs(node)
                 + (nodeObfs(node) ? "\nprefix = \"tls\"\n" : "\n")
                 // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
                 + "\n[cc]\nenabled = " + nodeCc(node)
                 + "\ncompete = false\n"
-                + "\n[streams]\ntcp = true\n";
+                + "\n[streams]\ntcp = true\n"
+                // IPv6 三档映射: 允许=direct (绕隧道直连), 自动/
+                // 禁止=block (隧道内拒绝逼回 IPv4); 改档保留重启。
+                + (integrated
+                        ? "\n[route]\nipv6 = \""
+                                + (prefs.getInt("ipv6Mode", 0) == 2
+                                        ? "direct" : "block")
+                                + "\"\n"
+                        : "")
+                // conf 解析器不支持顶层点号键 (validName 无 '.'), 必须
+                // 写 [android] 段; 放最后避免后续根键被吞进该段。
+                + (integrated
+                        ? "\n[android]\nmode = \"" + androidMode + "\"\n"
+                                + "direct-domains = \""
+                                + tomlEscape(new File(getFilesDir(),
+                                        "direct-domains.txt")
+                                        .getAbsolutePath()) + "\"\n"
+                        : "");
         writeFile(file, cfg);
     }
 
@@ -2654,7 +3159,7 @@ public class MainActivity extends Activity {
                 || v6Port == socksPortPref()
                 || v6Port == prefs.getInt("runtimeXrayPort", -1)) v6Port++;
         String logLevel = LOG_LEVELS[Math.min(2, Math.max(0,
-                logSpinner == null ? prefs.getInt("logLevel", 1)
+                logSpinner == null ? prefs.getInt("logLevel", 0)
                         : logSpinner.getSelectedItemPosition()))];
         // 代理 DNS 双服务器并行: 用户值 + 8.8.8.8 (用户值已是它则不重复);
         // serveStale 过期先用旧结果后台刷新; disableFallbackIfMatch 保住
@@ -3487,7 +3992,7 @@ public class MainActivity extends Activity {
         form.setBackgroundColor(CARD);
         EditText url = dialogInput("https://… 订阅地址", 2);
         url.setText(prefs.getString("subUrl", ""));
-        form.addView(label("订阅地址 (拉取后批量导入, 走本机代理回退直连)"));
+        form.addView(label("订阅地址 (拉取后批量导入, 多线路回退)"));
         form.addView(url);
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("订阅导入")
@@ -3524,7 +4029,8 @@ public class MainActivity extends Activity {
     }
 
     // 导入入口: 分享链接逐行 / http(s) 订阅拉取 / 整段 base64 订阅内容。
-    // 订阅拉取走 routesFor 回退 (本机 SOCKS -> 直连 -> 镜像), 异步执行。
+    // 订阅拉取走 routesFor 回退 (普通模式本机 SOCKS -> 直连 ->
+    // 镜像; 集成模式跳过 SOCKS), 异步执行。
     private void importFromText(String text) {
         List<String> lines = new ArrayList<>();
         List<String> subUrls = new ArrayList<>();
@@ -3549,7 +4055,7 @@ public class MainActivity extends Activity {
             finishImport(lines, new ArrayList<>());
             return;
         }
-        toast("拉取订阅中…(优先走本机代理)");
+        toast("拉取订阅中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
             List<String> all = new ArrayList<>(lines);
             List<String> errors = new ArrayList<>();
@@ -3871,23 +4377,30 @@ public class MainActivity extends Activity {
         return prefs.getString("yamabikoSelected", "builtin");
     }
 
+    // TUN 集成核心 (.so) 独立选版, 与 SOCKS 的 yamabikoSelected 互不带动。
+    private String gojniSelected() {
+        String v = prefs.getString("gojniSelected", "builtin");
+        return v == null || v.isEmpty() ? "builtin" : v;
+    }
+
+    private static String coreKindLabel(String kind) {
+        if ("xray".equals(kind)) return "Xray";
+        if ("gojni".equals(kind)) return "TUN 集成";
+        return "SOCKS 隧道";
+    }
+
     private void refreshVersions() {
         if (versionView == null) return;
         String xs = xraySelected();
-        String ys = yamabikoSelected();
-        String yamaLine;
-        String tsubasaLine;
-        if ("builtin".equals(ys)) {
-            yamaLine = VER_YAMABIKO + " (内置)";
-            tsubasaLine = VER_TSUBASA + " (内置)";
-        } else if (ys.startsWith("android-")) {
-            // fork 自动编译的 release tag: yamabiko+tsubasa 同一次编译
-            yamaLine = "yamabiko " + ys + " (bigcow666/yamabiko 下载版)";
-            tsubasaLine = "tsubasa 随 " + ys
-                    + " 同编译 (bigcow666/yamabiko 下载版)";
+        String gs = gojniSelected();
+        String tunLine;
+        if ("builtin".equals(gs)) {
+            tunLine = "TUN 集成核心 内置 (" + VER_TSUBASA + ")";
+        } else if (gs.startsWith("android-")) {
+            tunLine = "TUN 集成核心 " + gs
+                    + " (bigcow666/yamabiko 下载版)";
         } else {
-            yamaLine = "yamabiko " + ys + " (自定义/导入版)";
-            tsubasaLine = "tsubasa 随 " + ys + " 同编译 (自定义/导入版)";
+            tunLine = "TUN 集成核心 " + gs + " (自定义/导入版)";
         }
         String xrayLine;
         if ("builtin".equals(xs)) {
@@ -3898,12 +4411,17 @@ public class MainActivity extends Activity {
             xrayLine = "Xray " + xs + " (自定义/导入版)";
         }
         versionView.setText("TsuXray App " + currentVersionName() + "\n"
-                + yamaLine + "\n" + tsubasaLine + "\n"
+                + tunLine + "\n"
                 + xrayLine + "\n" + VER_HEV);
         if (yamaEntrySub != null) {
-            yamaEntrySub.setText(coreEntrySub(
-                    "builtin".equals(ys) ? "内置" : ys,
-                    latestUnusedCore("yamabiko", ys)));
+            String unusedG = latestUnusedCore("gojni", gs);
+            String sub = "TUN 当前 " + ("builtin".equals(gs) ? "内置" : gs);
+            if (unusedG != null) {
+                sub += " · 已下载 TUN " + unusedG + " 未切换";
+            } else {
+                sub += " · 切换/更新";
+            }
+            yamaEntrySub.setText(sub);
         }
         if (xrayEntrySub != null) {
             xrayEntrySub.setText(coreEntrySub(
@@ -3932,7 +4450,9 @@ public class MainActivity extends Activity {
         return best;
     }
 
-    // GitHub 直连常被墙: 先走本机 SOCKS (核心运行时), 再直连, 最后试镜像前缀。
+    // GitHub 直连常被墙: 先走本机 SOCKS (普通模式核心运行时),
+    // 再直连, 最后试镜像前缀。集成模式无 SOCKS 监听且本 App
+    // 被排除在 TUN 外, 跳过 SOCKS 线路只走直连/镜像。
     private static class Route {
         final String name;
         final String url;
@@ -3957,11 +4477,20 @@ public class MainActivity extends Activity {
         return 1080;
     }
 
+    // 下载线路提示文案按模式: 集成模式不提本机代理。
+    private String downloadRouteHint() {
+        return runningIntegrated()
+                ? "集成模式无本机 SOCKS, 直连/镜像"
+                : "优先走本机代理, 核心没启动则直连/镜像";
+    }
+
     private List<Route> routesFor(String url) {
         List<Route> routes = new ArrayList<>();
-        Proxy socks = new Proxy(Proxy.Type.SOCKS,
-                new InetSocketAddress("127.0.0.1", socksPort()));
-        routes.add(new Route("SOCKS代理", url, socks));
+        if (!runningIntegrated()) {
+            Proxy socks = new Proxy(Proxy.Type.SOCKS,
+                    new InetSocketAddress("127.0.0.1", socksPort()));
+            routes.add(new Route("SOCKS代理", url, socks));
+        }
         routes.add(new Route("直连", url, null));
         if (url.startsWith("https://github.com/")
                 || url.startsWith("https://api.github.com/")) {
@@ -3973,7 +4502,7 @@ public class MainActivity extends Activity {
         return routes;
     }
 
-    private static String errText(Exception e) {
+    private static String errText(Throwable e) {
         String m = e.getMessage();
         return e.getClass().getSimpleName()
                 + (m == null || m.isEmpty() ? "" : ": " + m);
@@ -4022,7 +4551,7 @@ public class MainActivity extends Activity {
     }
 
     // 界面只显示简短原因, 完整多线路错误进日志, 避免刷屏。
-    private static String shortErr(Exception e) {
+    private static String shortErr(Throwable e) {
         String m = errText(e);
         int http = m.indexOf("HTTP ");
         if (http >= 0 && http + 8 <= m.length()) {
@@ -4068,7 +4597,7 @@ public class MainActivity extends Activity {
     }
 
     private void checkUpdates() {
-        updateView.setText("检查中…(优先走本机代理, 核心没启动则直连/镜像)");
+        updateView.setText("检查中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
             AppRelease app = fetchAppRelease();
             String yamabiko = latestTag("AFK-in-RL/yamabiko");
@@ -4081,7 +4610,7 @@ public class MainActivity extends Activity {
                     : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载 (自动切换)");
             String androidNote = (androidCore.startsWith("查询失败")
                     || androidCore.equals("无 release")) ? ""
-                    : ", 在隧道核心页下载 (自动切换)";
+                    : ", 在隧道核心页下载 SOCKS/TUN 集成核心 (各自独立选版, 自动切换)";
             String appLine;
             int cmp = app == null ? 0
                     : compareVersion(app.tag, currentVersionName());
@@ -4311,26 +4840,26 @@ public class MainActivity extends Activity {
         Button refresh = smallButton("拉取 GitHub 版本列表 (bigcow666/yamabiko)");
         refresh.setOnClickListener(v -> fetchYamabikoReleases());
         outer.addView(refresh, 2);
-        TextView note = text("默认源: bigcow666/yamabiko releases 自动编译的安卓核心。"
-                + "下载/导入的必须是 arm64 ELF, 且要能吃 config.toml 参数开 SOCKS。",
+        TextView note = text("默认源: bigcow666/yamabiko releases 自动编译的 TUN 集成核心"
+                + " (yamabiko-tun-arm64.so)。下载/导入的必须是 arm64 ET_DYN 共享库。",
                 12, SUB, false);
         note.setPadding(0, 0, 0, dp(8));
         outer.addView(note, 3);
-        yamaCustomUrl = input(prefs.getString("customYamabikoUrl", ""),
-                "自定义 URL (二进制或 zip)");
-        outer.addView(yamaCustomUrl);
-        Button dlCustom = smallButton("按自定义 URL 下载并使用");
-        dlCustom.setOnClickListener(v -> {
-            String url = yamaCustomUrl.getText().toString().trim();
+        gojniCustomUrl = input(prefs.getString("customGojniUrl", ""),
+                "TUN 集成自定义 URL (.so 或 zip)");
+        outer.addView(gojniCustomUrl);
+        Button dlGojni = smallButton("按自定义 URL 下载 TUN 集成并使用");
+        dlGojni.setOnClickListener(v -> {
+            String url = gojniCustomUrl.getText().toString().trim();
             if (url.isEmpty()) { toast("先填 URL"); return; }
-            prefs.edit().putString("customYamabikoUrl", url).apply();
-            downloadCore(url, "yamabiko", nameFromUrl(url, "custom"), true, false,
+            prefs.edit().putString("customGojniUrl", url).apply();
+            downloadCore(url, "gojni", nameFromUrl(url, "custom"), true, false,
                     yamaCoreStatus);
         });
-        outer.addView(dlCustom);
-        Button importBtn = smallButton("从本地文件导入");
-        importBtn.setOnClickListener(v -> pickCoreFile(11));
-        outer.addView(importBtn);
+        outer.addView(dlGojni);
+        Button importGojni = smallButton("从本地文件导入 TUN 集成核心 (.so)");
+        importGojni.setOnClickListener(v -> pickCoreFile(12));
+        outer.addView(importGojni);
         return page;
     }
 
@@ -4338,7 +4867,7 @@ public class MainActivity extends Activity {
         try {
             String path = new URL(url).getPath();
             String base = path.substring(path.lastIndexOf('/') + 1);
-            base = base.replaceAll("(?i)\\.(zip|tar\\.gz|tgz)$", "");
+            base = base.replaceAll("(?i)\\.(zip|tar\\.gz|tgz|so)$", "");
             base = sanitizeName(base);
             return base.isEmpty() ? fallback : base;
         } catch (Exception e) {
@@ -4391,6 +4920,12 @@ public class MainActivity extends Activity {
         return names;
     }
 
+    private void coreSectionHeader(LinearLayout list, String title) {
+        TextView h = text(title, 14, ACCENT, true);
+        h.setPadding(dp(2), dp(10), 0, dp(8));
+        list.addView(h);
+    }
+
     private void rebuildXrayCoreList() {
         if (xrayCoreList == null) return;
         xrayCoreList.removeAllViews();
@@ -4428,8 +4963,8 @@ public class MainActivity extends Activity {
                     () -> confirmDeleteCore("xray", name));
         }
         if (xrayReleases.isEmpty()) {
-            TextView hint = text("点上方按钮拉取 GitHub 版本列表 "
-                    + "(优先走本机代理, 先启动连接更稳)", 12, SUB, false);
+            TextView hint = text("点上方按钮拉取 GitHub 版本列表 ("
+                    + downloadRouteHint() + ")", 12, SUB, false);
             xrayCoreList.addView(hint);
         }
     }
@@ -4437,45 +4972,62 @@ public class MainActivity extends Activity {
     private void rebuildYamabikoCoreList() {
         if (yamaCoreList == null) return;
         yamaCoreList.removeAllViews();
-        String sel = yamabikoSelected();
-        coreRow(yamaCoreList, "内置 (" + VER_YAMABIKO + ")",
-                "builtin".equals(sel) ? "当前使用" : "内置",
-                "builtin".equals(sel),
-                () -> selectCore("yamabiko", "builtin"), null);
-        Set<String> shown = new HashSet<>();
-        for (String[] rel : yamaReleases) {
+        coreSectionHeader(yamaCoreList,
+                "TUN 集成核心 (.so)");
+        String gsel = gojniSelected();
+        coreRow(yamaCoreList, "内置 (" + VER_TSUBASA + ")",
+                "builtin".equals(gsel) ? "当前使用" : "内置",
+                "builtin".equals(gsel),
+                () -> selectCore("gojni", "builtin"), null);
+        Set<String> gshown = new HashSet<>();
+        for (String[] rel : gojniReleases) {
             String tag = rel[0];
-            shown.add(tag);
+            gshown.add(tag);
             boolean downloaded = new File(coresDir(),
-                    "yamabiko-" + tag).exists();
-            boolean current = tag.equals(sel);
+                    "gojni-" + tag).exists();
+            boolean current = tag.equals(gsel);
             coreRow(yamaCoreList, tag,
                     current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "未下载"),
                     current,
                     () -> {
-                        if (new File(coresDir(), "yamabiko-" + tag).exists()) {
-                            selectCore("yamabiko", tag);
+                        if (new File(coresDir(), "gojni-" + tag).exists()) {
+                            selectCore("gojni", tag);
                         } else {
-                            downloadCore(rel[1], "yamabiko", tag, true, true,
-                                    yamaCoreStatus);
+                            downloadCore(rel[1], "gojni", tag, true, true,
+                                    yamaCoreStatus,
+                                    rel.length > 2 ? rel[2] : null);
                         }
                     },
-                    downloaded ? () -> confirmDeleteCore("yamabiko", tag)
+                    downloaded ? () -> confirmDeleteCore("gojni", tag)
                             : null);
         }
-        for (String name : localCoreNames("yamabiko")) {
-            if (shown.contains(name)) continue;
-            boolean current = name.equals(sel);
+        for (String name : localCoreNames("gojni")) {
+            if (gshown.contains(name)) continue;
+            boolean current = name.equals(gsel);
             coreRow(yamaCoreList, name,
                     current ? "当前使用" : "已下载 · 点此切换", current,
-                    () -> selectCore("yamabiko", name),
-                    () -> confirmDeleteCore("yamabiko", name));
+                    () -> selectCore("gojni", name),
+                    () -> confirmDeleteCore("gojni", name));
         }
-        if (yamaReleases.isEmpty()) {
-            TextView hint = text("点上方按钮拉取 bigcow666/yamabiko "
-                    + "版本列表 (优先走本机代理, 先启动连接更稳)", 12, SUB, false);
+        if (gojniReleases.isEmpty()) {
+            TextView hint = text(yamaReleasesFetched
+                    ? "已拉取的 release 里没有 yamabiko-tun-arm64.so 资产"
+                            + " (旧 release 无此资产), TUN 集成只能用内置/本地导入"
+                    : "点上方按钮拉取版本列表后, 这里会出现可下载的 "
+                            + "yamabiko-tun-arm64.so (" + downloadRouteHint() + ")",
+                    12, SUB, false);
             yamaCoreList.addView(hint);
         }
+    }
+
+    // 当前活动模式是否真在用该核心: 集成只用 gojni, 普通只用
+    // xray; yamabiko SOCKS 核心恒集成后已不用。没运行返回 false
+    // (scheduleAutoRestart 本就 no-op, 只存选中)。
+    private boolean coreUsedInCurrentMode(String kind) {
+        if (!CoreService.running) return false;
+        if ("gojni".equals(kind)) return runningIntegrated();
+        if ("xray".equals(kind)) return !runningIntegrated();
+        return false;
     }
 
     private void selectCore(String kind, String name) {
@@ -4485,37 +5037,50 @@ public class MainActivity extends Activity {
         refreshVersions();
         if ("xray".equals(kind)) rebuildXrayCoreList();
         else rebuildYamabikoCoreList();
-        toast("已切换" + ("xray".equals(kind) ? " Xray " : "隧道") + "核心: "
+        toast("已切换" + coreKindLabel(kind) + "核心: "
                 + ("builtin".equals(name) ? "内置" : name));
         LogBus.add("切换核心 " + kind + " -> " + name);
-        if (changed) scheduleAutoRestart("切换核心");
+        // 运行中且当前模式真在用该核心才自动重启生效 (集成模式
+        // 会杀 :tun 重建加载新库); 当前模式不用该核心只存选中,
+        // 不触发无关重启, 下次切到用到它的模式时生效。
+        if (changed && coreUsedInCurrentMode(kind)) {
+            scheduleAutoRestart("切换" + coreKindLabel(kind) + "核心");
+        } else if (changed && CoreService.running) {
+            LogBus.add("当前模式不使用" + coreKindLabel(kind)
+                    + "核心, 已保存选择不重启连接");
+        }
     }
 
     private void confirmDeleteCore(String kind, String name) {
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("删除核心")
-                .setMessage("删除 " + kind + " 核心 " + name + "?")
+                .setMessage("删除" + coreKindLabel(kind) + "核心 " + name + "?")
                 .setPositiveButton("删除", (d, w) -> {
                     File f = new File(coresDir(), kind + "-" + name);
                     if (f.exists()) f.delete();
                     boolean wasSelected = name.equals(
                             prefs.getString(kind + "Selected", ""));
+                    SharedPreferences.Editor ed = prefs.edit()
+                            .remove(kind + "Hash-" + name);
                     if (wasSelected) {
-                        prefs.edit().putString(kind + "Selected", "builtin")
-                                .apply();
+                        ed.putString(kind + "Selected", "builtin");
                     }
+                    ed.apply();
                     refreshVersions();
                     if ("xray".equals(kind)) rebuildXrayCoreList();
                     else rebuildYamabikoCoreList();
                     toast("已删除");
-                    if (wasSelected) scheduleAutoRestart("当前核心已删除, 回退内置");
+                    // 同 selectCore: 当前模式不用该核心不无关重启。
+                    if (wasSelected && coreUsedInCurrentMode(kind)) {
+                        scheduleAutoRestart("当前核心已删除, 回退内置");
+                    }
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
     private void fetchXrayReleases() {
-        xrayCoreStatus.setText("拉取版本列表中…(优先走本机代理)");
+        xrayCoreStatus.setText("拉取版本列表中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
             try {
                 JSONArray arr = new JSONArray(httpGet(
@@ -4559,43 +5124,55 @@ public class MainActivity extends Activity {
     }
 
     private void fetchYamabikoReleases() {
-        yamaCoreStatus.setText("拉取版本列表中…(优先走本机代理)");
+        yamaCoreStatus.setText("拉取版本列表中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
             try {
                 JSONArray arr = new JSONArray(httpGet(
                         "https://api.github.com/repos/bigcow666/yamabiko"
                                 + "/releases?per_page=30"));
                 List<String[]> rels = new ArrayList<>();
+                List<String[]> gojniRels = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;
                     String tag = o.optString("tag_name", "");
                     if (tag.isEmpty()) continue;
-                    String url = null;
+                    // 同一 release 两个资产分开收集: SOCKS 二进制与
+                    // TUN 集成 .so, 各带 GitHub API 的 digest (可能为空)。
+                    String url = null, digest = "";
+                    String tunUrl = null, tunDigest = "";
                     JSONArray assets = o.optJSONArray("assets");
                     if (assets != null) {
                         for (int j = 0; j < assets.length(); j++) {
                             JSONObject a = assets.optJSONObject(j);
-                            if (a != null && "yamabiko-android-arm64"
-                                    .equals(a.optString("name", ""))) {
-                                url = a.optString("browser_download_url", "");
-                                break;
+                            if (a == null) continue;
+                            String an = a.optString("name", "");
+                            if ("yamabiko-tun-arm64.so".equals(an)) {
+                                tunUrl = a.optString("browser_download_url", "");
+                                tunDigest = a.optString("digest", "");
                             }
                         }
                     }
-                    if (url == null || url.isEmpty()) continue;
-                    rels.add(new String[]{tag, url});
+                    if (url != null && !url.isEmpty()) {
+                        rels.add(new String[]{tag, url, digest});
+                    }
+                    if (tunUrl != null && !tunUrl.isEmpty()) {
+                        gojniRels.add(new String[]{tag, tunUrl, tunDigest});
+                    }
                 }
-                if (rels.isEmpty()) throw new Exception(
+                if (rels.isEmpty() && gojniRels.isEmpty()) throw new Exception(
                         "暂无安卓核心 release, 先在 GitHub 启用 Actions 跑一次");
                 runOnUiThread(() -> {
                     yamaReleases.clear();
                     yamaReleases.addAll(rels);
-                    yamaCoreStatus.setText("共 " + rels.size()
-                            + " 个版本, 点未下载的下载并自动切换, 点已下载的切换, 长按删除");
+                    gojniReleases.clear();
+                    gojniReleases.addAll(gojniRels);
+                    yamaReleasesFetched = true;
+                    yamaCoreStatus.setText("TUN 集成共 " + gojniRels.size()
+                            + " 个, 点未下载的下载并自动切换, 点已下载的切换, 长按删除");
                     rebuildYamabikoCoreList();
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 runOnUiThread(() -> yamaCoreStatus.setText(
                         "拉取失败: " + e.getMessage()));
             }
@@ -4641,12 +5218,17 @@ public class MainActivity extends Activity {
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
                 installCoreFile(tmp, kind, name);
+                String hash = recordCoreHash(kind, name);
+                LogBus.add("核心已导入: " + kind + "-" + name
+                        + " sha256=" + hashPrefix(hash));
                 runOnUiThread(() -> {
                     selectCore(kind, name);
                     status.setText("已导入并切换使用: " + name
                             + ", 自动重启生效");
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                new File(coresDir(), kind + ".import.tmp").delete();
+                new File(coresDir(), kind + ".bin.tmp").delete();
                 runOnUiThread(() -> status.setText(
                         "导入失败: " + errText(e)));
             }
@@ -4668,7 +5250,8 @@ public class MainActivity extends Activity {
         void run() throws Exception;
     }
 
-    // 按 routesFor 回退顺序 (本机 SOCKS -> 直连 -> gh-proxy -> ghproxy)
+    // 按 routesFor 回退顺序 (普通模式本机 SOCKS -> 直连 ->
+    // gh-proxy -> ghproxy; 集成模式无 SOCKS 线路)
     // 下载到 tmp; after 做校验/安装, 失败则换下一条线路重试。
     // 返回成功的线路名, 全失败抛聚合错误。
     private String downloadViaRoutes(String url, File tmp, RouteAction after)
@@ -4697,13 +5280,25 @@ public class MainActivity extends Activity {
     private void downloadCore(String url, String kind, String name,
                               boolean selectAfter, boolean fixedName,
                               TextView status) {
+        downloadCore(url, kind, name, selectAfter, fixedName, status, null);
+    }
+
+    // expectedDigest: GitHub API asset digest (sha256:...)。有则下载后
+    // 必须匹配才安装, 不匹配删下载文件报错并换下一条线路重试;
+    // 无 digest (自定义 URL/旧资产) 记录实际 hash 到 prefs 与日志。
+    private void downloadCore(String url, String kind, String name,
+                              boolean selectAfter, boolean fixedName,
+                              TextView status, String expectedDigest) {
         final String destName = fixedName ? name : uniqueCoreName(kind, name);
-        status.setText("下载 " + kind + " 核心 " + destName + " 中…");
+        status.setText("下载" + coreKindLabel(kind) + "核心 " + destName + " 中…");
         new Thread(() -> {
+            File tmp = new File(coresDir(), kind + ".dl.tmp");
             try {
-                File tmp = new File(coresDir(), kind + ".dl.tmp");
-                String via = downloadViaRoutes(url, tmp,
-                        () -> installCoreFile(tmp, kind, destName));
+                String via = downloadViaRoutes(url, tmp, () -> {
+                    verifyAssetDigest(tmp, expectedDigest);
+                    installCoreFile(tmp, kind, destName);
+                });
+                String hash = recordCoreHash(kind, destName);
                 runOnUiThread(() -> {
                     if (selectAfter) selectCore(kind, destName);
                     else {
@@ -4711,19 +5306,70 @@ public class MainActivity extends Activity {
                         rebuildXrayCoreList();
                         rebuildYamabikoCoreList();
                     }
-                    status.setText(kind + " 核心 " + destName
+                    status.setText(coreKindLabel(kind) + "核心 " + destName
                             + (selectAfter
                                     ? " 已下载并切换使用 (" + via
                                             + "), 自动重启生效"
                                     : " 已下载 (" + via + ")"));
                     LogBus.add("核心已下载: " + kind + "-" + destName
-                            + " via " + via);
+                            + " via " + via + " sha256=" + hashPrefix(hash));
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                tmp.delete();
+                new File(coresDir(), kind + ".bin.tmp").delete();
                 final String msg = e.getMessage();
                 runOnUiThread(() -> status.setText("下载失败: " + msg));
             }
         }, "core-download").start();
+    }
+
+    private static String sha256Hex(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static String hashPrefix(String hash) {
+        return hash == null || hash.isEmpty() ? "(无)"
+                : hash.substring(0, Math.min(12, hash.length())) + "…";
+    }
+
+    // 校验下载资产本身 (安装/解 zip 前): digest 不匹配删文件抛错,
+    // downloadViaRoutes 会换下一条线路; 全部线路都不匹配则整体失败,
+    // 已有同名核心文件不被覆盖/删除。
+    private static void verifyAssetDigest(File tmp, String expectedDigest)
+            throws Exception {
+        if (expectedDigest == null || expectedDigest.trim().isEmpty()) return;
+        String want = expectedDigest.trim().toLowerCase(java.util.Locale.US);
+        if (want.startsWith("sha256:")) want = want.substring(7);
+        if (!want.matches("[0-9a-f]{64}")) {
+            throw new Exception("asset digest 格式无法识别: " + expectedDigest);
+        }
+        String got = sha256Hex(tmp);
+        if (!want.equals(got)) {
+            tmp.delete();
+            throw new Exception("SHA256 校验不匹配, 已删下载文件 (期望 "
+                    + hashPrefix(want) + " 实际 " + hashPrefix(got) + ")");
+        }
+    }
+
+    // 记录已安装核心文件的实际 hash: prefs <kind>Hash-<name>,
+    // TunService 预加载时对照并打出 tag+hash 前缀。失败返回空串不阻断。
+    private String recordCoreHash(String kind, String name) {
+        try {
+            String hash = sha256Hex(new File(coresDir(), kind + "-" + name));
+            prefs.edit().putString(kind + "Hash-" + name, hash).apply();
+            return hash;
+        } catch (Exception e) {
+            LogBus.add("核心 hash 记录失败 " + kind + "-" + name + ": " + errText(e));
+            return "";
+        }
     }
 
     // ---------- geodata 手动更新 ----------
@@ -4835,6 +5481,9 @@ public class MainActivity extends Activity {
                 prefs.edit().putLong("geodataUpdatedAt", now)
                         .putBoolean("geodataAutoDisabled", false).apply();
                 LogBus.add("geodata 已更新 (Loyalsoldier/v2ray-rules-dat)");
+                // 同步重生成直连域名规则, 赶在下面自动重启连接前
+                // 落盘; 失败保留旧文件, 不影响本次 geodata 更新。
+                GeositeCn.regenerate(this);
                 runOnUiThread(() -> {
                     geodataUpdating = false;
                     geodataBtn.setEnabled(true);
@@ -4891,11 +5540,24 @@ public class MainActivity extends Activity {
                 while ((e = zis.getNextEntry()) != null) {
                     String en = e.getName();
                     String base = en.substring(en.lastIndexOf('/') + 1);
-                    boolean match = "xray".equals(kind)
-                            ? base.equals("xray")
-                            : base.contains("yamabiko")
-                                    && !base.endsWith(".toml")
-                                    && !base.endsWith(".md");
+                    boolean match;
+                    if ("xray".equals(kind)) {
+                        match = base.equals("xray");
+                    } else if ("gojni".equals(kind)) {
+                        // TUN 集成 .so: 裸资产名或 aar/zip 里的 libgojni.so。
+                        match = base.equals("libgojni.so")
+                                || base.equals("yamabiko-tun-arm64.so")
+                                || (base.contains("gojni")
+                                        && base.endsWith(".so"))
+                                || (base.contains("yamabiko-tun")
+                                        && base.endsWith(".so"));
+                    } else {
+                        // SOCKS 二进制: 排除 .so, 免得把 TUN 集成库误装成 SOCKS。
+                        match = base.contains("yamabiko")
+                                && !base.endsWith(".so")
+                                && !base.endsWith(".toml")
+                                && !base.endsWith(".md");
+                    }
                     if (!match || e.isDirectory()) continue;
                     try (FileOutputStream out = new FileOutputStream(bin)) {
                         int n;
@@ -4917,14 +5579,19 @@ public class MainActivity extends Activity {
             }
         }
         tmp.delete();
-        validateArm64Elf(bin);
+        try {
+            validateArm64Elf(bin, kind);
+        } catch (Exception e) {
+            bin.delete();
+            throw e;
+        }
         File dest = new File(coresDir(), kind + "-" + name);
         if (dest.exists()) dest.delete();
         if (!bin.renameTo(dest)) throw new Exception("保存失败");
         dest.setExecutable(true, false);
     }
 
-    private static void validateArm64Elf(File f) throws Exception {
+    private static void validateArm64Elf(File f, String kind) throws Exception {
         if (f.length() < 1024 * 1024) {
             throw new Exception("文件太小 (" + f.length() + " 字节), 疑似损坏");
         }
@@ -4939,6 +5606,15 @@ public class MainActivity extends Activity {
         if (machine != 183) {
             throw new Exception("不是 arm64 二进制 (e_machine=" + machine + ")");
         }
+        if ("gojni".equals(kind)) {
+            // TUN 集成核心必须是共享库 ET_DYN(3), 可执行文件 ET_DYN
+            // 之外的类型 System.load 加载不了, 提前拒绝。
+            int eType = (h[16] & 0xff) | ((h[17] & 0xff) << 8);
+            if (eType != 3) {
+                throw new Exception("不是 ET_DYN 共享库 (e_type=" + eType
+                        + "), TUN 集成核心必须是 .so");
+            }
+        }
     }
 
     // ---------- ui helpers ----------
@@ -4948,6 +5624,40 @@ public class MainActivity extends Activity {
         d.setColor(color);
         d.setCornerRadius(radius);
         return d;
+    }
+
+    private GradientDrawable roundedStroke(int color, int radius,
+                                           int strokeColor, int strokeW) {
+        GradientDrawable d = rounded(color, radius);
+        d.setStroke(strokeW, strokeColor);
+        return d;
+    }
+
+    // Material 水波纹背景 (圆角裁切)。
+    private RippleDrawable rippleBg(int color, int radius) {
+        int ripple = Color.argb(darkTheme ? 70 : 50,
+                Color.red(ACCENT), Color.green(ACCENT), Color.blue(ACCENT));
+        return new RippleDrawable(ColorStateList.valueOf(ripple),
+                rounded(color, radius), rounded(Color.WHITE, radius));
+    }
+
+    // 类型徽标 / 状态胶囊。
+    private TextView badge(String label, int fg, int bg) {
+        TextView t = text(label, 11, fg, true);
+        t.setBackground(rounded(bg, dp(999)));
+        t.setPadding(dp(7), dp(2), dp(7), dp(2));
+        t.setSingleLine(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(6);
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private int alphaOf(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color),
+                Color.blue(color));
     }
 
     private TextView text(String s, int sp, int color, boolean bold) {
@@ -4960,22 +5670,24 @@ public class MainActivity extends Activity {
     }
 
     private TextView label(String s) {
-        TextView t = text(s, 13, LABEL2, false);
-        t.setPadding(0, dp(8), 0, 0);
+        TextView t = text(s, 12, LABEL2, true);
+        t.setPadding(dp(2), dp(12), 0, dp(2));
         return t;
     }
 
     private LinearLayout card(LinearLayout parent, String heading) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(rounded(CARD, dp(16)));
-        c.setPadding(dp(16), dp(12), dp(16), dp(14));
+        c.setBackground(rounded(CARD, dp(24)));
+        c.setElevation(dp(2));
+        c.setPadding(dp(18), dp(16), dp(18), dp(18));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(12);
+        lp.bottomMargin = dp(14);
         c.setLayoutParams(lp);
-        TextView h = text(heading, 15, ACCENT, true);
-        h.setPadding(0, 0, 0, dp(6));
+        TextView h = text(heading, 13, ACCENT, true);
+        h.setLetterSpacing(0.06f);
+        h.setPadding(0, 0, 0, dp(8));
         c.addView(h);
         parent.addView(c);
         return c;
@@ -4988,8 +5700,9 @@ public class MainActivity extends Activity {
         e.setText(value == null ? "" : value);
         e.setTextColor(TXT);
         e.setHintTextColor(HINT);
-        e.setBackground(rounded(FIELD, dp(10)));
-        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        e.setBackground(roundedStroke(FIELD, dp(14), OUTLINE, dp(1)));
+        e.setPadding(dp(14), dp(12), dp(14), dp(12));
+        e.setTextSize(15);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(4);
@@ -5037,10 +5750,10 @@ public class MainActivity extends Activity {
         Spinner sp = new Spinner(this);
         ArrayAdapter<String> adapter = new DarkSpinnerAdapter(this, items);
         sp.setAdapter(adapter);
-        sp.setPopupBackgroundDrawable(rounded(CARD, dp(10)));
+        sp.setPopupBackgroundDrawable(rounded(CARD, dp(16)));
         sp.setSelection(Math.min(sel, items.length - 1));
-        sp.setBackground(rounded(FIELD, dp(10)));
-        sp.setPadding(dp(8), dp(6), dp(8), dp(6));
+        sp.setBackground(roundedStroke(FIELD, dp(14), OUTLINE, dp(1)));
+        sp.setPadding(dp(10), dp(8), dp(10), dp(8));
         return sp;
     }
 
@@ -5084,8 +5797,8 @@ public class MainActivity extends Activity {
                                   View.OnClickListener click) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
-        row.setBackground(rounded(FIELD, dp(10)));
-        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        row.setBackground(rippleBg(FIELD, dp(16)));
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
         row.setClickable(true);
         row.setFocusable(true);
         row.setOnClickListener(click);
@@ -5124,7 +5837,8 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(s);
         b.setTextColor(BTNTXT2);
-        b.setBackground(rounded(FIELD, dp(10)));
+        b.setAllCaps(false);
+        b.setBackground(rippleBg(FIELD, dp(999)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(6);

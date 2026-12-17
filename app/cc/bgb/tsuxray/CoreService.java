@@ -1,6 +1,7 @@
 package cc.bgb.tsuxray;
 
 import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -27,7 +28,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-// 核心管理: 双栈并行预启动切换。
+// 核心管理: 双模式 + 双栈并行预启动切换。
+// 模式判定: tsubasa 节点恒为集成模式 (gomobile 核心在 :tun 子进程
+// TUN 直喂, 不启 Xray/hev/yamabiko 子进程, TUN 开关不影响); 普通
+// 节点 = 现有 Xray+hev 栈 (TUN 关时 Xray 纯 SOCKS)。
+// 集成模式只有一个 VPN 接口、核心绑在 TUN fd 上, 无法并行预启动,
+// 切入/集成间切换走顺序切换 (停旧 TUN -> 起集成 -> 失败回滚旧栈/
+// 旧配置); 从集成切出到普通节点仍可并行预启动新栈核心。
 // TUN/hev 在独立子进程 (:tun), 切换时只杀该子进程清 hev native 状态,
 // 主 App 不重启。新栈 (yamabiko+Xray) 用备用端口/备用配置文件先并行
 // 启动握手就绪, 旧栈继续承载; 就绪后杀 TUN 子进程 -> 新子进程重建
@@ -59,6 +66,8 @@ public class CoreService extends Service {
         String xrayFile;         // xray.json / xray-next.json
         boolean noYamabiko;
         boolean tunEnabled;
+        boolean integrated;      // tsubasa + TUN: gomobile 集成核心
+        volatile boolean integratedRestartScheduled;
         String bypass = "";
         int appMode = 0;
         volatile Process process;
@@ -70,6 +79,10 @@ public class CoreService extends Service {
         volatile boolean intentionalStop;
         volatile boolean downloadedCore;
         volatile boolean fallbackTried;
+        // 下载版 gojni 启动失败回退内置: 只对本栈会话生效, prefs
+        // 选中值保留不变 (下次手动重启/切换新栈仍先试下载版)。
+        volatile boolean gojniFallbackTried;
+        volatile boolean gojniForceBuiltin;
         volatile String transport = "";
         volatile String configuredTransport = "auto";
         volatile long coreStartedAt = 0;
@@ -96,6 +109,14 @@ public class CoreService extends Service {
     private volatile String tunState = "";   // starting/started/stopped/failed
     private volatile long tunStartedAt = 0;
     private volatile boolean tunIntentionalKill = false;
+    // 本次 TUN 启动因集成核心已加载旧版上报 failed (gojni-mismatch):
+    // 切换线程据此杀进程以新核心重试一次, 而不是直接回滚旧栈。
+    private volatile boolean tunFailedGojniMismatch = false;
+    // 本次 TUN 启动因下载版 gojni 运行失败上报 failed
+    // (gojni-run-failed): 回退内置重试一次, 不走普通退避。
+    private volatile boolean tunFailedGojniRunFailed = false;
+    private volatile boolean tunStartTimedOut = false;
+    private volatile long lastGojniMismatchRebuildAt = 0;
     private volatile long tunLastHeartbeat = 0;
     private int tunDeadChecks = 0;
     private int tunRebuildCount = 0;
@@ -104,6 +125,24 @@ public class CoreService extends Service {
     private volatile boolean monitorRunning = false;
 
     private static final long[] RESTART_BACKOFF_MS = {2000, 5000, 10000, 30000, 60000};
+
+    // 心跳三档联动: 省电 10s/判活5s/窗口25s, 均衡 5s/3s/13s, 快速 2s/2s/8s。
+    private int heartbeatMode() {
+        try {
+            int m = getSharedPreferences("cfg", MODE_PRIVATE)
+                    .getInt("heartbeatMode", 0);
+            return Math.min(2, Math.max(0, m));
+        } catch (Exception e) { return 0; }
+    }
+    private long heartbeatMs() {
+        return new long[]{10000, 5000, 2000}[heartbeatMode()];
+    }
+    private long monitorMs() {
+        return new long[]{5000, 3000, 2000}[heartbeatMode()];
+    }
+    private long heartbeatFreshMs() {
+        return new long[]{25000, 13000, 8000}[heartbeatMode()];
+    }
     private static final int MAX_AUTO_RESTARTS = 8;
 
     @Override
@@ -112,6 +151,10 @@ public class CoreService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // 服务先于界面被拉起 (开机/被杀后 sticky 恢复) 时也要恢复
+        // 落盘日志并记上次退出原因, 不能等用户打开 App。
+        LogBus.init(this);
+        logExitReasons(this, "服务启动");
         tunReceiver = new TunEventReceiver(this);
         IntentFilter filter = new IntentFilter(TunService.ACTION_EVENT);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -120,6 +163,71 @@ public class CoreService extends Service {
             registerReceiver(tunReceiver, filter);
         }
         startTunMonitor();
+    }
+
+    // 查系统记录的进程退出原因 (API 30+, 低版本跳过): :tun 子进程
+    // 被 OOM/LMK 杀、原生崩溃时自己没机会打日志, 原因只有系统有。
+    // 主进程与 :tun 各取最近一条, 只打没打过的新记录 (时间戳存
+    // prefs 去重, 冷启动不重复刷旧账)。判死时记录可能还没落到
+    // 系统, 下次启动/判死会补上。
+    public static void logExitReasons(Context ctx, String why) {
+        if (Build.VERSION.SDK_INT < 30 || ctx == null) return;
+        try {
+            ActivityManager am = (ActivityManager)
+                    ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return;
+            String pkg = ctx.getPackageName();
+            java.util.List<ApplicationExitInfo> list =
+                    am.getHistoricalProcessExitReasons(pkg, 0, 10);
+            if (list == null) return;
+            SharedPreferences prefs =
+                    ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+            java.util.Set<String> done = new java.util.HashSet<>();
+            for (ApplicationExitInfo info : list) {
+                String proc = info.getProcessName();
+                if (proc == null || done.contains(proc)) continue;
+                boolean tun = proc.equals(pkg + ":tun");
+                if (!tun && !proc.equals(pkg)) continue;
+                done.add(proc);
+                String key = "exitSeen" + (tun ? "Tun" : "Main");
+                long ts = info.getTimestamp();
+                if (ts <= prefs.getLong(key, 0)) continue;
+                prefs.edit().putLong(key, ts).apply();
+                String when = new java.text.SimpleDateFormat(
+                        "MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date(ts));
+                String desc = info.getDescription();
+                LogBus.add("进程退出记录 (" + why + ") " + (tun ? ":tun子进程" : "主进程")
+                        + " pid=" + info.getPid()
+                        + " 原因=" + exitReasonText(info.getReason())
+                        + "(" + info.getReason() + ")"
+                        + " status=" + info.getStatus()
+                        + " 时间=" + when
+                        + (info.getPss() > 0
+                                ? " pss=" + (info.getPss() / 1024) + "MB" : "")
+                        + (desc != null && !desc.isEmpty()
+                                ? " 描述=" + desc : ""));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String exitReasonText(int reason) {
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "正常退出";
+            case ApplicationExitInfo.REASON_SIGNALED: return "被信号杀";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "低内存被杀(OOM/LMK)";
+            case ApplicationExitInfo.REASON_CRASH: return "崩溃";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "原生崩溃";
+            case ApplicationExitInfo.REASON_ANR: return "ANR";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "初始化失败";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "权限变更";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "资源用量过高被杀";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "用户请求停止";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "用户强行停止";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "依赖进程死亡";
+            case ApplicationExitInfo.REASON_OTHER: return "其他";
+            default: return "未知";
+        }
     }
 
     private static final class TunEventReceiver extends BroadcastReceiver {
@@ -142,28 +250,197 @@ public class CoreService extends Service {
         int pid = intent.getIntExtra("pid", 0);
         long token = intent.getLongExtra("token", 0);
         if (pid > 0) tunPid = pid;
-        // 任何来自子进程的广播都算心跳 (含每 2 秒的 heartbeat)。
+        // 任何来自子进程的广播都算心跳 (含周期 heartbeat)。
         if (pid > 0) tunLastHeartbeat = System.currentTimeMillis();
         if ("heartbeat".equals(kind)) {
             // 只更新心跳时间, 不打日志。
         } else if ("log".equals(kind)) {
-            if (line != null && !line.isEmpty()) LogBus.add(line);
+            if (line != null && !line.isEmpty()) {
+                LogBus.add(line);
+                onTunLogLine(line);
+            }
         } else if ("starting".equals(kind)) {
             if (token == tunToken) tunState = "starting";
         } else if ("started".equals(kind)) {
             if (token == tunToken) {
                 tunState = "started";
                 tunStartedAt = System.currentTimeMillis();
+                onTunStarted();
             }
         } else if ("stopped".equals(kind)) {
             tunState = "stopped";
+        } else if ("revoked".equals(kind)) {
+            if (token == tunToken) onVpnRevoked();
         } else if ("failed".equals(kind)) {
-            if (token == tunToken) tunState = "failed";
+            if (token == tunToken) {
+                boolean mismatch = line != null
+                        && line.contains("gojni-mismatch");
+                boolean runFailed = line != null
+                        && line.contains("gojni-run-failed");
+                if (mismatch) tunFailedGojniMismatch = true;
+                if (runFailed) tunFailedGojniRunFailed = true;
+                tunState = "failed";
+                onTunFailed(mismatch, runFailed);
+            }
         }
     }
 
+    // 集成核心日志里的 transport 行与 yamabiko 子进程同一口径解析,
+    // 主页隧道 UDP/TCP 显示不变。切换顺序启动期间日志属于待切入的
+    // next 栈, 其余属于活动栈。
+    private void onTunLogLine(String line) {
+        Stack target = (switchInProgress && next != null && next.integrated)
+                ? next : active;
+        if (target == null || !target.integrated) return;
+        if (line.contains("transport=auto -> UDP established")) {
+            target.transport = "udp";
+            if (target == active) tunnelTransport = "udp";
+        } else if (line.contains(
+                "transport=auto -> UDP timed out, using TCP")) {
+            target.transport = "tcp-fallback";
+            if (target == active) tunnelTransport = "tcp-fallback";
+        }
+    }
+
+    private void onTunStarted() {
+        Stack target = (switchInProgress && next != null && next.integrated)
+                ? next : active;
+        if (target == null || !target.integrated) return;
+        target.ready = true;
+        target.listening = true;
+        target.readyLatch.countDown();
+        if (target.transport.isEmpty()
+                && ("udp".equals(target.configuredTransport)
+                || "tcp".equals(target.configuredTransport))) {
+            target.transport = target.configuredTransport;
+        }
+        if (target == active) {
+            tunnelTransport = target.transport;
+            updateNotification(target);
+        }
+    }
+
+    // 集成 TUN 启动失败/核心异常退出 (非切换期间): 退避后杀子进程
+    // 清 gomobile native 状态再重建。切换期间由切换线程处理
+    // (gojni 不一致先杀进程以新核心重试一次, 其余回滚旧栈)。
+    private void onTunFailed(boolean gojniMismatch, boolean gojniRunFailed) {
+        Stack a = active;
+        if (a == null || !a.integrated || switchInProgress
+                || stopRequested || !desiredRunning()) return;
+        // 核心异常退出: 系统退出记录可能已生成 (崩溃/被杀), 查一次。
+        // mismatch/下载版回退是主动杀进程重建, 不查免得记假账。
+        if (!gojniMismatch && !gojniRunFailed) {
+            logExitReasons(this, "集成核心异常退出");
+        }
+        a.ready = false;
+        a.listening = false;
+        a.transport = "";
+        tunnelTransport = "";
+        // 核心已死: 通知立即改非运行文案, 不留 stale 的运行中。
+        updateNotificationText("TsuXray 核心异常",
+                "集成核心已退出, 自动重启中");
+        if (gojniMismatch) {
+            // 已加载旧集成核心的残留进程: 立即杀进程重建加载选中版,
+            // 不算核心失败、不吃退避; 60 秒内第二次仍不一致说明杀
+            // 进程没生效, 改走正常退避重启防死循环。
+            long now = System.currentTimeMillis();
+            if (now - lastGojniMismatchRebuildAt > 60000
+                    && !a.integratedRestartScheduled) {
+                lastGojniMismatchRebuildAt = now;
+                LogBus.add("TUN 子进程已加载旧集成核心, 杀进程重建加载选中版");
+                rebuildTunNow(a, "集成核心版本不一致, 重建加载选中版");
+                return;
+            }
+            LogBus.add("集成核心版本不一致重建后仍不一致, 改走退避重启");
+        }
+        if (gojniRunFailed && armGojniBuiltinFallback(a)) {
+            // 下载版 gojni 已加载进 :tun 进程换不掉, 必须杀进程后
+            // 以内置版重试一次; prefs 选中值保留不变 (见 arm 日志)。
+            rebuildTunNow(a, "下载版集成核心启动失败, 回退内置重试");
+            return;
+        }
+        scheduleIntegratedRestart(a);
+    }
+
+    // 立即杀 TUN 子进程重建 (mismatch/下载版回退共用, 不吃退避)。
+    // 拉起前复查手动停止/epoch/期望状态, 停止后绝不复活 TUN。
+    // synchronized 与 scheduleIntegratedRestart 共用同一把锁,
+    // integratedRestartScheduled 的检查+置位原子, 防双重重建。
+    private synchronized void rebuildTunNow(Stack a, String why) {
+        if (a.integratedRestartScheduled) return;
+        a.integratedRestartScheduled = true;
+        updateNotificationText("TsuXray 重启中", why);
+        int epoch = stopEpoch;
+        Thread t = new Thread(() -> {
+            try {
+                synchronized (CoreService.this) {
+                    if (stopRequested || epoch != stopEpoch || a != active
+                            || !desiredRunning() || switchInProgress) return;
+                }
+                killTunProcess();
+                synchronized (CoreService.this) {
+                    if (stopRequested || epoch != stopEpoch || a != active
+                            || !desiredRunning() || switchInProgress) return;
+                }
+                a.ready = false;
+                a.listening = false;
+                a.transport = "";
+                tunnelTransport = "";
+                a.coreStartedAt = System.currentTimeMillis();
+                startTun(a);
+            } finally {
+                // 标志保持到拉起完成, 期间新的失败回调不重复排重建。
+                a.integratedRestartScheduled = false;
+            }
+        }, "tun-rebuild-now");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // 下载版 gojni 启动失败回退内置的武装判定: 选中为下载版且本栈
+    // 还没回退过才武装。只改本栈会话标记, 不动 prefs gojniSelected
+    // (用户选中保留, 下次手动重启/切换新栈仍先试下载版, 再失败
+    // 再回退); 武装后本栈后续退避重启也走内置, 不反复撞坏版。
+    private boolean armGojniBuiltinFallback(Stack s) {
+        if (s == null || !s.integrated || s.gojniFallbackTried) return false;
+        String sel = getSharedPreferences("cfg", MODE_PRIVATE)
+                .getString("gojniSelected", "builtin");
+        if (sel == null || sel.isEmpty() || "builtin".equals(sel)) {
+            return false;
+        }
+        s.gojniFallbackTried = true;
+        s.gojniForceBuiltin = true;
+        LogBus.add("下载版集成核心 " + sel + " 启动失败, 本次会话回退"
+                + "内置核心重试一次 (prefs 选中值保留 " + sel
+                + " 不变, 下次手动重启仍先试下载版)");
+        return true;
+    }
+
+    // VPN 权限被系统撤销 (用户在系统设置里断开/别的 VPN 抢占):
+    // 状态改非运行、期望状态清掉防自动重启抢 VPN、通知改未连接,
+    // 主页靠 running=false 显示未连接。服务保持前台只为留通知,
+    // 用户在 App 里点连接走 ACTION_START 重新拉起。
+    private void onVpnRevoked() {
+        LogBus.add("VPN 权限被撤销, 停止核心, 状态改为未连接");
+        stopEpoch++;
+        stopRequested = true;
+        pendingRestart = null;
+        setDesiredRunning(false);
+        tunnelTransport = "";
+        Stack a = active;
+        if (a != null) {
+            a.ready = false;
+            a.listening = false;
+            a.transport = "";
+        }
+        stopAll();
+        tunState = "stopped";
+        updateNotificationText("TsuXray 未连接",
+                "VPN 权限已被撤销, 请重新连接");
+    }
+
     // TUN 子进程异常死亡 (系统杀/崩溃) 时重建; 主动切换杀不触发。
-    // 判活双保险: 心跳广播 (2 秒一次) + ActivityManager 同 uid 进程
+    // 判活双保险: 心跳广播 (间隔按设置三档) + ActivityManager 同 uid 进程
     // 列表, 任一证明活着就不重建。不能用 /proc/<pid> 判活: 安卓
     // SELinux/hidepid 下主进程看不到子进程 /proc, 恒误判死亡。
     // 判死需心跳超时且进程列表无此 pid, 并连续两次确认。
@@ -173,8 +450,28 @@ public class CoreService extends Service {
         monitorRunning = true;
         Thread t = new Thread(() -> {
             while (monitorRunning) {
-                try { Thread.sleep(2000); } catch (Exception ignored) {}
+                try { Thread.sleep(monitorMs()); } catch (Exception ignored) {}
                 Stack a = active;
+                // 集成核心启动期间子进程死亡: 还没 started/ready,
+                // 下面的重建判活够不着。starting 超 30 秒且心跳已
+                // 过期判启动失败, 走集成退避重启, 不卡死在 starting。
+                if (a != null && a.integrated && !stopRequested
+                        && !switchInProgress && !tunIntentionalKill
+                        && desiredRunning()
+                        && "starting".equals(tunState)
+                        && a.coreStartedAt > 0
+                        && System.currentTimeMillis() - a.coreStartedAt > 30000
+                        && System.currentTimeMillis() - tunLastHeartbeat
+                                >= heartbeatFreshMs()) {
+                    LogBus.add("集成核心启动超时且 TUN 子进程无心跳, 自动重启");
+                    logExitReasons(this, "TUN启动超时判死");
+                    tunState = "failed";
+                    a.ready = false;
+                    // 下载版启动挂死也算启动失败: 退避重启改走内置。
+                    armGojniBuiltinFallback(a);
+                    scheduleIntegratedRestart(a);
+                    continue;
+                }
                 if (a == null || !a.tunEnabled || !a.ready || stopRequested
                         || switchInProgress || tunIntentionalKill
                         || !desiredRunning()) {
@@ -188,7 +485,7 @@ public class CoreService extends Service {
                     tunDeadChecks = 0;
                     continue;
                 }
-                boolean heartbeatFresh = now - tunLastHeartbeat < 8000;
+                boolean heartbeatFresh = now - tunLastHeartbeat < heartbeatFreshMs();
                 if (heartbeatFresh || pidAlive(pid)) {
                     tunDeadChecks = 0;
                     if (now - tunStartedAt > 120000) tunRebuildCount = 0;
@@ -197,6 +494,7 @@ public class CoreService extends Service {
                 tunDeadChecks++;
                 if (tunDeadChecks < 2) continue;
                 tunDeadChecks = 0;
+                int epoch = stopEpoch;
                 long[] gaps = {5000, 15000, 30000, 60000};
                 long gap = gaps[Math.min(tunRebuildCount, gaps.length - 1)];
                 long wait = tunLastRebuildAt + gap - now;
@@ -204,9 +502,11 @@ public class CoreService extends Service {
                     LogBus.add("TUN 子进程疑似异常退出 (pid=" + pid
                             + "), 重建退避等待 " + (wait / 1000) + " 秒");
                     try { Thread.sleep(wait); } catch (Exception ignored) {}
-                    // 等待期间心跳恢复/状态变化就放弃这次重建。
-                    if (stopRequested || switchInProgress || tunIntentionalKill
-                            || System.currentTimeMillis() - tunLastHeartbeat < 8000
+                    // 等待期间心跳恢复/状态变化/手动停止就放弃这次重建。
+                    if (stopRequested || epoch != stopEpoch || a != active
+                            || !desiredRunning() || switchInProgress
+                            || tunIntentionalKill
+                            || System.currentTimeMillis() - tunLastHeartbeat < heartbeatFreshMs()
                             || pidAlive(pid)) continue;
                 }
                 tunRebuildCount++;
@@ -214,8 +514,12 @@ public class CoreService extends Service {
                 LogBus.add("TUN 子进程异常退出 (pid=" + pid
                         + ", 心跳超时且进程列表无此 pid), 重建 TUN (第 "
                         + tunRebuildCount + " 次)");
+                logExitReasons(this, "TUN子进程判死");
                 tunPid = 0;
                 tunState = "";
+                // 拉起 TUN 前最后复查, 手动停止后不复活。
+                if (stopRequested || epoch != stopEpoch || a != active
+                        || !desiredRunning() || switchInProgress) continue;
                 startTun(a);
             }
         }, "tun-monitor");
@@ -237,7 +541,18 @@ public class CoreService extends Service {
         }
         boolean restart = intent != null
                 && ACTION_RESTART.equals(intent.getAction());
-        startForegroundWithNotification();
+        // 通知文案按模式: 切换中先保持旧栈文案, 切换成功再更新;
+        // 初次启动/恢复按目标栈 (intent 规格或持久化活动栈)。
+        if (active != null && (restart || running)) {
+            startForegroundWithNotification(notificationText(active));
+        } else if (intent != null && intent.hasExtra("specSet")) {
+            startForegroundWithNotification(
+                    notificationText(stackFromIntent(intent)));
+        } else {
+            Stack persisted = loadPersistedStack();
+            startForegroundWithNotification(persisted != null
+                    ? notificationText(persisted) : "SOCKS 代理核心");
+        }
         if (restart && active != null && running) {
             // 并行预启动切换; 切换中又来请求只保留最新一份排队。
             synchronized (this) {
@@ -256,6 +571,9 @@ public class CoreService extends Service {
         }
         if (running && active != null) return START_STICKY;
         Stack spec;
+        // 撤销/停止后同实例重新连接: 先清停止标记, 否则
+        // persistActive 的停止守卫会误拦本次期望状态落盘。
+        stopRequested = false;
         if (intent != null && intent.hasExtra("specSet")) {
             spec = stackFromIntent(intent);
             persistActive(spec);
@@ -291,6 +609,9 @@ public class CoreService extends Service {
         if (s.xrayFile == null) s.xrayFile = "xray.json";
         s.noYamabiko = intent.getBooleanExtra("noYamabiko", false);
         s.tunEnabled = intent.getBooleanExtra("tun", false);
+        // 模式判定唯一口径: tsubasa 节点 (有 yamabiko) 恒集成 TUN。
+        s.integrated = !s.noYamabiko;
+        if (s.integrated) s.tunEnabled = true;
         String b = intent.getStringExtra("bypass");
         s.bypass = b == null ? "" : b;
         s.appMode = intent.getIntExtra("appMode", 0);
@@ -298,6 +619,12 @@ public class CoreService extends Service {
     }
 
     private void persistActive(Stack s) {
+        // 手动停止/撤销后切换线程迟到的 persist 不能恢复期望运行,
+        // 否则开机/恢复路径会把已停的连接又拉起来。
+        if (stopRequested) {
+            LogBus.add("已停止, 跳过 persistActive 不恢复期望运行状态");
+            return;
+        }
         getSharedPreferences("cfg", MODE_PRIVATE).edit()
                 .putBoolean("runtimeDesired", true)
                 .putBoolean("runtimeTun", s.tunEnabled)
@@ -305,6 +632,7 @@ public class CoreService extends Service {
                 .putString("runtimeBypass", s.bypass)
                 .putInt("runtimeAppMode", s.appMode)
                 .putBoolean("runtimeNoYamabiko", s.noYamabiko)
+                .putBoolean("runtimeIntegrated", s.integrated)
                 .putInt("activePortSet", s.set)
                 .putInt("runtimeCoreSocksPort", s.coreSocksPort)
                 .putInt("runtimeXrayPort", s.xrayPort)
@@ -327,6 +655,8 @@ public class CoreService extends Service {
         s.xrayFile = prefs.getString("runtimeXrayFile", "xray.json");
         s.noYamabiko = prefs.getBoolean("runtimeNoYamabiko", false);
         s.tunEnabled = prefs.getBoolean("runtimeTun", true);
+        s.integrated = !s.noYamabiko;
+        if (s.integrated) s.tunEnabled = true;
         s.bypass = prefs.getString("runtimeBypass", "");
         s.appMode = prefs.getInt("runtimeAppMode", 0);
         return s;
@@ -377,6 +707,15 @@ public class CoreService extends Service {
                 switchThreadRunning = false;
             }
             switchInProgress = false;
+            // 切换收尾期间活动集成核心死亡会被 onTunFailed 因
+            // switchInProgress 吞掉: 收尾复查 tunState, 失败就补
+            // 安排退避重启 (已安排时 schedule 内部守卫防重复)。
+            Stack a = active;
+            if (!stopRequested && desiredRunning() && a != null
+                    && a.integrated && "failed".equals(tunState)) {
+                LogBus.add("切换收尾发现集成核心已失败, 安排自动重启");
+                scheduleIntegratedRestart(a);
+            }
         }
     }
 
@@ -384,15 +723,25 @@ public class CoreService extends Service {
         Stack old = active;
         if (old == null) return;
         Stack ns = stackFromIntent(intent);
-        if (ns.coreSocksPort == old.coreSocksPort
-                || ns.xrayPort == old.xrayPort
-                || ns.controlPort == old.controlPort) {
+        // 端口冲突只看真绑定的端口: 集成栈只绑 control (顺序切换,
+        // 旧 TUN 先停, 不冲突); 普通栈只绑 Xray 入站; tsubasa 纯
+        // SOCKS 绑 socks/xray/control 三个。占位端口不算冲突。
+        boolean portConflict = !ns.integrated && (
+                (!ns.noYamabiko && !old.integrated
+                        && ns.coreSocksPort == old.coreSocksPort)
+                || (!old.integrated && ns.xrayPort == old.xrayPort)
+                || (!ns.noYamabiko && ns.controlPort == old.controlPort));
+        if (portConflict) {
             LogBus.add("新栈端口与旧栈冲突, 取消切换保留旧栈");
             switchSuccess = false;
             switchDoneAt = System.currentTimeMillis();
             return;
         }
         ns.gen = ++nextGen;
+        if (ns.integrated) {
+            doSwitchToIntegrated(old, ns);
+            return;
+        }
         int epoch = stopEpoch;
         switchInProgress = true;
         switchSuccess = false;
@@ -419,10 +768,20 @@ public class CoreService extends Service {
             killStack(ns, "新栈预启动失败");
             if (next == ns) next = null;
             // 旧栈在预启动期间异常死亡时, 失败后补恢复旧栈。
-            if (!old.noYamabiko && old.process == null && !stopRequested) {
+            // 旧集成栈 process/xrayProcess 恒为 null (核心在 :tun
+            // 子进程), 必须先按 tunState 判: started 说明健康不动,
+            // 绝不能落到 yamabiko/Xray 分支误杀健康集成核心。
+            if (old.integrated && !stopRequested && epoch == stopEpoch
+                    && !"started".equals(tunState)) {
+                LogBus.add("旧集成 TUN 已不在运行, 重建旧集成核心");
+                killTunProcess();
+                if (!stopRequested && epoch == stopEpoch) startTun(old);
+            } else if (!old.integrated && !old.noYamabiko
+                    && old.process == null && !stopRequested) {
                 LogBus.add("旧栈隧道核心已退出, 退避重启旧栈");
                 scheduleCoreRestart(old);
-            } else if (old.xrayProcess == null && !stopRequested) {
+            } else if (!old.integrated && old.xrayProcess == null
+                    && !stopRequested) {
                 LogBus.add("旧栈 Xray 已退出, 退避重启旧栈 Xray");
                 scheduleXrayRestart(old);
             }
@@ -437,6 +796,15 @@ public class CoreService extends Service {
         if (old.tunEnabled || tunPid > 0) {
             killTunProcess();
         }
+        // persist/拉 TUN 前复查手动停止: 停止后不切 active、
+        // 不恢复期望状态、不再拉起 TUN。
+        if (stopRequested || epoch != stopEpoch) {
+            killStack(ns, "切换被手动停止取消");
+            killStack(old, "切换被手动停止取消");
+            if (next == ns) next = null;
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
         synchronized (this) {
             active = ns;
             next = null;
@@ -446,16 +814,44 @@ public class CoreService extends Service {
         boolean tunOk = true;
         if (ns.tunEnabled) {
             tunOk = startTunAndWait(ns, 3000);
+            if (stopRequested || epoch != stopEpoch) {
+                killTunProcess();
+                killStack(ns, "切换被手动停止取消");
+                killStack(old, "切换被手动停止取消");
+                synchronized (this) {
+                    if (active == ns) active = null;
+                }
+                switchDoneAt = System.currentTimeMillis();
+                return;
+            }
             if (!tunOk) {
                 // 重建失败且旧栈还在: 回滚 TUN 到旧栈, 杀新栈。
                 LogBus.add("TUN 重建失败, 回滚到旧栈 (gen=" + old.gen + ")");
                 killTunProcess();
+                if (stopRequested || epoch != stopEpoch) {
+                    killStack(ns, "切换被手动停止取消");
+                    killStack(old, "切换被手动停止取消");
+                    switchDoneAt = System.currentTimeMillis();
+                    return;
+                }
                 synchronized (this) {
                     active = old;
                     tunnelTransport = old.transport;
                 }
                 persistActive(old);
-                if (old.tunEnabled) startTunAndWait(old, 3000);
+                if (old.tunEnabled
+                        && !startTunAndWait(old, old.integrated ? 25000 : 3000)) {
+                    // 回滚 TUN 也失败不能吞: 旧集成走退避重启自愈,
+                    // 旧普通 TUN 明确告警 (monitor 靠 ready 判活,
+                    // failed 态够不着, 不能假报已回滚)。
+                    if (old.integrated) {
+                        LogBus.add("警告: 回滚旧集成核心也失败, 将自动重试");
+                        old.ready = false;
+                        scheduleIntegratedRestart(old);
+                    } else {
+                        LogBus.add("警告: 回滚旧 TUN 失败, 看日志");
+                    }
+                }
                 killStack(ns, "TUN 重建失败回滚");
                 switchSuccess = false;
                 switchDoneAt = System.currentTimeMillis();
@@ -468,13 +864,142 @@ public class CoreService extends Service {
             LogBus.add("新栈已切换 (gen=" + ns.gen + ", TUN 关), 耗时 "
                     + (System.currentTimeMillis() - switchStart) + "ms");
         }
+        if (stopRequested || epoch != stopEpoch) {
+            killTunProcess();
+            killStack(ns, "切换被手动停止取消");
+            killStack(old, "切换被手动停止取消");
+            synchronized (this) {
+                if (active == ns) active = null;
+            }
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
         // 杀旧核心 + 旧转发器, 再起新转发器占用户 SOCKS 端口。
         killStack(old, "旧栈");
         stopForwarder();
         startForwarderIfNeeded(ns);
+        updateNotification(ns);
         switchSuccess = true;
         switchDoneAt = System.currentTimeMillis();
         LogBus.add("切换完成 (gen=" + ns.gen + ", 总耗时 "
+                + (System.currentTimeMillis() - t0) + "ms)");
+    }
+
+    // 切入集成模式 (含集成->集成): 单 VPN 接口 + 核心绑 TUN fd,
+    // 无法并行预启动, 顺序切换。旧栈核心/旧集成配置保留到新集成
+    // 核心确认 started 才杀/弃, 失败回滚: 旧集成按旧配置重起,
+    // 旧 TUN 栈重建 hev TUN 指向旧 Xray, 旧纯 SOCKS 核心未动。
+    private void doSwitchToIntegrated(Stack old, Stack ns) {
+        int epoch = stopEpoch;
+        switchInProgress = true;
+        switchSuccess = false;
+        ensureWakeLock();
+        long t0 = System.currentTimeMillis();
+        LogBus.add("切换到集成模式 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
+                + (old.integrated ? " 集成" : old.tunEnabled ? " TUN" : " 纯 SOCKS")
+                + "): 顺序切换, 停旧 TUN 后起集成核心, control="
+                + ns.controlPort);
+        next = ns;
+        ns.ready = false;
+        ns.failed = false;
+        ns.listening = false;
+        ns.intentionalStop = false;
+        ns.transport = "";
+        ns.configuredTransport = readConfiguredTransport(
+                new File(getFilesDir(), ns.configFile));
+        ns.coreStartedAt = System.currentTimeMillis();
+        if (old.tunEnabled || tunPid > 0) {
+            killTunProcess();
+        }
+        if (stopRequested || epoch != stopEpoch) {
+            if (next == ns) next = null;
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
+        // 集成核心启动含 Argon2 + auto UDP 超时回退, 等 25 秒。
+        boolean ok = startTunAndWait(ns, 25000);
+        if (!ok && tunFailedGojniMismatch
+                && !stopRequested && epoch == stopEpoch) {
+            // 残留 :tun 进程已加载旧集成核心: 杀进程后以选中版
+            // 重试新栈一次, 不直接回滚 (回滚也会杀进程, 但会误报
+            // 新栈失败且用旧配置)。
+            LogBus.add("TUN 子进程已加载旧集成核心, 杀进程后以选中版重试新栈");
+            killTunProcess();
+            ok = startTunAndWait(ns, 25000);
+        }
+        if (!ok && (tunFailedGojniRunFailed || tunStartTimedOut)
+                && !stopRequested && epoch == stopEpoch
+                && armGojniBuiltinFallback(ns)) {
+            // 下载版 gojni 运行失败/启动超时: 杀 :tun 进程后以
+            // 内置版重试新栈一次 (prefs 选中保留, 见 arm 日志),
+            // 还失败才回滚旧栈。
+            killTunProcess();
+            if (!stopRequested && epoch == stopEpoch) {
+                ok = startTunAndWait(ns, 25000);
+            }
+        }
+        if (stopRequested || epoch != stopEpoch) {
+            killTunProcess();
+            if (next == ns) next = null;
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
+        if (!ok) {
+            LogBus.add("集成核心启动失败 (gen=" + ns.gen + "), 回滚旧栈 (gen="
+                    + old.gen + ")");
+            killTunProcess();
+            if (next == ns) next = null;
+            if (stopRequested || epoch != stopEpoch) {
+                killStack(ns, "切换被手动停止取消");
+                killStack(old, "切换被手动停止取消");
+                switchDoneAt = System.currentTimeMillis();
+                return;
+            }
+            synchronized (this) {
+                active = old;
+                tunnelTransport = old.transport;
+            }
+            persistActive(old);
+            if (old.integrated) {
+                old.ready = false;
+                if (!startTunAndWait(old, 25000)) {
+                    LogBus.add("警告: 回滚旧集成核心也失败, 将自动重试");
+                    old.ready = false;
+                    if (tunFailedGojniRunFailed || tunStartTimedOut) {
+                        armGojniBuiltinFallback(old);
+                    }
+                    scheduleIntegratedRestart(old);
+                }
+            } else if (old.tunEnabled) {
+                if (!startTunAndWait(old, 3000)) {
+                    LogBus.add("警告: 回滚旧 TUN 失败, 看日志");
+                }
+            }
+            killStack(ns, "集成切换失败回滚");
+            switchSuccess = false;
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
+        if (stopRequested || epoch != stopEpoch) {
+            killTunProcess();
+            killStack(old, "切换被手动停止取消");
+            if (next == ns) next = null;
+            switchDoneAt = System.currentTimeMillis();
+            return;
+        }
+        synchronized (this) {
+            active = ns;
+            next = null;
+            tunnelTransport = ns.transport;
+        }
+        persistActive(ns);
+        killStack(old, "旧栈");
+        stopForwarder();
+        // 集成模式无 SOCKS 监听 (配置无 socks-listen), 不起转发器。
+        updateNotification(ns);
+        switchSuccess = true;
+        switchDoneAt = System.currentTimeMillis();
+        LogBus.add("切换完成 (gen=" + ns.gen + " 集成模式, 总耗时 "
                 + (System.currentTimeMillis() - t0) + "ms)");
     }
 
@@ -488,6 +1013,28 @@ public class CoreService extends Service {
         s.intentionalStop = false;
         s.readyLatch = new CountDownLatch(1);
         ensureWakeLock();
+        if (s.integrated) {
+            // 集成模式独立路径: 不启 Xray/yamabiko 子进程, 直接起
+            // TunService 集成模式, ready 由 started 事件确认。
+            // 集成栈永不并行预启动 (单 VPN 接口), prestart 到这里
+            // 说明调用方走错路, 标记失败保旧栈。
+            s.transport = "";
+            if (s == active) tunnelTransport = "";
+            s.configuredTransport = readConfiguredTransport(
+                    new File(getFilesDir(), s.configFile));
+            s.coreStartedAt = System.currentTimeMillis();
+            if (prestart) {
+                LogBus.add("集成栈不能并行预启动, 取消 (gen=" + s.gen + ")");
+                onStackFailed(s, true, "集成栈不能预启动");
+                return;
+            }
+            LogBus.add("启动集成核心 (gen=" + s.gen
+                    + ", gomobile TUN 直喂, 配置 " + s.configFile
+                    + ", control=127.0.0.1:" + s.controlPort + ")");
+            running = true;
+            startTun(s);
+            return;
+        }
         if (s.noYamabiko) {
             Thread t = new Thread(() -> {
                 int port = startXray(s);
@@ -632,6 +1179,10 @@ public class CoreService extends Service {
         s.readyLatch.countDown();
         if (prestart || s.intentionalStop) return;
         if (s != active) return;
+        if (s.integrated) {
+            scheduleIntegratedRestart(s);
+            return;
+        }
         // 活动栈启动失败: Xray 问题只重试 Xray, 隧道问题整栈退避。
         if (s.listening || s.noYamabiko) {
             scheduleXrayRestart(s);
@@ -687,7 +1238,65 @@ public class CoreService extends Service {
         }
     }
 
+    // 集成核心保活: 失败/异常退出后退避, 杀 TUN 子进程清 gomobile
+    // native 状态再按同一配置重建 (心跳判活与子进程死亡重建在
+    // tun-monitor, 核心自身死亡由 TunService tunRunning 监视上报)。
+    private synchronized void scheduleIntegratedRestart(Stack s) {
+        // 手动停止/撤销后迟到的失败回调不能再排重启复活连接。
+        if (stopRequested || !desiredRunning()) return;
+        if (s.integratedRestartScheduled) return;
+        if (s.coreStartedAt > 0
+                && System.currentTimeMillis() - s.coreStartedAt > 60000) {
+            s.coreFailures = 0;
+        }
+        s.coreFailures++;
+        if (s.coreFailures > MAX_AUTO_RESTARTS) {
+            giveUpAutoRestart("集成核心");
+            return;
+        }
+        long delay = backoffMs(s.coreFailures);
+        LogBus.add("集成核心异常, " + (delay / 1000)
+                + " 秒后自动重启 (第 " + s.coreFailures + " 次)");
+        // 退避期间通知改重启中文案, 不留 stale 的运行中。
+        updateNotificationText("TsuXray 自动重启中",
+                "集成核心异常, " + (delay / 1000) + " 秒后自动重启");
+        running = true;
+        ensureWakeLock();
+        s.integratedRestartScheduled = true;
+        int epoch = stopEpoch;
+        Thread t = new Thread(() -> {
+            try {
+                try { Thread.sleep(delay); } catch (Exception ignored) {}
+                synchronized (CoreService.this) {
+                    if (stopRequested || epoch != stopEpoch || s != active
+                            || !desiredRunning() || switchInProgress) return;
+                }
+                killTunProcess();
+                // 杀进程期间手动停止: 拉起 TUN 前再复查一次。
+                synchronized (CoreService.this) {
+                    if (stopRequested || epoch != stopEpoch || s != active
+                            || !desiredRunning() || switchInProgress) return;
+                }
+                s.ready = false;
+                s.listening = false;
+                s.transport = "";
+                tunnelTransport = "";
+                s.coreStartedAt = System.currentTimeMillis();
+                startTun(s);
+            } finally {
+                s.integratedRestartScheduled = false;
+            }
+        }, "integrated-auto-restart");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void scheduleCoreRestart(Stack s) {
+        if (stopRequested || !desiredRunning()) return;
+        if (s.integrated) {
+            scheduleIntegratedRestart(s);
+            return;
+        }
         if (s.coreStartedAt > 0
                 && System.currentTimeMillis() - s.coreStartedAt > 60000) {
             s.coreFailures = 0;
@@ -710,6 +1319,8 @@ public class CoreService extends Service {
                 if (stopRequested || epoch != stopEpoch || s != active
                         || !desiredRunning() || switchInProgress) return;
             }
+            if (stopRequested || epoch != stopEpoch || s != active
+                    || !desiredRunning() || switchInProgress) return;
             s.fallbackTried = false;
             startStack(s, false);
         }, "core-auto-restart");
@@ -718,6 +1329,8 @@ public class CoreService extends Service {
     }
 
     private void scheduleXrayRestart(Stack s) {
+        if (stopRequested || !desiredRunning()) return;
+        if (s.integrated) return; // 集成模式无 Xray, 保活走集成重启
         if (s.xrayStartedAt > 0
                 && System.currentTimeMillis() - s.xrayStartedAt > 60000) {
             s.xrayFailures = 0;
@@ -746,6 +1359,8 @@ public class CoreService extends Service {
                 if (s == active && !stopRequested) scheduleXrayRestart(s);
                 return;
             }
+            if (stopRequested || epoch != stopEpoch || s != active
+                    || !desiredRunning() || switchInProgress) return;
             s.ready = true;
             if (s.tunEnabled) startTun(s);
             startForwarderIfNeeded(s);
@@ -925,6 +1540,7 @@ public class CoreService extends Service {
     // 初始栈 yamabiko 直接占用户端口时不需要转发器。
 
     private void startForwarderIfNeeded(Stack s) {
+        if (s.integrated) return; // 无 SOCKS 监听, 无转发目标
         int target = s.noYamabiko
                 ? (s.tunEnabled ? 0 : s.xrayPort)
                 : s.coreSocksPort;
@@ -1013,18 +1629,68 @@ public class CoreService extends Service {
 
     // ---------- TUN 子进程 ----------
 
+    // 集成配置 android.direct-domains 指向此文件: 同步确保
+    // GeositeCn 已从 geosite.dat 生成 (开机自启不经 MainActivity
+    // 也能起; 已新鲜时只 stat)。生成失败仍无文件时建空文件兜底,
+    // 核心至少能起 (split 无直连域名, 看日志)。
+    private void ensureDirectDomainsFile() {
+        try {
+            File f = GeositeCn.ensure(this);
+            if (!f.exists()) {
+                try (FileOutputStream out = new FileOutputStream(f)) {
+                    // 空文件兜底
+                }
+                LogBus.add("警告: direct-domains.txt 生成失败, 用空文件兜底");
+            }
+        } catch (Exception e) {
+            LogBus.add("direct-domains.txt 确保失败: " + e);
+        }
+    }
+
     private void startTun(Stack s) {
+        // 所有拉 TUN 路径 (切换/退避/monitor/mismatch/回退) 的
+        // 中央守卫: 手动停止/撤销后一律不拉起, 置 failed 让
+        // startTunAndWait 立即返回而不是等满超时。
+        if (stopRequested) {
+            LogBus.add("已手动停止, 不拉起 TUN (gen=" + s.gen + ")");
+            tunState = "failed";
+            return;
+        }
+        // 每次拉 TUN 前续 WakeLock 启动窗口 (退避/monitor/
+        // mismatch 路径此前不续, 熄屏时可能被冻住起不来)。
+        ensureWakeLock();
         long token = System.nanoTime();
         tunToken = token;
+        tunFailedGojniMismatch = false;
+        tunFailedGojniRunFailed = false;
+        tunStartTimedOut = false;
         tunState = "starting";
         tunLastHeartbeat = System.currentTimeMillis();
         tunIntentionalKill = false;
+        if (s.integrated) {
+            ensureDirectDomainsFile();
+            s.coreStartedAt = System.currentTimeMillis();
+        }
         Intent ti = new Intent(this, TunService.class);
         ti.setAction(TunService.ACTION_START);
+        ti.putExtra("mode", s.integrated ? "integrated" : "hev");
+        ti.putExtra("configFile", s.configFile);
         ti.putExtra("port", s.xrayPort);
         ti.putExtra("bypass", s.bypass);
         ti.putExtra("appMode", s.appMode);
         ti.putExtra("token", token);
+        ti.putExtra("heartbeatMs", heartbeatMs());
+        // TUN 集成核心选中值/hash 经 intent 传 :tun 子进程:
+        // SharedPreferences 跨进程缓存不可靠, 子进程读 prefs 可能拿到旧值。
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("cfg", MODE_PRIVATE);
+        String gojniSel = prefs.getString("gojniSelected", "builtin");
+        if (gojniSel == null || gojniSel.isEmpty()) gojniSel = "builtin";
+        // 本栈已武装下载版回退: 本次会话强制内置, prefs 选中不变。
+        if (s.gojniForceBuiltin) gojniSel = "builtin";
+        ti.putExtra("gojniSelected", gojniSel);
+        ti.putExtra("gojniHash",
+                prefs.getString("gojniHash-" + gojniSel, ""));
         try {
             startService(ti);
         } catch (Exception e) {
@@ -1039,8 +1705,11 @@ public class CoreService extends Service {
         while (System.currentTimeMillis() < deadline) {
             if ("started".equals(tunState)) return true;
             if ("failed".equals(tunState)) return false;
+            // 手动停止/撤销期间不等满超时, 立即交回切换线程收尾。
+            if (stopRequested) return false;
             try { Thread.sleep(20); } catch (Exception ignored) {}
         }
+        tunStartTimedOut = true;
         LogBus.add("警告: 等 TUN 重建确认超时 " + timeoutMs + "ms");
         return "started".equals(tunState);
     }
@@ -1078,7 +1747,7 @@ public class CoreService extends Service {
         if (processNameOf(pid) != null) return true;
         // 进程列表偶发拿不到时, 新鲜心跳也证明活着。
         return pid == tunPid
-                && System.currentTimeMillis() - tunLastHeartbeat < 8000;
+                && System.currentTimeMillis() - tunLastHeartbeat < heartbeatFreshMs();
     }
 
     private boolean pidIsTun(int pid) {
@@ -1086,7 +1755,7 @@ public class CoreService extends Service {
         if (name != null) return name.endsWith(":tun");
         // pid 来自子进程广播且心跳新鲜, 就是 TUN 子进程本人。
         if (pid > 0 && pid == tunPid
-                && System.currentTimeMillis() - tunLastHeartbeat < 8000) {
+                && System.currentTimeMillis() - tunLastHeartbeat < heartbeatFreshMs()) {
             return true;
         }
         try {
@@ -1105,7 +1774,7 @@ public class CoreService extends Service {
         int pid = tunPid > 0 ? tunPid : readTunPidFile();
         long t0 = System.currentTimeMillis();
         if (pid > 0 && pidAlive(pid) && pidIsTun(pid)) {
-            LogBus.add("杀 TUN 子进程清 hev 状态 (pid=" + pid + ")");
+            LogBus.add("杀 TUN 子进程清 native 状态 (pid=" + pid + ")");
             android.os.Process.killProcess(pid);
             // 等退出只查进程列表: 心跳时间戳刚杀完仍新鲜, 不能用。
             long deadline = System.currentTimeMillis() + 2000;
@@ -1219,7 +1888,32 @@ public class CoreService extends Service {
         super.onDestroy();
     }
 
-    private void startForegroundWithNotification() {
+    private static String notificationText(Stack s) {
+        if (s != null && s.integrated) return "TUN 网关 · tsubasa 集成核心";
+        if (s != null && s.tunEnabled) return "TUN · Xray 核心";
+        return "SOCKS 代理核心";
+    }
+
+    private void updateNotification(Stack s) {
+        updateNotificationText("TsuXray 运行中", notificationText(s));
+    }
+
+    // 非运行态通知 (核心死亡/退避重启/撤销): 标题与正文一起改,
+    // 不留 stale 的运行中文案。
+    private void updateNotificationText(String title, String text) {
+        try {
+            NotificationManager nm =
+                    getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(NOTIF_ID,
+                    buildNotification(title, text));
+        } catch (Exception ignored) {}
+    }
+
+    private Notification buildNotification(String text) {
+        return buildNotification("TsuXray 运行中", text);
+    }
+
+    private Notification buildNotification(String title, String text) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(new NotificationChannel(
@@ -1228,13 +1922,17 @@ public class CoreService extends Service {
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, CHANNEL)
-                .setContentTitle("TsuXray 运行中")
-                .setContentText("SOCKS 代理核心")
+        return new Notification.Builder(this, CHANNEL)
+                .setContentTitle(title)
+                .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
+    }
+
+    private void startForegroundWithNotification(String text) {
+        Notification n = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {

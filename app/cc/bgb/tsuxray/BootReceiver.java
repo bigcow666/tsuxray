@@ -13,6 +13,8 @@ public class BootReceiver extends BroadcastReceiver {
         if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
             return;
         }
+        // 先恢复落盘日志, 本接收器的日志行也要落盘 (init 幂等)。
+        LogBus.init(context);
         SharedPreferences prefs = context.getSharedPreferences("cfg", Context.MODE_PRIVATE);
         // 默认关。只有用户在设置里打开、且关机前处于期望运行状态才拉起。
         if (!prefs.getBoolean("bootStart", false)
@@ -32,6 +34,8 @@ public class BootReceiver extends BroadcastReceiver {
         i.putExtra("bypass", prefs.getString("runtimeBypass", ""));
         i.putExtra("appMode", prefs.getInt("runtimeAppMode", 0));
         i.putExtra("noYamabiko", prefs.getBoolean("runtimeNoYamabiko", false));
+        i.putExtra("integrated", prefs.getBoolean("runtimeIntegrated",
+                !prefs.getBoolean("runtimeNoYamabiko", false) && tun));
         try {
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(i);
             else context.startService(i);
