@@ -30,9 +30,12 @@ import android.provider.Settings;
 import android.util.Base64;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -124,6 +127,10 @@ public class MainActivity extends Activity {
                 : android.R.style.Theme_Material_Light_Dialog_Alert;
     }
     private static final String[] RULE_MODES = {"国内直连", "全局代理", "全局直连"};
+    // IPv6 三档: 0 自动 (隧道节点禁走代理的 IPv6, 普通节点放行)
+    // 1 禁止 (全部公网 IPv6 拒绝, 逼回 IPv4) 2 允许 (不拦截)
+    private static final String[] IPV6_MODES =
+            {"自动 (隧道节点禁, 普通节点放行)", "禁止 (全部逼回 IPv4)", "允许"};
     private static final String[] APP_MODES = {"全部应用", "白名单只代理选中", "绕过选中"};
     private static final String[] LOG_LEVELS = {"info", "warning", "error"};
     private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
@@ -170,6 +177,8 @@ public class MainActivity extends Activity {
     private static final String VER_TSUBASA = "tsubasa 9acd15d (v1.0.0-rc.2.5)";
     private static final String VER_XRAY_BUILTIN = "v26.11.9";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
+    // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
+    private static final String DEFAULT_DNS_DIRECT = "https://223.5.5.5/dns-query";
 
     private SharedPreferences prefs;
     private JSONArray nodes = new JSONArray();
@@ -178,10 +187,17 @@ public class MainActivity extends Activity {
     private final View[] pages = new View[7]; // home, nodes, log, settings, apps, xray cores, yamabiko cores
     private final Button[] tabBtns = new Button[4];
     private int curTab = 0;
+    private boolean backCallbackActive = false; // API 33+ 预测性返回回调已注册
 
     // home
     private TextView homeState, homeNode, homeNodeType, homeRule, homeTransport;
-    private TextView speedView, lossView, lossLabel, rttView, rttLabel, homeDelayNote;
+    private TextView speedView, lossView, recoveredView, rttView, rttLabel, homeDelayNote, homeLossNote;
+    private LinearLayout pathsCard, pathsRows;
+    private TextView pathsActiveLabel;
+    private String lastPathsJson = "";
+    private LinearLayout udpSwitchRow;
+    private Button udpSwitchBtn;
+    private boolean manualUdpSwitchPending = false;
     private Button toggleButton;
     private LinearLayout toggleBar;
     // nodes
@@ -192,7 +208,7 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
     // settings
     private EditText dnsDirectInput, dnsProxyInput, portInput;
-    private Button xrayEntryBtn, yamaEntryBtn;
+    private TextView xrayEntrySub, yamaEntrySub;
     private LinearLayout xrayCoreList, yamaCoreList;
     private TextView xrayCoreStatus, yamaCoreStatus;
     private EditText xrayCustomUrl, yamaCustomUrl;
@@ -200,8 +216,10 @@ public class MainActivity extends Activity {
     private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl
     private Switch tunSwitch;
     private Switch bootSwitch;
-    private Spinner ruleSpinner, appSpinner, logSpinner;
-    private TextView appEntrySummary, versionView, updateView;
+    private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner;
+    private TextView appEntrySummary, versionView, updateView, geodataView;
+    private Button geodataBtn;
+    private boolean geodataUpdating = false;
     // apps page
     private ListView appListView;
     private EditText appSearch;
@@ -222,8 +240,21 @@ public class MainActivity extends Activity {
     // control 轮询降频: 速度 1 秒差分, control 每 3 秒查一次, 中间显示缓存。
     private long lastControlPollAt = 0;
     private volatile String cachedLoss = "--";
-    private volatile String cachedLossLabel = "丢包";
+    private volatile String cachedRecovered = "--";
+    private volatile String cachedLossNote = "上行丢包 -- · 残余丢包 --";
+    private volatile String cachedPathsJson = "";
     private volatile String cachedRtt = "--";
+    // 残余丢包采样窗: 最近约 60 秒的 control 轮询样本 (3 秒一次)。
+    private static final class LossSample {
+        final long at, delivered, recovered;
+        final double lossPct;
+        final boolean hasLoss;
+        LossSample(long at, long delivered, long recovered, double lossPct, boolean hasLoss) {
+            this.at = at; this.delivered = delivered; this.recovered = recovered;
+            this.lossPct = lossPct; this.hasLoss = hasLoss;
+        }
+    }
+    private final List<LossSample> lossSamples = new ArrayList<>();
     private String lastStatusDiagKey = "";
     private long lastStatusDiagAt = 0;
     // 配置变更自动重启: 多次改动合并成一次, 重启中再改则排队补一次。
@@ -231,6 +262,12 @@ public class MainActivity extends Activity {
     private boolean restartInProgress = false;
     private boolean restartQueued = false;
     private boolean pendingVpnRestart = false;
+    // 待启动栈规格: 切换时新栈用备用端口/备用配置文件并行预启动,
+    // 旧栈配置不被覆盖, 预启动失败可保留旧连接。
+    private int specSet = 0;
+    private int specCoreSocksPort = 1080;
+    private int specXrayPort = 1081;
+    private int specControlPort = 9301;
     private boolean activityResumed = false;
     private final Runnable autoRestartRunnable = this::doAutoRestart;
     private final Runnable tickRunnable = this::tickLoop;
@@ -240,10 +277,30 @@ public class MainActivity extends Activity {
         Drawable icon;
     }
 
+    // 老用户直连 DNS 旧默认 223.5.5.5 一次性迁移到 DoH 新默认;
+    // 标记置位后不再动, 用户之后手动改回 223.5.5.5 也不会被改走。
+    // 填了其他值的不动。须在建设置页输入框前执行, 设置页能看到新值。
+    private void migrateDnsDirectDefault() {
+        if (prefs.getBoolean("dnsDirectDohMigrated", false)) return;
+        SharedPreferences.Editor e = prefs.edit()
+                .putBoolean("dnsDirectDohMigrated", true);
+        if ("223.5.5.5".equals(prefs.getString("dnsDirect", null))) {
+            e.putString("dnsDirect", DEFAULT_DNS_DIRECT);
+        }
+        e.apply();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        // geodata 基准时间: 首装/老用户升级首次运行记为当前,
+        // 不立即下载 (内置还新), 15 天后才自动更新。
+        if (prefs.getLong("geodataBaseAt", 0) == 0) {
+            prefs.edit().putLong("geodataBaseAt",
+                    System.currentTimeMillis()).apply();
+        }
+        migrateDnsDirectDefault();
         applyThemeColors();
         migrateLegacyCore();
         loadNodes();
@@ -270,13 +327,13 @@ public class MainActivity extends Activity {
         toggleBar = new LinearLayout(this);
         toggleBar.setOrientation(LinearLayout.VERTICAL);
         toggleBar.setBackgroundColor(BG);
-        toggleBar.setPadding(dp(16), dp(6), dp(16), dp(10));
+        toggleBar.setPadding(dp(16), dp(10), dp(16), dp(22));
         toggleButton = new Button(this);
-        toggleButton.setTextSize(20);
+        toggleButton.setTextSize(17);
         toggleButton.setTypeface(Typeface.DEFAULT_BOLD);
         toggleButton.setTextColor(Color.WHITE);
         toggleButton.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         toggleButton.setOnClickListener(v -> toggle());
         toggleBar.addView(toggleButton);
         root.addView(toggleBar);
@@ -299,13 +356,18 @@ public class MainActivity extends Activity {
         root.addView(tabBar);
         setContentView(root);
         showTab(savedInstanceState == null ? 0 : savedInstanceState.getInt("tab", 0));
+        if (Build.VERSION.SDK_INT >= 33) registerBackCallback();
         refreshHome();
         rebuildNodeList();
-        for (String line : LogBus.snapshot()) appendLog(line);
-        LogBus.setListener(line -> runOnUiThread(() -> {
-            appendLog(line);
-            refreshHome();
-        }));
+        rebuildLogView();
+        // 后台不做 UI append (日志在 LogBus 里, 回前台 onResume 重建);
+        // 不再每条 refreshHome, 主页靠 1 秒 tick 刷新。
+        LogBus.setListener(line -> {
+            if (!activityResumed) return;
+            runOnUiThread(() -> {
+                if (activityResumed) appendLog(line);
+            });
+        });
 
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -313,12 +375,48 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
         maybeAutoCheckAppUpdate();
+        maybeAutoUpdateGeodata();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("tab", curTab);
+    }
+
+    // 系统返回: 子页 (4 分应用/5 Xray 核心/6 隧道核心) 回设置,
+    // 主标签页回主页, 主页不拦截走系统默认。弹窗由其自身窗口先处理。
+    private boolean handleBack() {
+        if (curTab >= 4) {
+            showTab(3);
+            return true;
+        }
+        if (curTab != 0) {
+            showTab(0);
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void onBackPressed() {
+        // API 33+ 已注册预测性返回回调时系统走回调, 这里不再处理防重复触发
+        if (backCallbackActive) return;
+        if (!handleBack()) super.onBackPressed();
+    }
+
+    @android.annotation.TargetApi(33)
+    private void registerBackCallback() {
+        try {
+            OnBackInvokedCallback cb = () -> {
+                if (!handleBack()) moveTaskToBack(true);
+            };
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+            backCallbackActive = true;
+        } catch (Exception ignored) {
+            backCallbackActive = false; // 注册失败退回 onBackPressed
+        }
     }
 
     // ---------- pages ----------
@@ -357,6 +455,30 @@ public class MainActivity extends Activity {
         homeTransport = text("", 14, ACCENT, true);
         homeTransport.setPadding(0, dp(4), 0, 0);
         stateCard.addView(homeTransport);
+        // TCP 回退时才出现的手动重试 UDP 提示行 (重启重试, 现有连接会断几秒)。
+        udpSwitchRow = new LinearLayout(this);
+        udpSwitchRow.setOrientation(LinearLayout.HORIZONTAL);
+        udpSwitchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams udpRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        udpRowLp.topMargin = dp(10);
+        udpSwitchRow.setLayoutParams(udpRowLp);
+        TextView udpPrompt = text("当前 TCP 回退，是否切换到 UDP？", 14, TXT, false);
+        udpPrompt.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        udpSwitchRow.addView(udpPrompt);
+        udpSwitchBtn = new Button(this);
+        udpSwitchBtn.setText("切换到 UDP");
+        udpSwitchBtn.setTextSize(14);
+        udpSwitchBtn.setTextColor(TXT);
+        udpSwitchBtn.setBackground(rounded(FIELD, dp(10)));
+        udpSwitchBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        udpSwitchBtn.setOnClickListener(v -> manualSwitchToUdp());
+        udpSwitchRow.addView(udpSwitchBtn);
+        udpSwitchRow.setVisibility(View.GONE);
+        stateCard.addView(udpSwitchRow);
         Button switchBtn = new Button(this);
         switchBtn.setText("切换节点 ›");
         switchBtn.setTextSize(15);
@@ -372,10 +494,9 @@ public class MainActivity extends Activity {
 
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
-        speedView = statCell(stats, "速度 KB/s", "--", null);
-        TextView[] lossLabelOut = new TextView[1];
-        lossView = statCell(stats, "丢包", "--", lossLabelOut);
-        lossLabel = lossLabelOut[0];
+        speedView = statCell(stats, "速度", "--", null);
+        lossView = statCell(stats, "下行丢包", "--", null);
+        recoveredView = statCell(stats, "已补回", "--", null);
         TextView[] rttLabelOut = new TextView[1];
         rttView = statCell(stats, "延迟", "--", rttLabelOut);
         rttLabel = rttLabelOut[0];
@@ -384,6 +505,39 @@ public class MainActivity extends Activity {
         stlp.bottomMargin = dp(8);
         stats.setLayoutParams(stlp);
         page.addView(stats);
+
+        homeLossNote = text("上行丢包 -- · 残余丢包 --", 12, SUB, false);
+        homeLossNote.setGravity(Gravity.CENTER);
+        homeLossNote.setPadding(dp(4), 0, dp(4), dp(8));
+        page.addView(homeLossNote);
+
+        // 多路径轨道卡: control paths 数组驱动, 无 paths 时整卡隐藏。
+        pathsCard = new LinearLayout(this);
+        pathsCard.setOrientation(LinearLayout.VERTICAL);
+        pathsCard.setBackground(rounded(CARD, dp(16)));
+        pathsCard.setPadding(dp(16), dp(12), dp(16), dp(14));
+        LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pclp.leftMargin = dp(4);
+        pclp.rightMargin = dp(4);
+        pclp.bottomMargin = dp(12);
+        pathsCard.setLayoutParams(pclp);
+        LinearLayout pathsHead = new LinearLayout(this);
+        pathsHead.setOrientation(LinearLayout.HORIZONTAL);
+        pathsHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView pathsTitle = text("多路径轨道", 15, TXT, true);
+        pathsTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pathsHead.addView(pathsTitle);
+        pathsActiveLabel = text("", 12, SUB, false);
+        pathsHead.addView(pathsActiveLabel);
+        pathsCard.addView(pathsHead);
+        pathsRows = new LinearLayout(this);
+        pathsRows.setOrientation(LinearLayout.VERTICAL);
+        pathsCard.addView(pathsRows);
+        pathsCard.setVisibility(View.GONE);
+        page.addView(pathsCard);
 
         homeDelayNote = text("", 12, SUB, false);
         homeDelayNote.setPadding(dp(4), 0, dp(4), dp(12));
@@ -397,17 +551,19 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER);
         cell.setBackground(rounded(CARD, dp(14)));
-        cell.setPadding(dp(6), dp(12), dp(6), dp(12));
+        cell.setPadding(dp(4), dp(12), dp(4), dp(12));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.leftMargin = dp(4);
         lp.rightMargin = dp(4);
         cell.setLayoutParams(lp);
-        TextView v = text(value, 15, GOOD, true);
+        TextView v = text(value, 14, GOOD, true);
         v.setGravity(Gravity.CENTER);
         v.setTypeface(Typeface.MONOSPACE);
+        v.setSingleLine(true);
         cell.addView(v);
-        TextView l = text(label, 12, SUB, false);
+        TextView l = text(label, 11, SUB, false);
+        l.setSingleLine(true);
         l.setGravity(Gravity.CENTER);
         l.setPadding(0, dp(4), 0, 0);
         cell.addView(l);
@@ -457,6 +613,7 @@ public class MainActivity extends Activity {
             menu.getMenu().add(0, 3, 2, "订阅导入");
             menu.getMenu().add(0, 4, 3, "手动添加");
             menu.getMenu().add(0, 5, 4, "测全部延迟");
+            menu.getMenu().add(0, 6, 5, "导出全部节点");
             menu.setOnMenuItemClickListener(item -> {
                 switch (item.getItemId()) {
                     case 1: importLinkDialog(); return true;
@@ -464,6 +621,7 @@ public class MainActivity extends Activity {
                     case 3: subscriptionDialog(); return true;
                     case 4: editNodeDialog(-1); return true;
                     case 5: testAllDelays(); return true;
+                    case 6: exportAllNodes(); return true;
                     default: return false;
                 }
             });
@@ -477,7 +635,7 @@ public class MainActivity extends Activity {
         nodeList.setOrientation(LinearLayout.VERTICAL);
         page.addView(nodeList);
 
-        TextView note = text("点节点选中, 点延迟数字单测; 导入和测全部延迟在右上角菜单。",
+        TextView note = text("点节点选中, 长按复制链接, 点延迟数字单测; 导入/导出在右上角菜单。",
                 12, SUB, false);
         note.setPadding(dp(4), dp(2), dp(4), dp(12));
         page.addView(note);
@@ -554,8 +712,9 @@ public class MainActivity extends Activity {
         themeSpinner.setOnItemSelectedListener(new ThemeSpinnerListener(this));
 
         LinearLayout dnsCard = card(page, "DNS");
-        dnsCard.addView(label("直连 DNS"));
-        dnsDirectInput = input(prefs.getString("dnsDirect", "223.5.5.5"), "223.5.5.5");
+        dnsCard.addView(label("直连 DNS (DoH 地址或 IP)"));
+        dnsDirectInput = input(prefs.getString("dnsDirect", DEFAULT_DNS_DIRECT),
+                DEFAULT_DNS_DIRECT);
         dnsCard.addView(dnsDirectInput);
         dnsCard.addView(label("代理 DNS (DoH 地址或 IP)"));
         dnsProxyInput = input(prefs.getString("dnsProxy", "https://1.1.1.1/dns-query"),
@@ -568,6 +727,9 @@ public class MainActivity extends Activity {
         ruleCard.addView(label("规则模式"));
         ruleSpinner = spinner(RULE_MODES, prefs.getInt("ruleMode", 0));
         ruleCard.addView(ruleSpinner);
+        ruleCard.addView(label("IPv6"));
+        ipv6Spinner = spinner(IPV6_MODES, prefs.getInt("ipv6Mode", 0));
+        ruleCard.addView(ipv6Spinner);
         Button appEntry = new Button(this);
         appEntry.setTextColor(TXT);
         appEntry.setBackground(rounded(FIELD, dp(10)));
@@ -608,20 +770,23 @@ public class MainActivity extends Activity {
         versionView = text("", 13, TXT, false);
         versionView.setTypeface(Typeface.MONOSPACE);
         verCard.addView(versionView);
-        yamaEntryBtn = smallButton("");
-        yamaEntryBtn.setOnClickListener(v -> {
+        yamaEntrySub = coreEntryRow(verCard, "隧道核心", v -> {
             saveSettingsQuiet();
             rebuildYamabikoCoreList();
             showTab(6);
         });
-        verCard.addView(yamaEntryBtn);
-        xrayEntryBtn = smallButton("");
-        xrayEntryBtn.setOnClickListener(v -> {
+        xrayEntrySub = coreEntryRow(verCard, "Xray 核心", v -> {
             saveSettingsQuiet();
             rebuildXrayCoreList();
             showTab(5);
         });
-        verCard.addView(xrayEntryBtn);
+        geodataView = text("", 13, SUB, false);
+        geodataView.setPadding(0, dp(6), 0, dp(6));
+        verCard.addView(geodataView);
+        geodataBtn = smallButton("更新 geodata");
+        geodataBtn.setOnClickListener(v -> updateGeodata(false));
+        verCard.addView(geodataBtn);
+        refreshGeodataStatus();
         updateView = text("", 13, SUB, false);
         updateView.setPadding(0, dp(6), 0, dp(6));
         verCard.addView(updateView);
@@ -680,7 +845,7 @@ public class MainActivity extends Activity {
     }
 
     private void showAppsPage() {
-        for (int i = 0; i < pages.length; i++) pages[i].setVisibility(i == 4 ? View.VISIBLE : View.GONE);
+        showTab(4);
         appModeSpinner2.setSelection(prefs.getInt("appMode", 0));
         if (allApps.isEmpty()) loadAppsAsync();
         else filterApps();
@@ -997,6 +1162,7 @@ public class MainActivity extends Activity {
             if ("tsubasa".equals(nodeType(n))) {
                 summary += "\nFEC " + (nodeFec(n) ? "开" : "关")
                         + " · 混淆 " + (nodeObfs(n) ? "开" : "关")
+                        + " · Copa " + (nodeCc(n) ? "开" : "关")
                         + " · " + nodeTransport(n);
             }
             texts.addView(text(summary, 13, SUB, false));
@@ -1033,6 +1199,10 @@ public class MainActivity extends Activity {
                 }
             });
             row.addView(del);
+            row.setOnLongClickListener(v -> {
+                copyNodeLink(n);
+                return true;
+            });
             row.setOnClickListener(v -> {
                 boolean changed = nodeSel != idx;
                 nodeSel = idx;
@@ -1176,6 +1346,12 @@ public class MainActivity extends Activity {
         String initTransport = old != null ? nodeTransport(old) : "auto";
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
         Switch nodeObfsSwitch = switchRow(tunnelForm, "混淆 obfs", initObfs);
+        Switch nodeCcSwitch = switchRow(tunnelForm,
+                "Copa 拥塞控制 cc", old != null && nodeCc(old));
+        TextView ccNote = text("实验功能, 默认关; 服务端须同步加 -cc,"
+                + " 两端都开才生效", 12, SUB, false);
+        ccNote.setPadding(0, 0, 0, dp(4));
+        tunnelForm.addView(ccNote);
         tunnelForm.addView(label("传输方式"));
         Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
                 transportIndex(initTransport));
@@ -1357,6 +1533,7 @@ public class MainActivity extends Activity {
                         }
                         n.put("fec", nodeFecSwitch.isChecked());
                         n.put("obfs", nodeObfsSwitch.isChecked());
+                        n.put("cc", nodeCcSwitch.isChecked());
                         n.put("transport", TRANSPORTS[
                                 nodeTransportSpinner.getSelectedItemPosition()]);
                         if (old != null && srv.equals(old.optString("server", ""))
@@ -1404,6 +1581,100 @@ public class MainActivity extends Activity {
         if (idx == 1) rebuildNodeList();
     }
 
+    // 多路径轨道渲染: pathsJson 为 control paths 数组原文, 空/无数据整卡隐藏。
+    // 只在 UI 线程调用; 内容没变不重建行, 避免每秒 tick 抖动。
+    private void renderPaths(String pathsJson) {
+        if (pathsCard == null) return;
+        String json = pathsJson == null ? "" : pathsJson;
+        if (json.equals(lastPathsJson)) return;
+        lastPathsJson = json;
+        JSONArray arr = null;
+        try {
+            if (!json.isEmpty()) arr = new JSONArray(json);
+        } catch (Exception ignored) {}
+        if (arr == null || arr.length() == 0) {
+            pathsCard.setVisibility(View.GONE);
+            pathsRows.removeAllViews();
+            return;
+        }
+        long maxTotal = 1;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject pa = arr.optJSONObject(i);
+            if (pa == null) continue;
+            long total = Math.max(0, pa.optLong("sent", 0))
+                    + Math.max(0, pa.optLong("received", 0));
+            if (total > maxTotal) maxTotal = total;
+        }
+        int activeCount = 0;
+        pathsRows.removeAllViews();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject pa = arr.optJSONObject(i);
+            if (pa == null) continue;
+            boolean dead = pa.optBoolean("dead", false);
+            boolean active = pa.optBoolean("active", false) && !dead;
+            if (active) activeCount++;
+            int id = pa.optInt("id", i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(5), 0, dp(5));
+            TextView name = text("轨道 " + (id + 1), 13, TXT, false);
+            name.setLayoutParams(new LinearLayout.LayoutParams(dp(52),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(name);
+            int statusColor = dead ? Color.rgb(220, 90, 90)
+                    : active ? GOOD : SUB;
+            TextView status = text("● " + (dead ? "已死"
+                    : active ? "活跃" : "未用"), 12, statusColor, false);
+            status.setLayoutParams(new LinearLayout.LayoutParams(dp(58),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(status);
+            // 条形: 本轨收发包总量相对最忙轨道的占比。
+            long total = Math.max(0, pa.optLong("sent", 0))
+                    + Math.max(0, pa.optLong("received", 0));
+            float frac = total <= 0 ? 0f
+                    : Math.max(0.04f, (float) total / maxTotal);
+            LinearLayout bar = new LinearLayout(this);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setBackground(rounded(FIELD, dp(3)));
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0,
+                    dp(6), 1f);
+            barLp.leftMargin = dp(6);
+            barLp.rightMargin = dp(10);
+            bar.setLayoutParams(barLp);
+            View fill = new View(this);
+            fill.setBackground(rounded(active ? GOOD : SUB, dp(3)));
+            fill.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, frac));
+            bar.addView(fill);
+            View rest = new View(this);
+            rest.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f - frac));
+            bar.addView(rest);
+            row.addView(bar);
+            long rttMs = pa.optLong("rtt_ms", 0);
+            TextView rtt = text(rttMs > 0 ? rttMs + " ms" : "--",
+                    12, TXT, false);
+            rtt.setTypeface(Typeface.MONOSPACE);
+            rtt.setGravity(Gravity.END);
+            rtt.setLayoutParams(new LinearLayout.LayoutParams(dp(62),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(rtt);
+            TextView loss = text(pa.has("loss")
+                    ? String.format(java.util.Locale.US, "%.1f%%",
+                            pa.optDouble("loss", 0) * 100)
+                    : "--", 12, SUB, false);
+            loss.setTypeface(Typeface.MONOSPACE);
+            loss.setGravity(Gravity.END);
+            loss.setLayoutParams(new LinearLayout.LayoutParams(dp(52),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(loss);
+            pathsRows.addView(row);
+        }
+        pathsActiveLabel.setText(activeCount + "/" + arr.length() + " 条活跃");
+        pathsCard.setVisibility(View.VISIBLE);
+    }
+
     private void refreshHome() {
         if (homeState == null) return;
         boolean running = CoreService.running;
@@ -1423,7 +1694,7 @@ public class MainActivity extends Activity {
         refreshTransportLabel(tunnel, running);
         if (rttLabel != null) {
             rttLabel.setText(tunnel && running
-                    ? "延迟·隧道实测" : "延迟·手动测速");
+                    ? "延迟" : "延迟");
         }
         if (homeDelayNote != null) {
             homeDelayNote.setText(tunnel
@@ -1437,8 +1708,12 @@ public class MainActivity extends Activity {
             if (rttView != null) {
                 rttView.setText(n == null ? "--" : delayText(n, false));
             }
-            if (!tunnel && lossView != null) lossView.setText("--");
-            if (!tunnel && lossLabel != null) lossLabel.setText("丢包");
+            if (lossView != null) lossView.setText("--");
+            if (recoveredView != null) recoveredView.setText("--");
+            if (homeLossNote != null)
+                homeLossNote.setText("上行丢包 -- · 残余丢包 --");
+            cachedPathsJson = "";
+            renderPaths("");
         }
         if (toggleButton != null) {
             toggleButton.setText(running ? "■ 停止" : "▶ 启动");
@@ -1450,6 +1725,8 @@ public class MainActivity extends Activity {
         if (homeTransport == null) return;
         if (!tunnel || !running) {
             homeTransport.setVisibility(View.GONE);
+            manualUdpSwitchPending = false;
+            updateUdpSwitchRow(false);
             return;
         }
         homeTransport.setVisibility(View.VISIBLE);
@@ -1458,6 +1735,31 @@ public class MainActivity extends Activity {
         else if ("tcp-fallback".equals(t)) homeTransport.setText("隧道 TCP 回退");
         else if ("tcp".equals(t)) homeTransport.setText("隧道 TCP");
         else homeTransport.setText("隧道连接中…");
+        if (!"tcp-fallback".equals(t)) manualUdpSwitchPending = false;
+        // 仅 auto 节点回退到 TCP 时给手动重试入口; 显式 udp/tcp 不显示。
+        updateUdpSwitchRow("tcp-fallback".equals(t)
+                && "auto".equals(nodeTransport(selNode()))
+                && !restartInProgress && !manualUdpSwitchPending);
+    }
+
+    private void updateUdpSwitchRow(boolean show) {
+        if (udpSwitchRow == null) return;
+        udpSwitchRow.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (udpSwitchBtn != null) udpSwitchBtn.setEnabled(show);
+    }
+
+    // 手动切换 UDP: 复用配置变更自动重启路径, 重启后核心重新先试 UDP。
+    // 这是重启重试不是热切换, 现有连接会断几秒。
+    private void manualSwitchToUdp() {
+        if (manualUdpSwitchPending || restartInProgress || !CoreService.running
+                || !"tcp-fallback".equals(CoreService.tunnelTransport)
+                || !"auto".equals(nodeTransport(selNode()))) {
+            return;
+        }
+        manualUdpSwitchPending = true;
+        updateUdpSwitchRow(false);
+        LogBus.add("手动切换到 UDP: 重启连接重试 UDP (现有连接会断几秒)");
+        scheduleAutoRestart("手动切换到 UDP");
     }
 
     private void showNodePicker() {
@@ -1498,6 +1800,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        rebuildLogView();
         refreshHome();
         statusHandler.removeCallbacks(tickRunnable);
         statusHandler.post(tickRunnable);
@@ -1550,32 +1853,42 @@ public class MainActivity extends Activity {
             lastSocksProbeAt = 0;
             lastControlPollAt = 0;
             cachedLoss = "--";
-            cachedLossLabel = "丢包";
+            cachedRecovered = "--";
+            cachedLossNote = "上行丢包 -- · 残余丢包 --";
+            cachedPathsJson = "";
+            renderPaths("");
             cachedRtt = "--";
+            clearLossWindow();
             speedView.setText(speed);
             lossView.setText("--");
-            if (lossLabel != null) lossLabel.setText("丢包");
+            recoveredView.setText("--");
+            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
             rttView.setText(sel == null ? "--" : delayText(sel, false));
-            if (rttLabel != null) rttLabel.setText("延迟·手动测速");
+            if (rttLabel != null) rttLabel.setText("延迟");
             return;
         }
-        if (rttLabel != null) rttLabel.setText("延迟·隧道实测");
+        if (rttLabel != null) rttLabel.setText("延迟");
         speedView.setText(speed);
         maybeSocksProbe();
         // control 每 3 秒查一次; 未到时间只刷新速度, 丢包/延迟显示缓存。
         if (now - lastControlPollAt < 3000) {
             lossView.setText(cachedLoss);
-            if (lossLabel != null) lossLabel.setText(cachedLossLabel);
+            recoveredView.setText(cachedRecovered);
+            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+            renderPaths(cachedPathsJson);
             rttView.setText(!"--".equals(cachedRtt) ? cachedRtt
                     : (now - fallbackRttAt < 30000 ? fallbackRtt : "--"));
             return;
         }
         lastControlPollAt = now;
         new Thread(() -> {
-            String loss = "--", lossLabelText = "丢包", rtt = "--";
+            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", rtt = "--";
+            String pathsJson = "";
             try {
+                int controlPort = prefs.getInt("runtimeControlPort", 9301);
                 HttpURLConnection c = (HttpURLConnection) new URL(
-                        "http://127.0.0.1:9301/status").openConnection();
+                        "http://127.0.0.1:" + controlPort + "/status")
+                        .openConnection();
                 c.setConnectTimeout(600);
                 c.setReadTimeout(600);
                 int httpCode = c.getResponseCode();
@@ -1597,28 +1910,22 @@ public class MainActivity extends Activity {
                             "延迟诊断: control /status 无 stats, 原始响应="
                                     + truncate(sb.toString(), 500));
                 }
-                if (stats != null && stats.has("loss_pct")) {
+                if (stats != null) {
                     long delivered = Math.max(0, stats.optLong("delivered", 0));
                     long recovered = Math.max(0, stats.optLong("recovered", 0));
-                    boolean unmeasured = (stats.has("received")
-                            && stats.optLong("received", 0) == 0)
-                            || (stats.has("delivered")
-                            && delivered == 0 && recovered == 0);
-                    if (!unmeasured) {
-                        double lossPct = stats.optDouble("loss_pct", 0);
-                        if (lossPct == 0 && recovered > 0) {
-                            // streams 模式核心不测 loss_pct；用 FEC 已恢复包占比
-                            // 表示实际发生并被恢复的丢包，原始 stats 仍进诊断日志。
-                            double recoveredPct = recovered * 100.0
-                                    / (delivered + recovered);
-                            loss = String.format(java.util.Locale.US, "%.1f%%",
-                                    recoveredPct);
-                            lossLabelText = "丢包·已恢复";
-                        } else {
-                            loss = String.format(java.util.Locale.US, "%.1f%%",
-                                    lossPct);
-                        }
+                    // 已补回: recovered 是 delivered 的子集 (delivered 已含补回包)。
+                    if (delivered > 0) {
+                        recoveredText = String.format(java.util.Locale.US, "%.1f%%",
+                                recovered * 100.0 / delivered);
                     }
+                    // 下行丢包只用 stats.loss_pct (下行原始丢包), 不再被 paths 上行覆盖。
+                    boolean hasLoss = stats.has("loss_pct");
+                    double lossPct = hasLoss ? stats.optDouble("loss_pct", 0) : 0;
+                    if (delivered > 0 && hasLoss) {
+                        loss = String.format(java.util.Locale.US, "%.1f%%", lossPct);
+                    }
+                    residualText = updateResidualWindow(System.currentTimeMillis(),
+                            delivered, recovered, lossPct, hasLoss);
                     double r = stats.optDouble("rtt_ms", 0);
                     if (r <= 0) r = stats.optDouble("min_rtt_ms", 0);
                     if (r > 0) {
@@ -1626,6 +1933,9 @@ public class MainActivity extends Activity {
                     }
                 }
                 JSONArray paths = root.optJSONArray("paths");
+                if (paths != null && paths.length() > 0) {
+                    pathsJson = paths.toString();
+                }
                 if (paths != null && paths.length() > 0) {
                     double bestLoss = -1;
                     long bestRtt = -1;
@@ -1641,8 +1951,8 @@ public class MainActivity extends Activity {
                         if (r > 0 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
                     }
                     if (bestLoss >= 0) {
-                        loss = String.format(java.util.Locale.US, "%.1f%%", bestLoss);
-                        lossLabelText = "丢包";
+                        // paths 是上行丢包 (本端发出、对方报告), 只进小字行。
+                        uplinkText = String.format(java.util.Locale.US, "%.1f%%", bestLoss);
                     }
                     if (bestRtt > 0) rtt = bestRtt + " ms";
                 }
@@ -1651,33 +1961,118 @@ public class MainActivity extends Activity {
                     statusDiag(controlRttValid ? "stats-ok" : "stats-zero",
                             "延迟诊断: control stats=" + truncate(stats.toString(), 500)
                                     + ", paths=" + (paths == null ? 0 : paths.length())
-                                    + ", 解析延迟=" + rtt + ", 解析丢包=" + loss
-                                    + " (" + lossLabelText + ")"
+                                    + ", 解析延迟=" + rtt + ", 解析下行丢包=" + loss
+                                    + ", 解析已补回=" + recoveredText
+                                    + ", 解析上行丢包=" + uplinkText
+                                    + ", 解析残余丢包=" + residualText
                                     + (controlRttValid ? ""
                                             : ", 改用 SOCKS+HTTP HEAD 首字节兜底实测"));
                 }
             } catch (Exception e) {
                 controlRttValid = false;
                 statusDiag("control-error:" + e.getClass().getSimpleName(),
-                        "延迟诊断: control 127.0.0.1:9301/status 请求失败: "
+                        "延迟诊断: control /status 请求失败: "
                                 + e.getClass().getSimpleName()
                                 + (e.getMessage() == null ? "" : ": " + e.getMessage())
                                 + ", 改用 SOCKS+HTTP HEAD 首字节兜底实测");
             }
             final String lossF = loss;
-            final String lossLabelF = lossLabelText;
+            final String recoveredF = recoveredText;
+            final String lossNoteF = "上行丢包 " + uplinkText
+                    + " · 残余丢包 " + residualText;
             final String rttF = !"--".equals(rtt) ? rtt
                     : (System.currentTimeMillis() - fallbackRttAt < 30000
                             ? fallbackRtt : "--");
             cachedLoss = lossF;
-            cachedLossLabel = lossLabelF;
+            cachedRecovered = recoveredF;
+            cachedLossNote = lossNoteF;
+            cachedPathsJson = pathsJson;
             cachedRtt = rtt;
+            final String pathsJsonF = pathsJson;
             runOnUiThread(() -> {
                 lossView.setText(lossF);
-                if (lossLabel != null) lossLabel.setText(lossLabelF);
+                recoveredView.setText(recoveredF);
+                if (homeLossNote != null) homeLossNote.setText(lossNoteF);
+                renderPaths(pathsJsonF);
                 rttView.setText(rttF);
             });
         }, "status-poll").start();
+    }
+
+    private void clearLossWindow() {
+        synchronized (lossSamples) { lossSamples.clear(); }
+    }
+
+    // 残余丢包换算 (纯逻辑, 供自检): L=窗口平均下行原始丢包 (小数),
+    // M=窗口内 Δrecovered/Δdelivered。残余=(L-M)/(1-M) 夹 0..1;
+    // 样本不足或 loss_pct 全 0 但 recovered 有增量 (数据矛盾) 返回 null 显示 --。
+    static Double residualFraction(double avgLoss, long deltaDelivered,
+                                   long deltaRecovered, boolean lossAllZero) {
+        if (deltaDelivered < 20) return null;
+        if (lossAllZero && deltaRecovered > 0) return null;
+        double m = deltaRecovered / (double) deltaDelivered;
+        if (m >= 1) return null;
+        double r = (avgLoss - m) / (1 - m);
+        if (r < 0) r = 0;
+        if (r > 1) r = 1;
+        return r;
+    }
+
+    // 累计兜底 (闲置/轻流量窗口 Δdelivered<20 时用): M=累计 recovered/delivered,
+    // L=窗口平均 loss_pct。delivered<5 样本太少仍 --; loss_pct 全 0 但 recovered>0
+    // 数据矛盾仍 --。例: delivered=7、recovered=1、loss 14.3% -> 残余 0.0%。
+    static Double residualCumulativeFraction(double avgLoss, long delivered,
+                                             long recovered, boolean lossAllZero) {
+        if (delivered < 5) return null;
+        if (lossAllZero && recovered > 0) return null;
+        double m = recovered / (double) delivered;
+        if (m >= 1) return null;
+        double r = (avgLoss - m) / (1 - m);
+        if (r < 0) r = 0;
+        if (r > 1) r = 1;
+        return r;
+    }
+
+    // 加入一个轮询样本并算窗口残余; 计数器回退 (核心重启) 时清窗重来。
+    private String updateResidualWindow(long now, long delivered, long recovered,
+                                        double lossPct, boolean hasLoss) {
+        synchronized (lossSamples) {
+            if (!lossSamples.isEmpty()) {
+                LossSample last = lossSamples.get(lossSamples.size() - 1);
+                if (delivered < last.delivered || recovered < last.recovered) {
+                    lossSamples.clear();
+                }
+            }
+            lossSamples.add(new LossSample(now, delivered, recovered, lossPct, hasLoss));
+            while (lossSamples.size() > 1
+                    && lossSamples.get(0).at < now - 60000) {
+                lossSamples.remove(0);
+            }
+            double sumLoss = 0;
+            int nLoss = 0;
+            boolean allZero = true;
+            for (LossSample sm : lossSamples) {
+                if (!sm.hasLoss) continue;
+                sumLoss += sm.lossPct;
+                nLoss++;
+                if (sm.lossPct != 0) allZero = false;
+            }
+            if (nLoss == 0) return "--";
+            double avgLoss = sumLoss / nLoss / 100.0;
+            Double r = null;
+            if (lossSamples.size() >= 2) {
+                LossSample first = lossSamples.get(0);
+                r = residualFraction(avgLoss,
+                        delivered - first.delivered,
+                        recovered - first.recovered, allZero);
+            }
+            // 窗口样本不足 (闲置/轻流量) 时用累计值兜底, 不再永远 --。
+            if (r == null) {
+                r = residualCumulativeFraction(avgLoss, delivered, recovered, allZero);
+            }
+            if (r == null) return "--";
+            return String.format(java.util.Locale.US, "%.1f%%", r * 100);
+        }
     }
 
     // 同类诊断最多每 60 秒写一次; 类别变化时立即写, 避免每秒轮询刷屏。
@@ -1732,7 +2127,7 @@ public class MainActivity extends Activity {
                             && "tsubasa".equals(nodeType(sel))
                             && !controlRttValid) {
                         rttView.setText(fallbackRtt);
-                        if (rttLabel != null) rttLabel.setText("延迟·隧道实测");
+                        if (rttLabel != null) rttLabel.setText("延迟");
                     }
                 });
             } catch (Exception e) {
@@ -1820,11 +2215,12 @@ public class MainActivity extends Activity {
     // ---------- settings / toggle ----------
 
     private String settingsSignature() {
-        return prefs.getString("dnsDirect", "223.5.5.5") + "|"
+        return prefs.getString("dnsDirect", DEFAULT_DNS_DIRECT) + "|"
                 + prefs.getString("dnsProxy", "https://1.1.1.1/dns-query") + "|"
                 + prefs.getString("port", "1080") + "|"
                 + prefs.getBoolean("tun", true) + "|"
                 + prefs.getInt("ruleMode", 0) + "|"
+                + prefs.getInt("ipv6Mode", 0) + "|"
                 + prefs.getInt("logLevel", 1) + "|"
                 + prefs.getInt("appMode", 0);
     }
@@ -1833,6 +2229,9 @@ public class MainActivity extends Activity {
         AdapterView.OnItemSelectedListener spinnerListener =
                 new SettingsSpinnerListener(this);
         ruleSpinner.setOnItemSelectedListener(spinnerListener);
+        if (ipv6Spinner != null) {
+            ipv6Spinner.setOnItemSelectedListener(spinnerListener);
+        }
         logSpinner.setOnItemSelectedListener(spinnerListener);
         for (Switch sw : new Switch[]{tunSwitch}) {
             sw.setOnCheckedChangeListener((b, checked) -> saveSettings());
@@ -1860,6 +2259,9 @@ public class MainActivity extends Activity {
                 .putString("port", portInput.getText().toString().trim())
                 .putBoolean("tun", tunSwitch.isChecked())
                 .putInt("ruleMode", ruleSpinner.getSelectedItemPosition())
+                .putInt("ipv6Mode", ipv6Spinner == null
+                        ? prefs.getInt("ipv6Mode", 0)
+                        : ipv6Spinner.getSelectedItemPosition())
                 .putInt("logLevel", logSpinner == null
                         ? prefs.getInt("logLevel", 1)
                         : logSpinner.getSelectedItemPosition())
@@ -1881,17 +2283,22 @@ public class MainActivity extends Activity {
     // 运行中改配置自动重启生效; 未运行只保存。短时间多次改动合并成一次。
     private void scheduleAutoRestart(String reason) {
         if (suppressAutoRestart || !CoreService.running) return;
+        clearLossWindow(); // 重启/切节点后采样窗不串旧数据
         LogBus.add("配置变更 (" + reason + "), 将自动重启生效");
         if (restartInProgress) {
             restartQueued = true;
             return;
         }
         statusHandler.removeCallbacks(autoRestartRunnable);
-        statusHandler.postDelayed(autoRestartRunnable, 700);
+        // 节点切换立即预启动新栈 (用户嫌慢); 设置连改保留 300ms 合并。
+        boolean immediate = reason.contains("节点")
+                || reason.contains("手动切换");
+        statusHandler.postDelayed(autoRestartRunnable, immediate ? 0 : 300);
     }
 
     private void cancelAutoRestart() {
         statusHandler.removeCallbacks(autoRestartRunnable);
+        manualUdpSwitchPending = false;
         restartInProgress = false;
         restartQueued = false;
         pendingVpnRestart = false;
@@ -1915,11 +2322,26 @@ public class MainActivity extends Activity {
     }
 
     private void finishAutoRestart() {
-        statusHandler.postDelayed(() -> {
+        // 等 CoreService 切换真完成 (预启动含 auto 回退最长约 20 秒),
+        // 不靠固定延时猜成功; 预启动失败旧连接保留要明说。
+        long startedAt = System.currentTimeMillis();
+        Runnable[] poll = new Runnable[1];
+        poll[0] = () -> {
+            boolean done = !CoreService.switchInProgress
+                    && CoreService.switchDoneAt >= startedAt - 1000;
+            if (!done && System.currentTimeMillis() - startedAt < 25000
+                    && CoreService.running) {
+                statusHandler.postDelayed(poll[0], 400);
+                return;
+            }
             restartInProgress = false;
-            if (CoreService.running) {
-                toast("配置已更新, 已重启生效");
-                LogBus.add("配置已更新, 已重启生效");
+            manualUdpSwitchPending = false;
+            if (done && CoreService.switchSuccess) {
+                toast("配置已更新, 已切换生效");
+                LogBus.add("配置已更新, 已切换生效");
+            } else if (done && CoreService.running) {
+                toast("新栈启动失败, 已保留旧连接");
+                LogBus.add("新栈启动失败, 已保留旧连接 (看日志)");
             } else {
                 toast("自动重启失败, 看日志");
             }
@@ -1928,7 +2350,8 @@ public class MainActivity extends Activity {
                 restartQueued = false;
                 scheduleAutoRestart("重启期间又有配置变更");
             }
-        }, 2500);
+        };
+        statusHandler.postDelayed(poll[0], 400);
     }
 
     private void toggle() {
@@ -1941,6 +2364,14 @@ public class MainActivity extends Activity {
             return;
         }
         prepareAndStart(false);
+    }
+
+    private static int altPort(int want, java.util.Set<Integer> used) {
+        int port = want;
+        while (port > 65535 || used.contains(port)) {
+            port = port > 65535 ? 10240 + (port % 1000) : port + 1;
+        }
+        return port;
     }
 
     // 启动与自动重启共用: 校验、写配置、VPN 授权检查、拉起/重启服务。
@@ -1978,9 +2409,40 @@ public class MainActivity extends Activity {
         }
         // keep legacy keys in sync for any fallback paths
         prefs.edit().putString("server", server).putString("password", password).apply();
+        // 栈规格: 初次启动用组 0 (yamabiko 直接占用户端口);
+        // 运行中切换用另一组配置文件 + 备用端口并行预启动,
+        // 旧栈端口/配置不动, 失败保留旧连接。备用端口避开用户端口
+        // 与活动栈端口, 切换后用户端口由转发器占住。
+        boolean tsubasaNode = "tsubasa".equals(type);
+        int xrayBase = (!tsubasaNode && !tunSwitch.isChecked())
+                ? portNum : (portNum == 1081 ? 1082 : 1081);
+        if (restart && CoreService.running) {
+            specSet = 1 - prefs.getInt("activePortSet", 0);
+            int offset = specSet == 1 ? 100 : 200;
+            java.util.Set<Integer> used = new java.util.HashSet<>();
+            used.add(portNum);
+            used.add(prefs.getInt("runtimeCoreSocksPort", -1));
+            used.add(prefs.getInt("runtimeXrayPort", -1));
+            used.add(prefs.getInt("runtimeControlPort", -1));
+            specCoreSocksPort = altPort(portNum + offset, used);
+            used.add(specCoreSocksPort);
+            specXrayPort = altPort(xrayBase + offset, used);
+            used.add(specXrayPort);
+            specControlPort = altPort(9301 + offset, used);
+        } else {
+            specSet = 0;
+            specCoreSocksPort = portNum;
+            specXrayPort = xrayBase;
+            specControlPort = 9301;
+        }
         try {
-            if ("tsubasa".equals(type)) writeConfig(n, server, password, portNum);
-            writeXrayConfig(portNum, n);
+            if (tsubasaNode) {
+                writeConfig(n, server, password, specCoreSocksPort,
+                        specControlPort,
+                        specSet == 0 ? "config.toml" : "config-next.toml");
+            }
+            writeXrayConfig(specCoreSocksPort, n, specXrayPort,
+                    specSet == 0 ? "xray.json" : "xray-next.json");
         } catch (Exception e) {
             toast("写配置失败: " + e);
             return false;
@@ -1990,6 +2452,18 @@ public class MainActivity extends Activity {
         } else {
             LogBus.clear();
             logView.setText("");
+        }
+        LogBus.add(ipv6LogLine(prefs.getInt("ipv6Mode", 0),
+                "tsubasa".equals(type)));
+        if ("tsubasa".equals(type)) {
+            LogBus.add("隧道多路径 paths=4 (UDP 生效, TCP 回退时不生效;"
+                    + " control paths 数组长度可核对)");
+            LogBus.add(nodeCc(n)
+                    ? "Copa 拥塞控制 cc 开 (实验功能, 服务端须同步 -cc)"
+                    : "Copa 拥塞控制 cc 关");
+            LogBus.add("FEC target=0.001 (残余丢包预算)"
+                    + (nodeObfs(n) ? ", obfs prefix=tls (伪装 TLS 记录头)"
+                            : ", obfs 关"));
         }
         if (tunSwitch.isChecked()) {
             Intent vpn = VpnService.prepare(this);
@@ -2014,6 +2488,14 @@ public class MainActivity extends Activity {
                 sel != null && !"tsubasa".equals(nodeType(sel)));
         i.putExtra("bypass", prefs.getString("bypass", ""));
         i.putExtra("appMode", prefs.getInt("appMode", 0));
+        i.putExtra("specSet", specSet);
+        i.putExtra("coreSocksPort", specCoreSocksPort);
+        i.putExtra("xrayPort", specXrayPort);
+        i.putExtra("controlPort", specControlPort);
+        i.putExtra("configFile",
+                specSet == 0 ? "config.toml" : "config-next.toml");
+        i.putExtra("xrayFile",
+                specSet == 0 ? "xray.json" : "xray-next.json");
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
         toggleButton.postDelayed(this::refreshHome, 800);
@@ -2045,45 +2527,78 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeConfig(JSONObject node, String server, String password, int port) throws Exception {
+    private void writeConfig(JSONObject node, String server, String password,
+                             int port, int controlPort, String file)
+            throws Exception {
         String cfg = "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
                 + "password = \"" + tomlEscape(password) + "\"\n"
                 + "socks-listen = \"127.0.0.1:" + port + "\"\n"
                 + "tun-addr = \"10.9.0.2/24\"\n"
                 + "transport = \"" + nodeTransport(node) + "\"\n"
-                + "control = \"127.0.0.1:9301\"\n"
+                // 官方多路径: 4 条 socket/源端口各测丢包选优 (顶层字段,
+                // configvalidate 允许 1..16)。auto/tcp 在 relay 层都映射
+                // udp 校验通过; TCP 回退/显式 tcp 时 paths 不生效无害。
+                + "paths = 4\n"
+                + "control = \"127.0.0.1:" + controlPort + "\"\n"
                 + "tcp-insecure = true\n"
                 + sniLine(server)
-                + "\n[fec]\nenabled = " + nodeFec(node) + "\n"
-                + "\n[obfs]\nenabled = " + nodeObfs(node) + "\n"
+                // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
+                // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
+                // TLS 记录头, 服务端两种都能解、不需改服务端。
+                + "\n[fec]\nenabled = " + nodeFec(node)
+                + "\ntarget = 0.001\n"
+                + "\n[obfs]\nenabled = " + nodeObfs(node)
+                + (nodeObfs(node) ? "\nprefix = \"tls\"\n" : "\n")
+                // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
+                + "\n[cc]\nenabled = " + nodeCc(node)
+                + "\ncompete = false\n"
                 + "\n[streams]\ntcp = true\n";
-        writeFile("config.toml", cfg);
+        writeFile(file, cfg);
     }
 
     private String dnsServerJson(String addr, String domains, String expect, String tag) {
+        return dnsServerJson(addr, domains, expect, tag, true);
+    }
+
+    private String dnsServerJson(String addr, String domains, String expect, String tag,
+                                 boolean skipFallback) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"address\":").append(JSONObject.quote(addr));
-        if (!addr.startsWith("https://") && !addr.startsWith("http://")) {
+        // 带 scheme 的地址 (https://、https+local://、tcp://、quic+local:// 等)
+        // 端口写在地址里, 不加 port; 纯 IP 才补 53。
+        if (!addr.contains("://")) {
             sb.append(",\"port\":53");
         }
         if (domains != null) sb.append(",\"domains\":[").append(domains).append("]");
         if (expect != null) sb.append(",\"expectIPs\":[").append(expect).append("]");
-        sb.append(",\"skipFallback\":true,\"tag\":").append(JSONObject.quote(tag)).append("}");
+        // 单服务器 1.5 秒超时: 高丢包隧道下 DoH 等满默认约 4 秒会拖死
+        // v4 改写建连 (真机 youtube/googlevideo 解析大量 deadline exceeded)。
+        sb.append(",\"timeoutMs\":1500,\"skipFallback\":").append(skipFallback)
+                .append(",\"tag\":").append(JSONObject.quote(tag)).append("}");
         return sb.toString();
     }
 
-    private void writeXrayConfig(int socksPort, JSONObject node) throws Exception {
-        boolean tsubasa = "tsubasa".equals(nodeType(node));
-        // 非隧道节点且关 TUN 时 Xray 直接占 SOCKS 端口, 方便当本地代理用
-        int xrayPort = (!tsubasa && !tunSwitch.isChecked())
-                ? socksPort
-                : (socksPort == 1081 ? 1082 : 1081);
-        int mode = ruleSpinner.getSelectedItemPosition();
-        String dnsDirect = dnsDirectInput.getText().toString().trim();
-        if (dnsDirect.isEmpty()) dnsDirect = "223.5.5.5";
-        String dnsProxy = dnsProxyInput.getText().toString().trim();
-        if (dnsProxy.isEmpty()) dnsProxy = "https://1.1.1.1/dns-query";
+    // Xray 路由规则拼装。顺序: DNS 劫持 -> 私有直连 (局域网 IPv6 不拒)
+    // -> 规则模式 (国内直连/全局直连) -> [v4 改写: 域名 catch-all ->
+    // v4rewrite, IPv6 字面 -> block] -> 默认 proxy (IPv4 字面)。
+    static String buildRules(int mode, int ipv6Mode, boolean tsubasa) {
+        String blockV6 = ",{\"type\":\"field\",\"ip\":[\"::/0\"],"
+                + "\"outboundTag\":\"block\"}";
         StringBuilder rules = new StringBuilder();
+        // 底层 v4 改写 (本地 Xray 26.11.9 实测): 主入站 routeOnly:true,
+        // 路由同时看嗅探域名与原始 IP; 只有 IPv6 来源+域名的连接经
+        // v6loop 回第二入站 (routeOnly:false 目标改域名) 再 v4rewrite
+        // 本地解析 IPv4 经 dialerProxy 交 proxy。IPv4 来源连接不解析、
+        // 直达 proxy (最初行为), 避免所有国外域名都等 DoH 解析拖慢建连。
+        boolean rewrite = mode != 2 && (ipv6Mode == 1 || (ipv6Mode == 0 && tsubasa));
+        boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
+        if (v6loop) {
+            rules.append("{\"type\":\"field\",\"inboundTag\":[\"v6-in\"],"
+                    + "\"domain\":[\"regexp:.*\"],\"outboundTag\":\""
+                    + (mode == 2 ? "direct" : "v4rewrite") + "\"},");
+            rules.append("{\"type\":\"field\",\"inboundTag\":[\"v6-in\"],"
+                    + "\"ip\":[\"::/0\"],\"outboundTag\":\"block\"},");
+        }
         rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},");
         rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-proxy\"],\"outboundTag\":\"proxy\"},");
         rules.append("{\"type\":\"field\",\"protocol\":[\"dns\"],\"outboundTag\":\"dns-out\"},");
@@ -2091,28 +2606,108 @@ public class MainActivity extends Activity {
         if (mode == 0) {
             rules.append(",{\"type\":\"field\",\"domain\":[\"geosite:cn\"],\"outboundTag\":\"direct\"}");
             rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:cn\"],\"outboundTag\":\"direct\"}");
-        } else if (mode == 2) {
+        }
+        if (rewrite) {
+            // 国外 UDP443 (QUIC) 快速拒绝逼 TCP: QUIC 经 v4rewrite 后
+            // UDP over SOCKS TCP 流进隧道 streams, 高丢包下 YouTube
+            // 测速远低于 TCP; 国内直连已在上面命中, 不受影响。
+            rules.append(",{\"type\":\"field\",\"network\":\"udp\",\"port\":\"443\","
+                    + "\"outboundTag\":\"block\"}");
+        }
+        if (v6loop) {
+            rules.append(",{\"type\":\"field\",\"domain\":[\"regexp:.*\"],"
+                    + "\"ip\":[\"::/0\"],\"outboundTag\":\"v6loop\"}");
+            rules.append(blockV6);
+        }
+        if (mode == 2) {
             rules.append(",{\"type\":\"field\",\"network\":\"tcp,udp\",\"outboundTag\":\"direct\"}");
         }
+        return rules.toString();
+    }
+
+    static String ipv6LogLine(int ipv6Mode, boolean tsubasa) {
+        if (ipv6Mode == 1) return "IPv6: 禁止, 域名底层改写 IPv4, 字面 IPv6 拒绝";
+        if (ipv6Mode == 2) return "IPv6: 允许, 不拦截";
+        return tsubasa
+                ? "IPv6: 自动, 隧道节点域名底层改写 IPv4 (国内直连不受影响)"
+                : "IPv6: 自动, 普通节点放行";
+    }
+
+    private void writeXrayConfig(int socksPort, JSONObject node,
+                                 int xrayPort, String file) throws Exception {
+        boolean tsubasa = "tsubasa".equals(nodeType(node));
+        int mode = ruleSpinner.getSelectedItemPosition();
+        String dnsDirect = dnsDirectInput.getText().toString().trim();
+        if (dnsDirect.isEmpty()) dnsDirect = DEFAULT_DNS_DIRECT;
+        String dnsProxy = dnsProxyInput.getText().toString().trim();
+        if (dnsProxy.isEmpty()) dnsProxy = "https://1.1.1.1/dns-query";
+        int ipv6Mode = ipv6Spinner == null ? prefs.getInt("ipv6Mode", 0)
+                : ipv6Spinner.getSelectedItemPosition();
+        String rules = buildRules(mode, ipv6Mode, tsubasa);
+        boolean rewrite = mode != 2 && (ipv6Mode == 1 || (ipv6Mode == 0 && tsubasa));
+        boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
+        // 主入站 routeOnly:true 同时看域名与原始 IP, 只把 IPv6 来源送
+        // 第二入站改写; 路由 IPIfNonMatch 不预解析域名 (IPOnDemand 会
+        // 让每个域名连接先等 DNS, 是测速退化来源之一)。
+        int v6Port = xrayPort + 2;
+        while (v6Port == socksPort || v6Port == xrayPort
+                || v6Port == socksPortPref()
+                || v6Port == prefs.getInt("runtimeXrayPort", -1)) v6Port++;
         String logLevel = LOG_LEVELS[Math.min(2, Math.max(0,
                 logSpinner == null ? prefs.getInt("logLevel", 1)
                         : logSpinner.getSelectedItemPosition()))];
+        // 代理 DNS 双服务器并行: 用户值 + 8.8.8.8 (用户值已是它则不重复);
+        // serveStale 过期先用旧结果后台刷新; disableFallbackIfMatch 保住
+        // 国内/国外分流, 未分类域名走 skipFallback:false 的回退条目。
+        String dnsProxy2 = "https://8.8.8.8/dns-query";
+        StringBuilder dnsServers = new StringBuilder();
+        dnsServers.append(dnsServerJson(dnsDirect, "\"geosite:cn\"", "\"geoip:cn\"", "dns-direct"));
+        dnsServers.append(",").append(dnsServerJson(dnsProxy,
+                "\"geosite:geolocation-!cn\"", "\"geoip:!cn\"", "dns-proxy"));
+        if (!dnsProxy.equals(dnsProxy2)) {
+            dnsServers.append(",").append(dnsServerJson(dnsProxy2,
+                    "\"geosite:geolocation-!cn\"", "\"geoip:!cn\"", "dns-proxy"));
+        }
+        dnsServers.append(",").append(dnsServerJson(dnsProxy, null, null, "dns-proxy", false));
+        if (!dnsProxy.equals(dnsProxy2)) {
+            dnsServers.append(",").append(dnsServerJson(dnsProxy2, null, null, "dns-proxy", false));
+        }
         String cfg = "{\"log\":{\"loglevel\":\"" + logLevel + "\"},"
-                + "\"dns\":{\"queryStrategy\":\"UseIPv4\",\"servers\":["
-                + dnsServerJson(dnsDirect, "\"geosite:cn\"", "\"geoip:cn\"", "dns-direct") + ","
-                + dnsServerJson(dnsProxy, "\"geosite:geolocation-!cn\"", "\"geoip:!cn\"", "dns-proxy") + ","
-                + dnsServerJson(dnsProxy, null, null, "dns-proxy") + "]},"
+                + "\"dns\":{\"queryStrategy\":\"UseIPv4\",\"serveStale\":true,"
+                + "\"serveExpiredTTL\":3600,\"enableParallelQuery\":true,"
+                + "\"disableFallbackIfMatch\":true,\"servers\":["
+                + dnsServers + "]},"
                 + "\"inbounds\":[{\"tag\":\"socks-in\",\"listen\":\"127.0.0.1\",\"port\":" + xrayPort + ",\"protocol\":\"socks\","
                 + "\"settings\":{\"auth\":\"noauth\",\"udp\":true},"
-                + "\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":false}}],"
+                + "\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":true}}"
+                + (v6loop
+                        ? ",{\"tag\":\"v6-in\",\"listen\":\"127.0.0.1\",\"port\":" + v6Port
+                                + ",\"protocol\":\"socks\",\"settings\":{\"auth\":\"noauth\",\"udp\":true},"
+                                + "\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":false}}"
+                        : "")
+                + "],"
                 + "\"outbounds\":["
                 + proxyOutboundJson(node, socksPort) + ","
                 + "{\"tag\":\"direct\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"UseIPv4\"}}},"
                 + "{\"tag\":\"dns-out\",\"protocol\":\"dns\"},"
-                + "{\"tag\":\"block\",\"protocol\":\"blackhole\"}],"
+                // block 不能用 blackhole: 它接住连接吞数据挂等超时, App 不回退
+                // IPv4 (真机 YouTube 连不上反复重试 IPv6)。freedom finalRules
+                // 无条件 block + delay:0 立即关闭逼回退; 进 block 出站的目标
+                // 本就该拒 (IPv6 拦截), 无条件全拦也不会误放行域名目标直连。
+                + "{\"tag\":\"block\",\"protocol\":\"freedom\",\"settings\":"
+                + "{\"finalRules\":[{\"action\":\"block\",\"delay\":0}]}},"
+                // v4rewrite: freedom 本地按 UseIPv4 解析域名 (走已配置 DNS,
+                // 国外 DoH 经 proxy), 解析出的 IPv4 经 dialerProxy 交 proxy
+                // 出站拨号。本地实测假 SOCKS 上游收到 IPv4 IP 而非域名/IPv6。
+                + "{\"tag\":\"v4rewrite\",\"protocol\":\"freedom\",\"streamSettings\":"
+                + "{\"sockopt\":{\"domainStrategy\":\"UseIPv4\",\"dialerProxy\":\"proxy\"}}}"
+                + (v6loop
+                        ? ",{\"tag\":\"v6loop\",\"protocol\":\"socks\",\"settings\":"
+                                + "{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":" + v6Port + "}]}}"
+                        : "")
+                + "],"
                 + "\"routing\":{\"domainStrategy\":\"IPIfNonMatch\",\"rules\":[" + rules + "]}}";
-        writeFile("xray.json", cfg);
-        prefs.edit().putInt("xrayPort", xrayPort).apply();
+        writeFile(file, cfg);
     }
 
     private void writeFile(String name, String content) throws Exception {
@@ -2163,6 +2758,11 @@ public class MainActivity extends Activity {
 
     private static boolean nodeObfs(JSONObject n) {
         return n == null || n.optBoolean("obfs", true);
+    }
+
+    // Copa 拥塞控制 (cc): 官方实验功能默认关, 要服务端同步 -cc 两端都开。
+    private static boolean nodeCc(JSONObject n) {
+        return n != null && n.optBoolean("cc", false);
     }
 
     private static String nodeTransport(JSONObject n) {
@@ -2727,6 +3327,19 @@ public class MainActivity extends Activity {
                 if (!o.optString("scy", "").isEmpty()) {
                     p.put("scy", o.optString("scy"));
                 }
+                // 未知字段原样留 params, 导出时带回 vmess JSON 不丢。
+                java.util.Set<String> vmessKnown = new java.util.HashSet<>(
+                        java.util.Arrays.asList("v", "ps", "add", "port", "id",
+                                "aid", "scy", "net", "type", "host", "path",
+                                "tls", "sni", "alpn", "fp", "allowInsecure",
+                                "insecure"));
+                java.util.Iterator<String> vk = o.keys();
+                while (vk.hasNext()) {
+                    String k = vk.next();
+                    if (!vmessKnown.contains(k)) {
+                        p.put(k, o.optString(k, ""));
+                    }
+                }
                 String r = remark.isEmpty() ? o.optString("ps", "") : remark;
                 return makeNode("vmess", r, o.optString("add", ""),
                         o.optString("port", ""), o.optString("id", ""), p);
@@ -2790,6 +3403,36 @@ public class MainActivity extends Activity {
                 }
                 return makeNode(type, remark, hp[0], hp[1], cred, p);
             }
+            case "tsubasa": {
+                // tsubasa://host:port?password=..&fec=1&obfs=1&transport=auto#备注
+                String[] hp = splitHostPort(rest);
+                JSONObject p = parseQuery(query);
+                String password = p.optString("password", "");
+                boolean fec = !"0".equals(p.optString("fec", "1"))
+                        && !"false".equalsIgnoreCase(p.optString("fec", "1"));
+                boolean obfs = !"0".equals(p.optString("obfs", "1"))
+                        && !"false".equalsIgnoreCase(p.optString("obfs", "1"));
+                // cc 缺省关 (旧链接无此参数兼容)。
+                boolean cc = "1".equals(p.optString("cc", "0"))
+                        || "true".equalsIgnoreCase(p.optString("cc", "0"));
+                String transport = p.optString("transport", "auto")
+                        .toLowerCase();
+                if (!transport.equals("udp") && !transport.equals("tcp")) {
+                    transport = "auto";
+                }
+                p.remove("password");
+                p.remove("fec");
+                p.remove("obfs");
+                p.remove("cc");
+                p.remove("transport");
+                JSONObject n = makeNode("tsubasa", remark, hp[0], hp[1],
+                        password, p);
+                n.put("fec", fec);
+                n.put("obfs", obfs);
+                n.put("cc", cc);
+                n.put("transport", transport);
+                return n;
+            }
             case "hysteria2":
             case "hy2":
             case "hysteria":
@@ -2802,7 +3445,7 @@ public class MainActivity extends Activity {
                         + " 协议 (Xray 核心不支持), 该节点未导入");
             default:
                 throw new Exception("不支持的链接类型: " + scheme
-                        + " (只支持 vless/vmess/trojan/ss/socks"
+                        + " (只支持 tsubasa/vless/vmess/trojan/ss/socks"
                         + " 和 http(s) 订阅)");
         }
     }
@@ -2820,7 +3463,7 @@ public class MainActivity extends Activity {
         form.setPadding(dp(20), dp(8), dp(20), dp(12));
         form.setBackgroundColor(CARD);
         EditText link = dialogInput(
-                "vless://… / vmess://… / trojan://… / ss://…\n"
+                "tsubasa://… / vless://… / vmess://… / ss://…\n"
                         + "也可以粘贴 http(s):// 订阅地址", 4);
         form.addView(label("粘贴分享链接, 一行一条; 订阅地址也行"));
         form.addView(link);
@@ -3010,6 +3653,183 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    // ---------- node export ----------
+
+    private static String urlEncode(String s) {
+        try {
+            return java.net.URLEncoder.encode(s == null ? "" : s, "UTF-8")
+                    .replace("+", "%20");
+        } catch (Exception e) {
+            return s == null ? "" : s;
+        }
+    }
+
+    private static String b64Encode(String s) {
+        return Base64.encodeToString(s.getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP);
+    }
+
+    private static String queryText(JSONObject p, String... exclude) {
+        java.util.Set<String> skip = new java.util.HashSet<>(
+                java.util.Arrays.asList(exclude));
+        StringBuilder sb = new StringBuilder();
+        java.util.Iterator<String> keys = p.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            if (skip.contains(k)) continue;
+            if (sb.length() > 0) sb.append('&');
+            sb.append(urlEncode(k)).append('=')
+                    .append(urlEncode(p.optString(k, "")));
+        }
+        return sb.toString();
+    }
+
+    private static String hostPortText(String host, String port) {
+        return host.contains(":") && !host.startsWith("[")
+                ? "[" + host + "]:" + port : host + ":" + port;
+    }
+
+    // 节点拼回分享链接。tsubasa 照 vless 式 host:port?query, 密码放 query 不放前面。
+    private static String nodeToShareLink(JSONObject n) throws Exception {
+        String type = nodeType(n);
+        String[] hp = splitHostPort(n.optString("server", ""));
+        String hostPort = hostPortText(hp[0], hp[1]);
+        String cred = n.optString("password", "");
+        String remark = n.optString("remark", "");
+        String frag = remark.isEmpty() ? "" : "#" + urlEncode(remark);
+        JSONObject p = nodeParams(n);
+        switch (type) {
+            case "tsubasa": {
+                StringBuilder sb = new StringBuilder("tsubasa://")
+                        .append(hostPort)
+                        .append("?password=").append(urlEncode(cred))
+                        .append("&fec=").append(nodeFec(n) ? "1" : "0")
+                        .append("&obfs=").append(nodeObfs(n) ? "1" : "0")
+                        .append("&cc=").append(nodeCc(n) ? "1" : "0")
+                        .append("&transport=").append(nodeTransport(n));
+                String extra = queryText(p, "password", "fec", "obfs",
+                        "cc", "transport");
+                if (!extra.isEmpty()) sb.append('&').append(extra);
+                return sb.append(frag).toString();
+            }
+            case "vless":
+            case "trojan": {
+                String q = queryText(p);
+                return type + "://" + urlEncode(cred) + "@" + hostPort
+                        + (q.isEmpty() ? "" : "?" + q) + frag;
+            }
+            case "ss": {
+                String method = param(p, "method");
+                if (method.isEmpty()) {
+                    throw new Exception("Shadowsocks 缺加密方式");
+                }
+                String q = queryText(p, "method");
+                return "ss://" + b64Encode(method + ":" + cred) + "@"
+                        + hostPort + (q.isEmpty() ? "" : "?" + q) + frag;
+            }
+            case "socks": {
+                String q = queryText(p);
+                String userinfo = cred.isEmpty() ? ""
+                        : b64Encode(cred) + "@";
+                return "socks://" + userinfo + hostPort
+                        + (q.isEmpty() ? "" : "?" + q) + frag;
+            }
+            case "vmess": {
+                JSONObject o = new JSONObject();
+                o.put("v", "2");
+                o.put("ps", remark);
+                o.put("add", hp[0]);
+                try {
+                    o.put("port", Integer.parseInt(hp[1]));
+                } catch (Exception e) {
+                    o.put("port", hp[1]);
+                }
+                o.put("id", cred);
+                String aid = param(p, "aid", "alterId");
+                try {
+                    o.put("aid", Integer.parseInt(aid.isEmpty() ? "0" : aid));
+                } catch (Exception e) {
+                    o.put("aid", aid);
+                }
+                String scy = param(p, "scy", "cipher");
+                o.put("scy", scy.isEmpty() ? "auto" : scy);
+                o.put("net", normalizedNetwork(p));
+                String htype = param(p, "headerType");
+                o.put("type", htype.isEmpty() ? "none" : htype);
+                o.put("host", param(p, "host"));
+                o.put("path", param(p, "path"));
+                o.put("tls", "tls".equals(normalizedSecurity(p, "vmess"))
+                        ? "tls" : "");
+                o.put("sni", param(p, "sni", "serverName", "peer"));
+                o.put("alpn", param(p, "alpn"));
+                o.put("fp", param(p, "fp", "fingerprint"));
+                if ("1".equals(param(p, "insecure"))) {
+                    o.put("allowInsecure", true);
+                }
+                java.util.Set<String> used = new java.util.HashSet<>(
+                        java.util.Arrays.asList("type", "network", "headerType",
+                                "host", "path", "security", "sni", "serverName",
+                                "peer", "alpn", "fp", "fingerprint", "aid",
+                                "alterId", "scy", "cipher", "insecure"));
+                java.util.Iterator<String> keys = p.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    if (!used.contains(k) && !o.has(k)) {
+                        o.put(k, p.optString(k, ""));
+                    }
+                }
+                return "vmess://" + b64Encode(o.toString());
+            }
+            default:
+                throw new Exception("不支持的节点类型: " + type);
+        }
+    }
+
+    private void copyToClipboard(String label, String text) {
+        ClipboardManager cm = (ClipboardManager)
+                getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+        }
+    }
+
+    private void copyNodeLink(JSONObject n) {
+        try {
+            copyToClipboard("tsuxray-node", nodeToShareLink(n));
+            toast("已复制节点链接: " + n.optString("remark", ""));
+        } catch (Exception e) {
+            toast("导出失败: " + e.getMessage());
+        }
+    }
+
+    private void exportAllNodes() {
+        if (nodes.length() == 0) {
+            toast("暂无节点可导出");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        int ok = 0;
+        int fail = 0;
+        for (int i = 0; i < nodes.length(); i++) {
+            JSONObject n = nodes.optJSONObject(i);
+            if (n == null) continue;
+            try {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(nodeToShareLink(n));
+                ok++;
+            } catch (Exception e) {
+                fail++;
+            }
+        }
+        if (ok == 0) {
+            toast("导出失败, 没有可导出的节点");
+            return;
+        }
+        copyToClipboard("tsuxray-nodes", sb.toString());
+        toast("已复制 " + ok + " 个节点链接"
+                + (fail > 0 ? ", " + fail + " 个失败" : ""));
+    }
+
     // ---------- core management ----------
 
     private File coresDir() {
@@ -3080,15 +3900,36 @@ public class MainActivity extends Activity {
         versionView.setText("TsuXray App " + currentVersionName() + "\n"
                 + yamaLine + "\n" + tsubasaLine + "\n"
                 + xrayLine + "\n" + VER_HEV);
-        if (yamaEntryBtn != null) {
-            yamaEntryBtn.setText("隧道核心: "
-                    + ("builtin".equals(ys) ? "内置" : ys) + "  ›");
+        if (yamaEntrySub != null) {
+            yamaEntrySub.setText(coreEntrySub(
+                    "builtin".equals(ys) ? "内置" : ys,
+                    latestUnusedCore("yamabiko", ys)));
         }
-        if (xrayEntryBtn != null) {
-            xrayEntryBtn.setText("Xray 核心: "
-                    + ("builtin".equals(xs) ? "内置 " + VER_XRAY_BUILTIN : xs)
-                    + "  ›");
+        if (xrayEntrySub != null) {
+            xrayEntrySub.setText(coreEntrySub(
+                    "builtin".equals(xs) ? "内置 " + VER_XRAY_BUILTIN : xs,
+                    latestUnusedCore("xray", xs)));
         }
+    }
+
+    // 设置页核心入口小字行: 当前用的 + 切换/更新; 有已下载未用的改报未切换。
+    private static String coreEntrySub(String current, String unused) {
+        if (unused != null) return "当前 " + current + " · 已下载 "
+                + unused + " 未切换";
+        return "当前 " + current + " · 切换/更新";
+    }
+
+    // 本地已下载但当前没在用的核心里最近修改的一个, 没有返回 null。
+    private String latestUnusedCore(String kind, String selected) {
+        String best = null;
+        long bestAt = -1;
+        for (String name : localCoreNames(kind)) {
+            if (name.equals(selected)) continue;
+            if ("xray".equals(kind) && name.equals(VER_XRAY_BUILTIN)) continue;
+            long at = new File(coresDir(), kind + "-" + name).lastModified();
+            if (at > bestAt) { bestAt = at; best = name; }
+        }
+        return best;
     }
 
     // GitHub 直连常被墙: 先走本机 SOCKS (核心运行时), 再直连, 最后试镜像前缀。
@@ -3237,10 +4078,10 @@ public class MainActivity extends Activity {
             String hev = latestTag("heiher/hev-socks5-tunnel");
             String xrayNote = (xray.startsWith("查询失败")
                     || xray.equals("无 release")) ? ""
-                    : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载");
+                    : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载 (自动切换)");
             String androidNote = (androidCore.startsWith("查询失败")
                     || androidCore.equals("无 release")) ? ""
-                    : ", 在隧道核心页下载";
+                    : ", 在隧道核心页下载 (自动切换)";
             String appLine;
             int cmp = app == null ? 0
                     : compareVersion(app.tag, currentVersionName());
@@ -3450,7 +4291,7 @@ public class MainActivity extends Activity {
             String url = xrayCustomUrl.getText().toString().trim();
             if (url.isEmpty()) { toast("先填 URL"); return; }
             prefs.edit().putString("customXrayUrl", url).apply();
-            downloadCore(url, "xray", nameFromUrl(url, "custom"), true,
+            downloadCore(url, "xray", nameFromUrl(url, "custom"), true, false,
                     xrayCoreStatus);
         });
         outer.addView(dlCustom);
@@ -3483,7 +4324,7 @@ public class MainActivity extends Activity {
             String url = yamaCustomUrl.getText().toString().trim();
             if (url.isEmpty()) { toast("先填 URL"); return; }
             prefs.edit().putString("customYamabikoUrl", url).apply();
-            downloadCore(url, "yamabiko", nameFromUrl(url, "custom"), true,
+            downloadCore(url, "yamabiko", nameFromUrl(url, "custom"), true, false,
                     yamaCoreStatus);
         });
         outer.addView(dlCustom);
@@ -3566,13 +4407,13 @@ public class MainActivity extends Activity {
             boolean downloaded = new File(coresDir(), "xray-" + tag).exists();
             boolean current = tag.equals(sel);
             coreRow(xrayCoreList, tag,
-                    current ? "当前使用" : (downloaded ? "已下载" : "未下载"),
+                    current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "未下载"),
                     current,
                     () -> {
                         if (new File(coresDir(), "xray-" + tag).exists()) {
                             selectCore("xray", tag);
                         } else {
-                            downloadCore(rel[1], "xray", tag, false,
+                            downloadCore(rel[1], "xray", tag, true, true,
                                     xrayCoreStatus);
                         }
                     },
@@ -3582,7 +4423,7 @@ public class MainActivity extends Activity {
             if (shown.contains(name) || name.equals(VER_XRAY_BUILTIN)) continue;
             boolean current = name.equals(sel);
             coreRow(xrayCoreList, name,
-                    current ? "当前使用" : "已下载", current,
+                    current ? "当前使用" : "已下载 · 点此切换", current,
                     () -> selectCore("xray", name),
                     () -> confirmDeleteCore("xray", name));
         }
@@ -3609,13 +4450,13 @@ public class MainActivity extends Activity {
                     "yamabiko-" + tag).exists();
             boolean current = tag.equals(sel);
             coreRow(yamaCoreList, tag,
-                    current ? "当前使用" : (downloaded ? "已下载" : "未下载"),
+                    current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "未下载"),
                     current,
                     () -> {
                         if (new File(coresDir(), "yamabiko-" + tag).exists()) {
                             selectCore("yamabiko", tag);
                         } else {
-                            downloadCore(rel[1], "yamabiko", tag, false,
+                            downloadCore(rel[1], "yamabiko", tag, true, true,
                                     yamaCoreStatus);
                         }
                     },
@@ -3626,7 +4467,7 @@ public class MainActivity extends Activity {
             if (shown.contains(name)) continue;
             boolean current = name.equals(sel);
             coreRow(yamaCoreList, name,
-                    current ? "当前使用" : "已下载", current,
+                    current ? "当前使用" : "已下载 · 点此切换", current,
                     () -> selectCore("yamabiko", name),
                     () -> confirmDeleteCore("yamabiko", name));
         }
@@ -3707,7 +4548,7 @@ public class MainActivity extends Activity {
                     xrayReleases.clear();
                     xrayReleases.addAll(rels);
                     xrayCoreStatus.setText("共 " + rels.size()
-                            + " 个版本, 点未下载的下载, 点已下载的切换, 长按删除");
+                            + " 个版本, 点未下载的下载并自动切换, 点已下载的切换, 长按删除");
                     rebuildXrayCoreList();
                 });
             } catch (Exception e) {
@@ -3751,7 +4592,7 @@ public class MainActivity extends Activity {
                     yamaReleases.clear();
                     yamaReleases.addAll(rels);
                     yamaCoreStatus.setText("共 " + rels.size()
-                            + " 个版本, 点未下载的下载, 点已下载的切换, 长按删除");
+                            + " 个版本, 点未下载的下载并自动切换, 点已下载的切换, 长按删除");
                     rebuildYamabikoCoreList();
                 });
             } catch (Exception e) {
@@ -3821,48 +4662,215 @@ public class MainActivity extends Activity {
         return n;
     }
 
+    // fixedName: 版本列表下载落盘 cores/<kind>-<tag> 固定名 (列表按 tag 判定
+    // 已下载/当前使用); 自定义 URL 用 unique 名避免覆盖已有文件。
+    private interface RouteAction {
+        void run() throws Exception;
+    }
+
+    // 按 routesFor 回退顺序 (本机 SOCKS -> 直连 -> gh-proxy -> ghproxy)
+    // 下载到 tmp; after 做校验/安装, 失败则换下一条线路重试。
+    // 返回成功的线路名, 全失败抛聚合错误。
+    private String downloadViaRoutes(String url, File tmp, RouteAction after)
+            throws Exception {
+        StringBuilder errors = new StringBuilder();
+        for (Route r : routesFor(url)) {
+            try {
+                HttpURLConnection c = openRoute(r, 10000, 60000, false);
+                try (InputStream in = new BufferedInputStream(
+                        c.getInputStream());
+                     FileOutputStream out = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                if (after != null) after.run();
+                return r.name;
+            } catch (Exception e) {
+                if (errors.length() > 0) errors.append("; ");
+                errors.append(r.name).append(" ").append(errText(e));
+            }
+        }
+        throw new Exception(errors.toString());
+    }
+
     private void downloadCore(String url, String kind, String name,
-                              boolean selectAfter, TextView status) {
-        final String destName = selectAfter ? uniqueCoreName(kind, name) : name;
+                              boolean selectAfter, boolean fixedName,
+                              TextView status) {
+        final String destName = fixedName ? name : uniqueCoreName(kind, name);
         status.setText("下载 " + kind + " 核心 " + destName + " 中…");
         new Thread(() -> {
-            StringBuilder errors = new StringBuilder();
-            for (Route r : routesFor(url)) {
-                try {
-                    HttpURLConnection c = openRoute(r, 10000, 60000, false);
-                    File tmp = new File(coresDir(), kind + ".dl.tmp");
-                    try (InputStream in = new BufferedInputStream(
-                            c.getInputStream());
-                         FileOutputStream out = new FileOutputStream(tmp)) {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            try {
+                File tmp = new File(coresDir(), kind + ".dl.tmp");
+                String via = downloadViaRoutes(url, tmp,
+                        () -> installCoreFile(tmp, kind, destName));
+                runOnUiThread(() -> {
+                    if (selectAfter) selectCore(kind, destName);
+                    else {
+                        refreshVersions();
+                        rebuildXrayCoreList();
+                        rebuildYamabikoCoreList();
                     }
-                    installCoreFile(tmp, kind, destName);
-                    runOnUiThread(() -> {
-                        if (selectAfter) selectCore(kind, destName);
-                        else {
-                            refreshVersions();
-                            rebuildXrayCoreList();
-                            rebuildYamabikoCoreList();
-                        }
-                        status.setText(kind + " 核心 " + destName
-                                + " 已下载 (" + r.name + ")"
-                                + (selectAfter
-                                        ? ", 已切换使用, 自动重启生效"
-                                        : ", 点它切换使用"));
-                        LogBus.add("核心已下载: " + kind + "-" + destName
-                                + " via " + r.name);
-                    });
-                    return;
-                } catch (Exception e) {
-                    if (errors.length() > 0) errors.append("; ");
-                    errors.append(r.name).append(" ").append(errText(e));
-                }
+                    status.setText(kind + " 核心 " + destName
+                            + (selectAfter
+                                    ? " 已下载并切换使用 (" + via
+                                            + "), 自动重启生效"
+                                    : " 已下载 (" + via + ")"));
+                    LogBus.add("核心已下载: " + kind + "-" + destName
+                            + " via " + via);
+                });
+            } catch (Exception e) {
+                final String msg = e.getMessage();
+                runOnUiThread(() -> status.setText("下载失败: " + msg));
             }
-            final String msg = errors.toString();
-            runOnUiThread(() -> status.setText("下载失败: " + msg));
         }, "core-download").start();
+    }
+
+    // ---------- geodata 手动更新 ----------
+
+    private static final long GEODATA_AUTO_MS = 15L * 24 * 3600 * 1000;
+
+    private long geodataLastSuccessAt() {
+        long at = prefs.getLong("geodataUpdatedAt", 0);
+        return at > 0 ? at : prefs.getLong("geodataBaseAt", 0);
+    }
+
+    private void refreshGeodataStatus() {
+        if (geodataView == null) return;
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm", java.util.Locale.US);
+        long at = prefs.getLong("geodataUpdatedAt", 0);
+        String cur = at > 0
+                ? "geodata: 已更新 " + fmt.format(new java.util.Date(at))
+                        + " (Loyalsoldier)"
+                : "geodata: 内置 (随 App)";
+        if (prefs.getBoolean("geodataAutoDisabled", false)) {
+            geodataView.setText(cur
+                    + " · 自动更新已停 (上次失败), 请手动更新");
+            return;
+        }
+        String next = new java.text.SimpleDateFormat(
+                "yyyy-MM-dd", java.util.Locale.US).format(
+                new java.util.Date(geodataLastSuccessAt() + GEODATA_AUTO_MS));
+        geodataView.setText(cur + " · 下次自动更新约 " + next);
+    }
+
+    // 启动时检查: 距上次成功更新 (或首次基准) >=15 天才后台静默更新。
+    // 自动更新失败一次就停自动、改手动, 不再重试; 手动成功后恢复。
+    private void maybeAutoUpdateGeodata() {
+        if (prefs.getBoolean("geodataAutoDisabled", false)) return;
+        long now = System.currentTimeMillis();
+        if (now - geodataLastSuccessAt() < GEODATA_AUTO_MS) return;
+        if (now - prefs.getLong("geodataLastAttemptAt", 0)
+                < 24L * 3600 * 1000) return;
+        prefs.edit().putLong("geodataLastAttemptAt", now).apply();
+        LogBus.add("geodata 已满 15 天, 后台自动更新…");
+        updateGeodata(true);
+    }
+
+    private static void validateGeodata(File f, String name, long minSize)
+            throws Exception {
+        if (f.length() < minSize) {
+            throw new Exception(name + " 太小 (" + f.length()
+                    + " 字节), 疑似错误页");
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            int b;
+            // 跳过空白/BOM 后首字节是 '<' 说明下到的是 HTML 错误页。
+            do {
+                b = in.read();
+            } while (b == ' ' || b == '\t' || b == '\r' || b == '\n'
+                    || b == 0xEF || b == 0xBB || b == 0xBF);
+            if (b == '<' || b < 0) {
+                throw new Exception(name + " 不是 dat 文件 (疑似 HTML 错误页)");
+            }
+        }
+    }
+
+    private static void moveReplace(File tmp, File dest) throws Exception {
+        try {
+            java.nio.file.Files.move(tmp.toPath(), dest.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception e) {
+            java.nio.file.Files.move(tmp.toPath(), dest.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    // 两个文件都下载校验成功才替换, 任一失败保留旧文件。
+    // 线路复用 downloadViaRoutes 回退顺序。auto=true 为 15 天自动更新:
+    // 静默 (不弹窗), 成功不立刻重启连接, 下次重启生效;
+    // 手动更新成功后运行中自动重启生效。
+    private void updateGeodata(boolean auto) {
+        if (geodataUpdating) return;
+        geodataUpdating = true;
+        geodataBtn.setEnabled(false);
+        geodataBtn.setText("更新 geodata 中…");
+        final String base = "https://github.com/Loyalsoldier/"
+                + "v2ray-rules-dat/releases/latest/download/";
+        final String[] names = {"geosite.dat", "geoip.dat"};
+        final long[] minSizes = {1024 * 1024, 500 * 1024};
+        new Thread(() -> {
+            File[] tmps = new File[names.length];
+            try {
+                for (int i = 0; i < names.length; i++) {
+                    final String name = names[i];
+                    final long minSize = minSizes[i];
+                    runOnUiThread(() -> geodataView.setText(
+                            "geodata: 下载 " + name + " 中…"));
+                    tmps[i] = new File(getFilesDir(), name + ".dl.tmp");
+                    final File tmp = tmps[i];
+                    String via = downloadViaRoutes(base + name, tmp,
+                            () -> validateGeodata(tmp, name, minSize));
+                    LogBus.add("geodata " + name + " 已下载 (" + tmp.length()
+                            + " 字节) via " + via);
+                }
+                for (int i = 0; i < names.length; i++) {
+                    moveReplace(tmps[i], new File(getFilesDir(), names[i]));
+                }
+                long now = System.currentTimeMillis();
+                // 手动成功恢复自动周期 (计时从本次成功起);
+                // 自动成功时该标记本就为 false, 一并清掉无害。
+                prefs.edit().putLong("geodataUpdatedAt", now)
+                        .putBoolean("geodataAutoDisabled", false).apply();
+                LogBus.add("geodata 已更新 (Loyalsoldier/v2ray-rules-dat)");
+                runOnUiThread(() -> {
+                    geodataUpdating = false;
+                    geodataBtn.setEnabled(true);
+                    geodataBtn.setText("更新 geodata");
+                    refreshGeodataStatus();
+                    if (auto) {
+                        LogBus.add("geodata 自动更新完成, "
+                                + "下次连接重启时生效");
+                    } else {
+                        toast("geodata 已更新");
+                        if (CoreService.running) {
+                            scheduleAutoRestart("geodata 更新");
+                        } else {
+                            LogBus.add("geodata 下次启动生效");
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                for (File t : tmps) if (t != null) t.delete();
+                LogBus.add("geodata 更新失败: " + errText(e));
+                if (auto) {
+                    prefs.edit()
+                            .putBoolean("geodataAutoDisabled", true)
+                            .apply();
+                    LogBus.add("geodata 自动更新失败, 已改为手动更新");
+                }
+                // 手动失败不改标记: 不停自动, 也不恢复已停的自动。
+                runOnUiThread(() -> {
+                    geodataUpdating = false;
+                    geodataBtn.setEnabled(true);
+                    geodataBtn.setText("更新 geodata");
+                    refreshGeodataStatus();
+                    if (!auto) toast("geodata 更新失败: " + shortErr(e));
+                });
+            }
+        }, "geodata-update").start();
     }
 
     // tmp 可能是 zip 或裸二进制; 取出核心二进制, 校验 ELF+arm64 后按版本落盘。
@@ -4070,6 +5078,48 @@ public class MainActivity extends Activity {
         return row;
     }
 
+    // 设置页核心入口: 整行可点, 标题加粗左对齐+右侧箭头, 下一行小字状态。
+    // 返回小字 TextView, refreshVersions 更新其文本。
+    private TextView coreEntryRow(LinearLayout parent, String title,
+                                  View.OnClickListener click) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(rounded(FIELD, dp(10)));
+        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setOnClickListener(click);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        row.setLayoutParams(lp);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = text(title, 15, TXT, true);
+        t.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        head.addView(t, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView arrow = text("›", 18, SUB, false);
+        arrow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        head.addView(arrow);
+        row.addView(head);
+
+        TextView sub = text("", 12, SUB, false);
+        sub.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(2), 0, 0);
+        row.addView(sub, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        parent.addView(row);
+        return sub;
+    }
+
     private Button smallButton(String s) {
         Button b = new Button(this);
         b.setText(s);
@@ -4088,10 +5138,34 @@ public class MainActivity extends Activity {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    // 日志 UI 上限与 LogBus 一致约 500 行。字符数超阈值才批量截断,
+    // 按行边界删最早部分, 避免每条全量重排。
     private void appendLog(String line) {
         if (logView == null) return;
         logView.append(line + "\n");
+        if (logView.length() > 120_000) {
+            CharSequence text = logView.getText();
+            int lines = 0;
+            int cut = -1;
+            for (int i = text.length() - 1; i >= 0; i--) {
+                if (text.charAt(i) == '\n' && ++lines > 500) {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            if (cut > 0) logView.setText(text.subSequence(cut, text.length()));
+        }
         logScroll.post(() -> logScroll.fullScroll(ScrollView.FOCUS_DOWN));
+    }
+
+    private void rebuildLogView() {
+        if (logView == null) return;
+        StringBuilder sb = new StringBuilder();
+        for (String line : LogBus.snapshot()) sb.append(line).append('\n');
+        logView.setText(sb.toString());
+        if (logScroll != null) {
+            logScroll.post(() -> logScroll.fullScroll(ScrollView.FOCUS_DOWN));
+        }
     }
 
     private void requestIgnoreBattery() {

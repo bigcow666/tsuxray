@@ -1,6 +1,7 @@
 package cc.bgb.tsuxray;
 
 import android.content.Intent;
+import android.os.Process;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 
@@ -13,9 +14,53 @@ import hev.htproxy.TProxyService;
 public class TunService extends VpnService {
     public static final String ACTION_START = "cc.bgb.tsuxray.TUN_START";
     public static final String ACTION_STOP = "cc.bgb.tsuxray.TUN_STOP";
+    // TUN/hev 跑在独立子进程 (:tun): LogBus 静态变量跨进程不共享,
+    // 日志与启停确认一律广播回主进程 CoreService, 不能假报。
+    public static final String ACTION_EVENT = "cc.bgb.tsuxray.TUN_EVENT";
     public static volatile boolean running = false;
+    private static volatile TunService instance;
 
-    private ParcelFileDescriptor tunFd;
+    private volatile ParcelFileDescriptor tunFd;
+    private volatile long token = 0;
+
+    private void event(String kind, String line) {
+        try {
+            Intent i = new Intent(ACTION_EVENT);
+            i.setPackage(getPackageName());
+            i.putExtra("kind", kind);
+            i.putExtra("line", line == null ? "" : line);
+            i.putExtra("pid", Process.myPid());
+            i.putExtra("token", token);
+            sendBroadcast(i);
+        } catch (Exception ignored) {}
+    }
+
+    private void log(String line) { event("log", line); }
+
+    // 心跳: 主进程靠它判活。安卓 SELinux/hidepid 下主进程看不到
+    // 子进程 /proc, 用 /proc 判活会恒误判死亡、循环重建 TUN。
+    private static volatile boolean heartbeatRunning = false;
+
+    private void startHeartbeat() {
+        if (heartbeatRunning) return;
+        heartbeatRunning = true;
+        Thread t = new Thread(() -> {
+            while (heartbeatRunning) {
+                event("heartbeat", "");
+                try { Thread.sleep(2000); } catch (Exception ignored) {}
+            }
+        }, "tun-heartbeat");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // 旧 hev/TUN 是否真停干净: running=false 且 fd 已关闭。
+    // hev TProxyStartService 幂等, 已运行时再调用无效果, 所以
+    // 重启必须等这里为 true 才能起新栈, 否则新参数被吞。
+    public static boolean isFullyStopped() {
+        TunService s = instance;
+        return !running && (s == null || s.tunFd == null);
+    }
 
     // Public IPv4 space only: LAN/private/loopback/link-local/multicast/reserved
     // ranges are excluded so local traffic stays direct.
@@ -50,16 +95,38 @@ public class TunService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        instance = this;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            heartbeatRunning = false;
             stopTun();
             stopSelf();
             return START_NOT_STICKY;
         }
+        token = intent != null ? intent.getLongExtra("token", 0) : 0;
+        // 先上报 pid: 主进程切换时靠它杀子进程清 hev native 状态。
+        event("starting", "");
+        startHeartbeat();
+        try {
+            File pf = new File(getFilesDir(), "tun.pid");
+            try (FileOutputStream out = new FileOutputStream(pf)) {
+                out.write(String.valueOf(Process.myPid())
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
         int port = intent != null ? intent.getIntExtra("port", 1080) : 1080;
         String bypass = intent != null ? intent.getStringExtra("bypass") : "";
         int appMode = intent != null ? intent.getIntExtra("appMode", 0) : 0;
-        if (!running) startTun(port, bypass == null ? "" : bypass, appMode);
-        return START_STICKY;
+        // 旧实例残留时先强制停干净再按新参数启动, 不许因
+        // running=true 忽略新启动 (hev 幂等, 旧会话会一直残留)。
+        if (running || tunFd != null) {
+            log("TUN 旧实例残留, 先强制停止再按新参数启动");
+            stopTun();
+        }
+        startTun(port, bypass == null ? "" : bypass, appMode);
+        // NOT_STICKY: 子进程被主进程主动杀掉清 hev 状态时, 系统不能
+        // 以 null intent 自动拉起旧 TUN 与新 TUN 抢 VPN 接口。
+        // 异常死亡由主进程 CoreService 监控 pid 后重建。
+        return START_NOT_STICKY;
     }
 
     private synchronized void startTun(int port, String bypass, int appMode) {
@@ -85,12 +152,12 @@ public class TunService extends VpnService {
                     try {
                         builder.addAllowedApplication(pkg);
                         added++;
-                        LogBus.add("TUN 白名单: " + pkg);
+                        log("TUN 白名单: " + pkg);
                     } catch (Exception e) {
-                        LogBus.add("TUN 白名单包名无效: " + pkg);
+                        log("TUN 白名单包名无效: " + pkg);
                     }
                 }
-                if (added == 0) LogBus.add("警告: 白名单为空, 没有应用走 TUN");
+                if (added == 0) log("警告: 白名单为空, 没有应用走 TUN");
             } else {
                 builder.addDisallowedApplication(getPackageName());
                 if (appMode == 2) {
@@ -99,16 +166,17 @@ public class TunService extends VpnService {
                         if (pkg.isEmpty() || pkg.equals(getPackageName())) continue;
                         try {
                             builder.addDisallowedApplication(pkg);
-                            LogBus.add("TUN 绕过: " + pkg);
+                            log("TUN 绕过: " + pkg);
                         } catch (Exception e) {
-                            LogBus.add("TUN 绕过包名无效: " + pkg);
+                            log("TUN 绕过包名无效: " + pkg);
                         }
                     }
                 }
             }
             tunFd = builder.establish();
             if (tunFd == null) {
-                LogBus.add("TUN 建立失败: establish 返回 null");
+                log("TUN 建立失败: establish 返回 null");
+                event("failed", "");
                 stopSelf();
                 return;
             }
@@ -129,27 +197,40 @@ public class TunService extends VpnService {
             }
             boolean ok = TProxyService.TProxyStartService(f.getAbsolutePath(), tunFd.getFd());
             running = ok;
-            LogBus.add(ok ? "TUN 已启动, 规则分流生效 (局域网直连)" : "TUN 启动失败: hev 返回 false");
+            log(ok ? "TUN 已启动, 规则分流生效 (局域网直连), 子进程 pid="
+                    + Process.myPid() + ", hev 指向 127.0.0.1:" + port
+                    : "TUN 启动失败: hev 返回 false");
+            event(ok ? "started" : "failed", "");
             if (!ok) {
                 stopTun();
                 stopSelf();
             }
         } catch (Exception e) {
-            LogBus.add("TUN 启动失败: " + e);
+            log("TUN 启动失败: " + e);
+            event("failed", "");
             running = false;
+            if (tunFd != null) {
+                try { tunFd.close(); } catch (Exception ignored) {}
+                tunFd = null;
+            }
             stopSelf();
         }
     }
 
     private synchronized void stopTun() {
+        boolean wasActive = running || tunFd != null;
         if (running) {
+            // TProxyStopService 阻塞等 hev 工作线程结束才返回。
             try { TProxyService.TProxyStopService(); } catch (Exception ignored) {}
-            LogBus.add("TUN 已停止");
         }
         running = false;
         if (tunFd != null) {
             try { tunFd.close(); } catch (Exception ignored) {}
             tunFd = null;
+        }
+        if (wasActive) {
+            log("TUN 已停止确认 (hev 已停, fd 已关闭)");
+            event("stopped", "");
         }
     }
 
@@ -161,7 +242,9 @@ public class TunService extends VpnService {
 
     @Override
     public void onDestroy() {
+        heartbeatRunning = false;
         stopTun();
+        if (instance == this) instance = null;
         super.onDestroy();
     }
 }
