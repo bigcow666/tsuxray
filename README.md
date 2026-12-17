@@ -2,9 +2,16 @@
 
 安卓 arm64 客户端：**yamabiko / tsubasa 隧道核心 + Xray 规则 + hev TUN**。
 
-流量路径：手机流量 → TUN（hev-socks5-tunnel）→ Xray 规则判断 → 直连 / 隧道出口。官方 yamabiko 没有安卓端，这是第三方客户端，代码 AI 辅助，真机实测可用。
+tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补丢包、多路径、包长躲避，UDP 不通时切 TCP 伪装 TLS。它不是 VLESS/SS 那种代理协议，是传输层隧道，服务端跑 tsubasa-tun 网关模式，客户端连上去整机流量走隧道。
+
+流量路径：手机流量 → TUN（hev-socks5-tunnel）→ Xray 规则判断 → 直连 / 隧道出口。官方没有安卓端，这是第三方客户端，代码 AI 辅助，真机实测可用。
 
 当前版本 0.1.8，内置隧道核心为上游 v1.0.0-rc.2.5。
+
+- 安卓客户端 TsuXray（本仓库）：https://github.com/bigcow666/tsuxray
+- 安卓下载：https://github.com/bigcow666/tsuxray/releases
+- 官方隧道核心 tsubasa（服务端装这个）：https://github.com/AFK-in-RL/tsubasa
+- 官方桌面客户端 yamabiko（Windows / Linux，不是安卓）：https://github.com/AFK-in-RL/yamabiko
 
 ## 功能
 
