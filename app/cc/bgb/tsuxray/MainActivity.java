@@ -245,6 +245,9 @@ public class MainActivity extends Activity {
     // TUN 集成核心 (.so) 与 SOCKS 核心分开存: 同一 release 两个资产独立选版。
     private final List<String[]> gojniReleases = new ArrayList<>(); // tag, assetUrl, digest
     private boolean yamaReleasesFetched = false;
+    // 核心列表拉取防重入/防旧结果覆盖: 代次递增, 迟到线程结果作废。
+    private volatile int yamaFetchGen = 0;
+    private volatile boolean yamaFetching = false;
     private Switch tunSwitch;
     private Switch bootSwitch;
     private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner;
@@ -883,6 +886,9 @@ public class MainActivity extends Activity {
             saveSettingsQuiet();
             rebuildYamabikoCoreList();
             showTab(6);
+            // 每次进页都重新拉 (防旧列表/新 release 不出现),
+            // 拉取中不重复发请求。
+            if (!yamaFetching) fetchYamabikoReleases();
         });
         xrayEntrySub = coreEntryRow(verCard, "Xray 核心", v -> {
             saveSettingsQuiet();
@@ -2921,7 +2927,7 @@ public class MainActivity extends Activity {
                     + RULE_MODES[ruleMode] + " (android.mode="
                     + new String[]{"split", "global", "direct"}[ruleMode]
                     + "), control=127.0.0.1:" + specControlPort
-                    + ", MTU 1380, 无 SOCKS 监听");
+                    + ", MTU 1380, 更新走临时 SOCKS");
             int ipv6Mode = prefs.getInt("ipv6Mode", 0);
             LogBus.add("IPv6: 集成配置 route.ipv6="
                     + (ipv6Mode == 2 ? "direct (允许, 绕隧道直连)"
@@ -4057,11 +4063,12 @@ i.putExtra("integrated", tsu);
         }
         toast("拉取订阅中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
+          try (UpdateSession sess = acquireUpdateSocks()) {
             List<String> all = new ArrayList<>(lines);
             List<String> errors = new ArrayList<>();
             for (String u : subUrls) {
                 try {
-                    String body = httpGet(u).trim();
+                    String body = httpGet(u, sess.port).trim();
                     if (!body.contains("://")) {
                         try {
                             String decoded = b64Decode(body);
@@ -4083,6 +4090,7 @@ i.putExtra("integrated", tsu);
                 }
             }
             runOnUiThread(() -> finishImport(all, errors));
+          }
         }, "sub-import").start();
     }
 
@@ -4477,27 +4485,110 @@ i.putExtra("integrated", tsu);
         return 1080;
     }
 
-    // 下载线路提示文案按模式: 集成模式不提本机代理。
-    private String downloadRouteHint() {
-        return runningIntegrated()
-                ? "集成模式无本机 SOCKS, 直连/镜像"
-                : "优先走本机代理, 核心没启动则直连/镜像";
+    // 更新流量全走临时 SOCKS: 集成模式连接时经 control 临时开
+    // SOCKS 入口走隧道 (本 App 被排除在 TUN 外, 直连 GitHub 被墙),
+    // 用完关; 普通模式已有本机 SOCKS 入站直接用; 未连接返回
+    // port=-1, 线路回退镜像/直连。引用计数在核心侧, 并发更新
+    // 共用一个监听, 最后一个关。
+    private static class UpdateSession implements AutoCloseable {
+        int port = -1;
+        boolean temp = false;
+        MainActivity owner;
+        @Override public void close() {
+            if (temp && owner != null) owner.releaseUpdateSocks();
+            temp = false;
+        }
     }
 
-    private List<Route> routesFor(String url) {
-        List<Route> routes = new ArrayList<>();
+    private UpdateSession acquireUpdateSocks() {
+        UpdateSession sess = new UpdateSession();
+        sess.owner = this;
+        if (!CoreService.running) return sess;
         if (!runningIntegrated()) {
-            Proxy socks = new Proxy(Proxy.Type.SOCKS,
-                    new InetSocketAddress("127.0.0.1", socksPort()));
-            routes.add(new Route("SOCKS代理", url, socks));
+            sess.port = socksPort();
+            return sess;
         }
-        routes.add(new Route("直连", url, null));
-        if (url.startsWith("https://github.com/")
-                || url.startsWith("https://api.github.com/")) {
+        try {
+            int controlPort = prefs.getInt("runtimeControlPort", 9301);
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + controlPort + "/update-socks/start")
+                    .openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
+            c.setUseCaches(false);
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new Exception("HTTP " + code
+                        + " (下载版旧核心无临时 SOCKS 接口)");
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            sess.port = new JSONObject(sb.toString()).optInt("port", -1);
+            if (sess.port <= 0) throw new Exception("核心未返回端口");
+            sess.temp = true;
+            LogBus.add("更新临时 SOCKS 已开 127.0.0.1:" + sess.port
+                    + " (走隧道, 用完关)");
+        } catch (Exception e) {
+            sess.port = -1;
+            LogBus.add("更新临时 SOCKS 开失败, 回退镜像/直连: "
+                    + errText(e));
+        }
+        return sess;
+    }
+
+    private void releaseUpdateSocks() {
+        try {
+            int controlPort = prefs.getInt("runtimeControlPort", 9301);
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + controlPort + "/update-socks/stop")
+                    .openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
+            c.setUseCaches(false);
+            c.getResponseCode();
+            LogBus.add("更新临时 SOCKS 已关");
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String downloadRouteHint() {
+        if (runningIntegrated()) return "临时 SOCKS 走隧道";
+        return CoreService.running
+                ? "走本机 SOCKS 代理"
+                : "未连接, 直连/镜像";
+    }
+
+    private List<Route> routesFor(String url, int sessionPort) {
+        List<Route> routes = new ArrayList<>();
+        if (sessionPort > 0) {
+            Proxy socks = new Proxy(Proxy.Type.SOCKS,
+                    new InetSocketAddress("127.0.0.1", sessionPort));
+            routes.add(new Route(runningIntegrated()
+                    ? "临时SOCKS隧道" : "SOCKS代理", url, socks));
+        }
+        boolean github = url.startsWith("https://github.com/")
+                || url.startsWith("https://api.github.com/");
+        // api.github.com 列表请求小、直连常被墙且本 App 被排除在
+        // TUN 外走不了隧道: 镜像优先, 直连兜底, 不串行干等直连
+        // 超时 (表现为拉列表没反应)。下载大文件仍直连优先。
+        // mirror.ghproxy.com 已失效, 不再浪费一轮超时。
+        if (github && url.startsWith("https://api.github.com/")) {
             routes.add(new Route("镜像gh-proxy",
                     "https://gh-proxy.com/" + url, null));
-            routes.add(new Route("镜像ghproxy",
-                    "https://mirror.ghproxy.com/" + url, null));
+            routes.add(new Route("直连", url, null));
+        } else {
+            routes.add(new Route("直连", url, null));
+            if (github) {
+                routes.add(new Route("镜像gh-proxy",
+                        "https://gh-proxy.com/" + url, null));
+            }
         }
         return routes;
     }
@@ -4517,6 +4608,11 @@ i.putExtra("integrated", tsu);
         c.setConnectTimeout(connectMs);
         c.setReadTimeout(readMs);
         c.setInstanceFollowRedirects(true);
+        // 禁缓存: GitHub API/镜像都可能回旧列表 (max-age/镜像缓存),
+        // 拉版本列表必须拿最新 release。
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache");
+        c.setRequestProperty("Pragma", "no-cache");
         c.setRequestProperty("User-Agent", "TsuXray");
         if (githubApi) {
             c.setRequestProperty("Accept", "application/vnd.github+json");
@@ -4529,11 +4625,20 @@ i.putExtra("integrated", tsu);
         return c;
     }
 
-    private String httpGet(String url) throws Exception {
+    private String httpGet(String url, int sessionPort) throws Exception {
+        return httpGet(url, null, sessionPort);
+    }
+
+    // onRoute: 每试一条线路回调一次 (界面显示进度, 不再像没反应)。
+    private String httpGet(String url,
+                           java.util.function.Consumer<String> onRoute,
+                           int sessionPort)
+            throws Exception {
         StringBuilder errors = new StringBuilder();
-        for (Route r : routesFor(url)) {
+        for (Route r : routesFor(url, sessionPort)) {
             try {
-                HttpURLConnection c = openRoute(r, 6000, 10000, true);
+                if (onRoute != null) onRoute.accept(r.name);
+                HttpURLConnection c = openRoute(r, 5000, 8000, true);
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(
                         c.getInputStream(), StandardCharsets.UTF_8))) {
@@ -4567,13 +4672,13 @@ i.putExtra("integrated", tsu);
         return "网络错误";
     }
 
-    private String latestTag(String repo) {
+    private String latestTag(String repo, int sessionPort) {
         try {
             // releases/latest 排除 prerelease (tsubasa 只有 rc 版会 404),
             // 改取 releases 列表第一个 (含 prerelease); 无 release 再查 tags。
             JSONArray rels = new JSONArray(httpGet(
                     "https://api.github.com/repos/" + repo
-                            + "/releases?per_page=5"));
+                            + "/releases?per_page=5", sessionPort));
             for (int i = 0; i < rels.length(); i++) {
                 JSONObject o = rels.optJSONObject(i);
                 if (o == null) continue;
@@ -4582,7 +4687,7 @@ i.putExtra("integrated", tsu);
             }
             JSONArray tags = new JSONArray(httpGet(
                     "https://api.github.com/repos/" + repo
-                            + "/tags?per_page=1"));
+                            + "/tags?per_page=1", sessionPort));
             for (int i = 0; i < tags.length(); i++) {
                 JSONObject o = tags.optJSONObject(i);
                 if (o == null) continue;
@@ -4599,12 +4704,13 @@ i.putExtra("integrated", tsu);
     private void checkUpdates() {
         updateView.setText("检查中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
-            AppRelease app = fetchAppRelease();
-            String yamabiko = latestTag("AFK-in-RL/yamabiko");
-            String androidCore = latestTag("bigcow666/yamabiko");
-            String tsubasa = latestTag("AFK-in-RL/tsubasa");
-            String xray = latestTag("XTLS/Xray-core");
-            String hev = latestTag("heiher/hev-socks5-tunnel");
+          try (UpdateSession sess = acquireUpdateSocks()) {
+            AppRelease app = fetchAppRelease(sess.port);
+            String yamabiko = latestTag("AFK-in-RL/yamabiko", sess.port);
+            String androidCore = latestTag("bigcow666/yamabiko", sess.port);
+            String tsubasa = latestTag("AFK-in-RL/tsubasa", sess.port);
+            String xray = latestTag("XTLS/Xray-core", sess.port);
+            String hev = latestTag("heiher/hev-socks5-tunnel", sess.port);
             String xrayNote = (xray.startsWith("查询失败")
                     || xray.equals("无 release")) ? ""
                     : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载 (自动切换)");
@@ -4641,6 +4747,7 @@ i.putExtra("integrated", tsu);
                     showAppUpdateDialog(app);
                 }
             });
+          }
         }, "check-update").start();
     }
 
@@ -4689,10 +4796,11 @@ i.putExtra("integrated", tsu);
         return out;
     }
 
-    private AppRelease fetchAppRelease() {
+    private AppRelease fetchAppRelease(int sessionPort) {
         try {
             JSONObject o = new JSONObject(httpGet(
-                    "https://api.github.com/repos/bigcow666/tsuxray/releases/latest"));
+                    "https://api.github.com/repos/bigcow666/tsuxray/releases/latest",
+                    sessionPort));
             AppRelease r = new AppRelease();
             r.tag = o.optString("tag_name", "");
             if (r.tag.isEmpty()) return null;
@@ -4728,13 +4836,15 @@ i.putExtra("integrated", tsu);
         if (now - last < 24L * 3600 * 1000) return;
         prefs.edit().putLong("appUpdateLastCheck", now).apply();
         new Thread(() -> {
-            AppRelease r = fetchAppRelease();
+          try (UpdateSession sess = acquireUpdateSocks()) {
+            AppRelease r = fetchAppRelease(sess.port);
             if (r == null) return;
             if (compareVersion(r.tag, currentVersionName()) <= 0) return;
             if (r.tag.equals(prefs.getString("appUpdateSkipped", ""))) return;
             runOnUiThread(() -> {
                 if (!isFinishing()) showAppUpdateDialog(r);
             });
+          }
         }, "app-update-check").start();
     }
 
@@ -4987,7 +5097,7 @@ i.putExtra("integrated", tsu);
                     "gojni-" + tag).exists();
             boolean current = tag.equals(gsel);
             coreRow(yamaCoreList, tag,
-                    current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "未下载"),
+                    current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "⬇ 点此下载"),
                     current,
                     () -> {
                         if (new File(coresDir(), "gojni-" + tag).exists()) {
@@ -5082,10 +5192,10 @@ i.putExtra("integrated", tsu);
     private void fetchXrayReleases() {
         xrayCoreStatus.setText("拉取版本列表中…(" + downloadRouteHint() + ")");
         new Thread(() -> {
-            try {
+            try (UpdateSession sess = acquireUpdateSocks()) {
                 JSONArray arr = new JSONArray(httpGet(
                         "https://api.github.com/repos/XTLS/Xray-core"
-                                + "/releases?per_page=30"));
+                                + "/releases?per_page=30", sess.port));
                 List<String[]> rels = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
@@ -5124,12 +5234,24 @@ i.putExtra("integrated", tsu);
     }
 
     private void fetchYamabikoReleases() {
+        final int gen = ++yamaFetchGen;
+        yamaFetching = true;
         yamaCoreStatus.setText("拉取版本列表中…(" + downloadRouteHint() + ")");
+        LogBus.add("拉取隧道核心版本列表 (bigcow666/yamabiko)…");
         new Thread(() -> {
-            try {
+            try (UpdateSession sess = acquireUpdateSocks()) {
+                // per_page=10 够用且响应小; _ts 穿透镜像/API 缓存,
+                // 防拉到旧 release 列表。
                 JSONArray arr = new JSONArray(httpGet(
                         "https://api.github.com/repos/bigcow666/yamabiko"
-                                + "/releases?per_page=30"));
+                                + "/releases?per_page=10&_ts="
+                                + System.currentTimeMillis(),
+                        route -> runOnUiThread(() -> {
+                            if (gen == yamaFetchGen) {
+                                yamaCoreStatus.setText("拉取版本列表中…(线路 "
+                                        + route + ")");
+                            }
+                        }), sess.port));
                 List<String[]> rels = new ArrayList<>();
                 List<String[]> gojniRels = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
@@ -5162,7 +5284,13 @@ i.putExtra("integrated", tsu);
                 }
                 if (rels.isEmpty() && gojniRels.isEmpty()) throw new Exception(
                         "暂无安卓核心 release, 先在 GitHub 启用 Actions 跑一次");
+                LogBus.add("隧道核心版本列表拉取成功: TUN 集成 "
+                        + gojniRels.size() + " 个"
+                        + (gojniRels.isEmpty() ? ""
+                                : ", 最新 " + gojniRels.get(0)[0]));
                 runOnUiThread(() -> {
+                    if (gen != yamaFetchGen) return; // 旧线程结果作废
+                    yamaFetching = false;
                     yamaReleases.clear();
                     yamaReleases.addAll(rels);
                     gojniReleases.clear();
@@ -5173,8 +5301,13 @@ i.putExtra("integrated", tsu);
                     rebuildYamabikoCoreList();
                 });
             } catch (Throwable e) {
-                runOnUiThread(() -> yamaCoreStatus.setText(
-                        "拉取失败: " + e.getMessage()));
+                LogBus.add("隧道核心版本列表拉取失败: " + errText(e));
+                runOnUiThread(() -> {
+                    if (gen != yamaFetchGen) return;
+                    yamaFetching = false;
+                    yamaCoreStatus.setText("拉取失败: " + e.getMessage()
+                            + " (点上方按钮重试)");
+                });
             }
         }, "yamabiko-releases").start();
     }
@@ -5254,10 +5387,11 @@ i.putExtra("integrated", tsu);
     // gh-proxy -> ghproxy; 集成模式无 SOCKS 线路)
     // 下载到 tmp; after 做校验/安装, 失败则换下一条线路重试。
     // 返回成功的线路名, 全失败抛聚合错误。
-    private String downloadViaRoutes(String url, File tmp, RouteAction after)
+    private String downloadViaRoutes(String url, File tmp, RouteAction after,
+                                     int sessionPort)
             throws Exception {
         StringBuilder errors = new StringBuilder();
-        for (Route r : routesFor(url)) {
+        for (Route r : routesFor(url, sessionPort)) {
             try {
                 HttpURLConnection c = openRoute(r, 10000, 60000, false);
                 try (InputStream in = new BufferedInputStream(
@@ -5293,11 +5427,11 @@ i.putExtra("integrated", tsu);
         status.setText("下载" + coreKindLabel(kind) + "核心 " + destName + " 中…");
         new Thread(() -> {
             File tmp = new File(coresDir(), kind + ".dl.tmp");
-            try {
+            try (UpdateSession sess = acquireUpdateSocks()) {
                 String via = downloadViaRoutes(url, tmp, () -> {
                     verifyAssetDigest(tmp, expectedDigest);
                     installCoreFile(tmp, kind, destName);
-                });
+                }, sess.port);
                 String hash = recordCoreHash(kind, destName);
                 runOnUiThread(() -> {
                     if (selectAfter) selectCore(kind, destName);
@@ -5459,7 +5593,7 @@ i.putExtra("integrated", tsu);
         final long[] minSizes = {1024 * 1024, 500 * 1024};
         new Thread(() -> {
             File[] tmps = new File[names.length];
-            try {
+            try (UpdateSession sess = acquireUpdateSocks()) {
                 for (int i = 0; i < names.length; i++) {
                     final String name = names[i];
                     final long minSize = minSizes[i];
@@ -5468,7 +5602,8 @@ i.putExtra("integrated", tsu);
                     tmps[i] = new File(getFilesDir(), name + ".dl.tmp");
                     final File tmp = tmps[i];
                     String via = downloadViaRoutes(base + name, tmp,
-                            () -> validateGeodata(tmp, name, minSize));
+                            () -> validateGeodata(tmp, name, minSize),
+                            sess.port);
                     LogBus.add("geodata " + name + " 已下载 (" + tmp.length()
                             + " 字节) via " + via);
                 }
