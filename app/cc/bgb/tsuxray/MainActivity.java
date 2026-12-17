@@ -1497,14 +1497,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        // 从「允许安装未知应用」设置回来后, 续上刚才下好的更新包安装。
-        String pending = prefs.getString("pendingInstallApk", "");
-        if (!pending.isEmpty() && Build.VERSION.SDK_INT >= 26
-                && getPackageManager().canRequestPackageInstalls()) {
-            prefs.edit().remove("pendingInstallApk").apply();
-            File f = new File(pending);
-            if (f.isFile()) launchInstaller(f);
-        }
         activityResumed = true;
         refreshHome();
         statusHandler.removeCallbacks(tickRunnable);
@@ -3285,8 +3277,7 @@ public class MainActivity extends Activity {
     // ---------- App 本身更新 (bigcow666/tsuxray releases) ----------
 
     private static class AppRelease {
-        String tag, body, htmlUrl, apkUrl, apkName;
-        long apkSize;
+        String tag, body, htmlUrl, apkUrl;
     }
 
     private String currentVersionName() {
@@ -3349,8 +3340,6 @@ public class MainActivity extends Activity {
                     if (r.apkUrl == null
                             || name.toLowerCase().contains("arm64")) {
                         r.apkUrl = a.optString("browser_download_url", "");
-                        r.apkName = name;
-                        r.apkSize = a.optLong("size", 0);
                         if (name.toLowerCase().contains("arm64")) break;
                     }
                 }
@@ -3387,122 +3376,22 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("TsuXray 有新版本")
                 .setMessage(msg)
-                .setPositiveButton("下载更新", (d, w) -> downloadAppUpdate(r))
+                .setPositiveButton("浏览器下载", (d, w) -> openBrowserDownload(r))
                 .setNegativeButton("稍后", null)
                 .setNeutralButton("不再提示此版本", (d, w) ->
                         prefs.edit().putString("appUpdateSkipped", r.tag).apply())
                 .show();
     }
 
-    private void openReleasePage(AppRelease r) {
+    // 更新包交给浏览器下载, App 内不下载、不拉安装器、不需要安装未知应用权限。
+    private void openBrowserDownload(AppRelease r) {
+        String url = (r.apkUrl != null && !r.apkUrl.isEmpty())
+                ? r.apkUrl : r.htmlUrl;
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(r.htmlUrl)));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Exception e) {
-            toast("打不开发布页: " + r.htmlUrl);
-        }
-    }
-
-    private void downloadAppUpdate(AppRelease r) {
-        if (r.apkUrl == null || r.apkUrl.isEmpty()) {
-            toast("发布里没有 APK 资产, 打开发布页手动下");
-            openReleasePage(r);
-            return;
-        }
-        TextView prog = text("准备下载 " + r.apkName + "…", 14, TXT, false);
-        prog.setPadding(dp(20), dp(16), dp(20), dp(16));
-        AlertDialog dlg = new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("下载更新 " + r.tag)
-                .setView(prog)
-                .setCancelable(false)
-                .create();
-        dlg.show();
-        new Thread(() -> {
-            StringBuilder errors = new StringBuilder();
-            for (Route route : routesFor(r.apkUrl)) {
-                try {
-                    HttpURLConnection c = openRoute(route, 10000, 60000, false);
-                    long total = c.getContentLengthLong();
-                    if (total <= 0) total = r.apkSize;
-                    File dir = new File(getCacheDir(), "updates");
-                    dir.mkdirs();
-                    File out = new File(dir, sanitizeName(r.apkName));
-                    long done = 0;
-                    long lastUi = 0;
-                    try (InputStream in = new BufferedInputStream(
-                            c.getInputStream());
-                         FileOutputStream fos = new FileOutputStream(out)) {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = in.read(buf)) > 0) {
-                            fos.write(buf, 0, n);
-                            done += n;
-                            long now = System.currentTimeMillis();
-                            if (now - lastUi > 300) {
-                                lastUi = now;
-                                final long d = done, t = total;
-                                runOnUiThread(() -> prog.setText(
-                                        "经" + route.name + "下载中 "
-                                        + (d / 1048576) + " MB"
-                                        + (t > 0 ? " / " + (t / 1048576)
-                                                + " MB (" + (d * 100 / t)
-                                                + "%)" : "")));
-                            }
-                        }
-                    }
-                    if (out.length() < 1024 * 1024) {
-                        throw new Exception("下载文件太小, 疑似损坏");
-                    }
-                    runOnUiThread(() -> {
-                        dlg.dismiss();
-                        installDownloadedApk(out, r);
-                    });
-                    return;
-                } catch (Exception e) {
-                    if (errors.length() > 0) errors.append("; ");
-                    errors.append(route.name).append(" ").append(errText(e));
-                }
-            }
-            final String msg = errors.toString();
-            runOnUiThread(() -> {
-                dlg.dismiss();
-                toast("下载失败, 打开发布页手动下");
-                LogBus.add("App 更新下载失败: " + msg);
-                openReleasePage(r);
-            });
-        }, "app-update-download").start();
-    }
-
-    private void installDownloadedApk(File apk, AppRelease r) {
-        if (Build.VERSION.SDK_INT >= 26
-                && !getPackageManager().canRequestPackageInstalls()) {
-            // 没给「安装未知应用」权限: 先去设置授权, 回来 onResume 续装。
-            prefs.edit().putString("pendingInstallApk",
-                    apk.getAbsolutePath()).apply();
-            toast("请允许 TsuXray 安装未知应用, 返回后自动继续");
-            try {
-                Intent i = new Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
-            } catch (Exception e) {
-                openReleasePage(r);
-            }
-            return;
-        }
-        launchInstaller(apk);
-    }
-
-    private void launchInstaller(File apk) {
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(UpdateFileProvider.uriFor(apk),
-                    "application/vnd.android.package-archive");
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception e) {
-            toast("拉起安装器失败: " + errText(e));
-            LogBus.add("拉起安装器失败: " + errText(e));
+            toast("打不开浏览器: " + url);
+            LogBus.add("浏览器下载打开失败: " + errText(e));
         }
     }
 
