@@ -1629,21 +1629,25 @@ public class CoreService extends Service {
 
     // ---------- TUN 子进程 ----------
 
-    // 集成配置 android.direct-domains 指向此文件: 同步确保
-    // GeositeCn 已从 geosite.dat 生成 (开机自启不经 MainActivity
-    // 也能起; 已新鲜时只 stat)。生成失败仍无文件时建空文件兜底,
-    // 核心至少能起 (split 无直连域名, 看日志)。
-    private void ensureDirectDomainsFile() {
+    // 集成配置 android.smart-domains 指向此文件 (智能 DNS 开时):
+    // 同步确保 GeositeCn 已从 geosite.dat 生成 (开机自启不经
+    // MainActivity 也能起; 已新鲜时只 stat)。生成失败仍无文件时
+    // 建空文件兜底, 核心至少能起 (智能 DNS 无表, 看日志)。
+    private void ensureSmartDomainsFile() {
+        if (!getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("smartDns", true)) {
+            return;
+        }
         try {
             File f = GeositeCn.ensure(this);
             if (!f.exists()) {
                 try (FileOutputStream out = new FileOutputStream(f)) {
                     // 空文件兜底
                 }
-                LogBus.add("警告: direct-domains.txt 生成失败, 用空文件兜底");
+                LogBus.add("警告: smart-domains.txt 生成失败, 用空文件兜底");
             }
         } catch (Exception e) {
-            LogBus.add("direct-domains.txt 确保失败: " + e);
+            LogBus.add("smart-domains.txt 确保失败: " + e);
         }
     }
 
@@ -1668,7 +1672,7 @@ public class CoreService extends Service {
         tunLastHeartbeat = System.currentTimeMillis();
         tunIntentionalKill = false;
         if (s.integrated) {
-            ensureDirectDomainsFile();
+            ensureSmartDomainsFile();
             s.coreStartedAt = System.currentTimeMillis();
         }
         Intent ti = new Intent(this, TunService.class);

@@ -19,9 +19,10 @@ import java.util.Locale;
 import java.util.TreeSet;
 
 /**
- * 从 geosite.dat 抽 cn 条目, 生成 yamabiko 集成模式用的直连域名
- * 后缀文件 direct-domains.txt (每行一个域名后缀, 去重排序)。
- * Go 核心配置键 android.direct-domains 指向该文件路径。
+ * 从 geosite.dat 抽 cn 条目, 生成 yamabiko 集成模式智能 DNS 用的国内域名
+ * 后缀文件 smart-domains.txt (每行一个域名后缀, 去重排序)。
+ * Go 核心配置键 android.smart-domains 指向该文件路径;
+ * 手动规则优先于它, 答案按 IP 校验学习 (中国 IP 直连、其余隧道)。
  *
  * geosite.dat 是 v2ray GeoSiteList protobuf:
  *   GeoSiteList { repeated GeoSite entry = 1 }
@@ -32,7 +33,7 @@ import java.util.TreeSet;
  * (带 @ads 等属性的域名也包含, 属性只在 geosite:cn@ads 时才过滤)。
  *
  * 后缀文件没有精确匹配标记: domain 型原样写入; full 型也写入
- * (该主机本身直连, 代价是其子域名也直连, 这批主机多为 NTP/API
+ * (该主机本身智能解析, 代价是其子域名也智能, 这批主机多为 NTP/API
  * 入口, 子域名同属一家服务, 可接受; 不写则整条丢失)。
  * plain/regex 型无法用后缀表达, 跳过并计数记日志。
  *
@@ -40,7 +41,7 @@ import java.util.TreeSet;
  * 少也视为文件损坏拒绝覆盖。
  */
 public final class GeositeCn {
-    public static final String OUTPUT_NAME = "direct-domains.txt";
+    public static final String OUTPUT_NAME = "smart-domains.txt";
     private static final String GEOSITE_NAME = "geosite.dat";
     // Loyalsoldier 的 CN 条目有六千多条; 远低于此说明文件截断/损坏。
     private static final int MIN_DOMAINS = 100;
@@ -166,7 +167,7 @@ public final class GeositeCn {
     }
 
     /**
-     * 解析 geosite 并原子写入 dir/direct-domains.txt。
+     * 解析 geosite 并原子写入 dir/smart-domains.txt。
      * 条数过少或解析出错时抛 IOException 且不动旧文件。
      * 调用方负责关闭 in。
      */

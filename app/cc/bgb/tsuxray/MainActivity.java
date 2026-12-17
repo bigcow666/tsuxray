@@ -38,6 +38,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.inputmethod.InputMethodManager;
 import android.view.View;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -78,7 +79,10 @@ import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.Locale;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -152,10 +156,12 @@ public class MainActivity extends Activity {
                 : android.R.style.Theme_Material_Light_Dialog_Alert;
     }
     private static final String[] RULE_MODES = {"国内直连", "全局代理", "全局直连"};
-    // IPv6 三档: 0 自动 (隧道节点禁走代理的 IPv6, 普通节点放行)
+    // IPv6 三档: 0 自动 (全部禁走代理的 IPv6 逼回 IPv4, 对齐
+    // v2rayNG 默认关 IPv6; 普通节点放行时 TG 等硬编码 IPv6 DC
+    // 经代理拨 IPv6 易卡住预加载/自动播)
     // 1 禁止 (全部公网 IPv6 拒绝, 逼回 IPv4) 2 允许 (不拦截)
     private static final String[] IPV6_MODES =
-            {"自动 (隧道节点禁, 普通节点放行)", "禁止 (全部逼回 IPv4)", "允许"};
+            {"自动 (逼回 IPv4)", "禁止 (全部逼回 IPv4)", "允许"};
     private static final String[] APP_MODES = {"全部应用", "白名单只代理选中", "绕过选中"};
     private static final String[] LOG_LEVELS = {"info", "warning", "error"};
     // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
@@ -212,7 +218,7 @@ public class MainActivity extends Activity {
     private JSONArray nodes = new JSONArray();
     private int nodeSel = 0;
 
-    private final View[] pages = new View[7]; // home, nodes, log, settings, apps, xray cores, yamabiko cores
+    private final View[] pages = new View[8]; // home, nodes, log, settings, apps, xray cores, yamabiko cores, backup
     private final Button[] tabBtns = new Button[4];
     private int curTab = 0;
     private boolean backCallbackActive = false; // API 33+ 预测性返回回调已注册
@@ -235,7 +241,8 @@ public class MainActivity extends Activity {
     private TextView logView;
     private ScrollView logScroll;
     // settings
-    private EditText dnsDirectInput, dnsProxyInput, portInput, fecTargetInput;
+    private EditText dnsDirectInput, dnsProxyInput, portInput, fecTargetInput, manualRulesInput;
+    private Button manualRulesSaveBtn;
     private TextView xrayEntrySub, yamaEntrySub;
     private LinearLayout xrayCoreList, yamaCoreList;
     private TextView xrayCoreStatus, yamaCoreStatus;
@@ -249,10 +256,14 @@ public class MainActivity extends Activity {
     private volatile int yamaFetchGen = 0;
     private volatile boolean yamaFetching = false;
     private Switch tunSwitch;
+    private Switch smartDnsSwitch;
     private Switch bootSwitch;
     private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner;
     private TextView appEntrySummary, versionView, updateView, geodataView;
     private Button geodataBtn;
+    private EditText webdavUrlInput, webdavUserInput, webdavPassInput;
+    private TextView backupStatus;
+    private volatile boolean backupBusy = false;
     private boolean geodataUpdating = false;
     // apps page
     private ListView appListView;
@@ -378,6 +389,7 @@ public class MainActivity extends Activity {
         pages[4] = buildAppsPage();
         pages[5] = buildXrayCorePage();
         pages[6] = buildYamabikoCorePage();
+        pages[7] = buildBackupPage();
         for (View p : pages) container.addView(p);
         root.addView(container);
 
@@ -431,7 +443,10 @@ public class MainActivity extends Activity {
         LogBus.setListener(line -> {
             if (!activityResumed) return;
             runOnUiThread(() -> {
-                if (activityResumed) appendLog(line);
+                // 日志页不可见时不 append/滚动: 每条日志都触发
+                // 整窗 relayout, 会打断设置页输入/粘贴。回日志页
+                // showTab 时 rebuildLogView 全量补上, 不丢行。
+                if (activityResumed && curTab == 2) appendLog(line);
             });
         });
 
@@ -441,7 +456,7 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
         maybeAutoCheckAppUpdate();
-        // 集成模式直连域名规则: 首次启动后台生成 direct-domains.txt,
+        // 智能 DNS: 首次启动后台生成 smart-domains.txt (geosite:cn),
         // 已有且不旧于 geosite.dat 时不重复生成。
         GeositeCn.ensureAsync(this);
         maybeAutoUpdateGeodata();
@@ -453,7 +468,7 @@ public class MainActivity extends Activity {
         out.putInt("tab", curTab);
     }
 
-    // 系统返回: 子页 (4 分应用/5 Xray 核心/6 隧道核心) 回设置,
+    // 系统返回: 子页 (4 分应用/5 Xray 核心/6 隧道核心/7 备份) 回设置,
     // 主标签页回主页, 主页不拦截走系统默认。弹窗由其自身窗口先处理。
     private boolean handleBack() {
         if (curTab >= 4) {
@@ -832,6 +847,37 @@ public class MainActivity extends Activity {
         ruleCard.addView(label("IPv6"));
         ipv6Spinner = spinner(IPV6_MODES, prefs.getInt("ipv6Mode", 0));
         ruleCard.addView(ipv6Spinner);
+        smartDnsSwitch = switchRow(ruleCard,
+                "智能 DNS (tsubasa 国内直连模式: 国内域名国内解析、未知域名隧道探针分类; 手动规则优先)",
+                prefs.getBoolean("smartDns", true));
+        ruleCard.addView(label("手动分流规则 (每行一条, 双核心生效, 优先于规则模式/智能 DNS)"));
+        manualRulesInput = input(prefs.getString("manualRules", ""),
+                "direct example.com\nproxy google.com\nblock ads.example.com\ndirect 203.0.113.0/24");
+        manualRulesInput.setSingleLine(false);
+        manualRulesInput.setMinLines(3);
+        manualRulesInput.setGravity(Gravity.TOP | Gravity.START);
+        manualRulesInput.setTextSize(13);
+        ruleCard.addView(manualRulesInput);
+        // 规则只点保存按钮才落盘生效: 不自动保存, 粘贴/编辑中途
+        // 失焦不触发保存/重启弹窗打断复制粘贴。
+        manualRulesSaveBtn = smallButton("保存规则");
+        manualRulesSaveBtn.setOnClickListener(v -> saveManualRules());
+        ruleCard.addView(manualRulesSaveBtn);
+        manualRulesInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                refreshManualRulesSaveBtn();
+            }
+        });
+        refreshManualRulesSaveBtn();
+        TextView manualNote = text("改完点「保存规则」才生效, 未保存不自动存。"
+                + "格式: direct/proxy/block + 域名(含子域)或 IP/CIDR, "
+                + "也认直连/代理/拦截与官方 suffix,域名,direct / cidr,网段,block 写法; "
+                + "# 开头是注释。域名规则靠 DNS 学习地址, DoH/DoT 解析的域名只能按 IP 规则命中。",
+                12, SUB, false);
+        manualNote.setPadding(0, dp(2), 0, 0);
+        ruleCard.addView(manualNote);
         Button appEntry = new Button(this);
         appEntry.setTextColor(TXT);
         appEntry.setBackground(rounded(FIELD, dp(16)));
@@ -930,6 +976,15 @@ public class MainActivity extends Activity {
             }
         });
         verCard.addView(ghBtn);
+
+        // 备份放二级页防误触: 设置页只留入口行, 导出/恢复/WebDAV
+        // 全在子页 (tab 7), 恢复覆盖配置不会在设置页滚动时误点。
+        LinearLayout backupEntryCard = card(page, "备份与恢复");
+        TextView backupEntrySub = coreEntryRow(backupEntryCard, "备份与恢复", v -> {
+            saveSettingsQuiet();
+            showTab(7);
+        });
+        backupEntrySub.setText("本地文件 / WebDAV 导出与恢复");
         refreshVersions();
         refreshAppEntry();
         attachSettingsListeners();
@@ -937,6 +992,74 @@ public class MainActivity extends Activity {
     }
 
     private Button appEntryBtn;
+
+    // 备份二级页 (tab 7): 从设置页入口进, 返回回设置。
+    private View buildBackupPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(16), dp(16), dp(16));
+        page.setBackgroundColor(BG);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        Button back = smallButton("‹ 返回");
+        back.setOnClickListener(v -> showTab(3));
+        head.addView(back);
+        TextView t = text("备份与恢复", 20, TXT, true);
+        t.setPadding(dp(10), 0, 0, 0);
+        head.addView(t);
+        head.setPadding(0, 0, 0, dp(10));
+        page.addView(head);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout backupCard = card(inner, "备份与恢复");
+        TextView backupNote = text("备份含全部节点、订阅、规则与设置 (不含已下载核心/geodata), "
+                + "文件里有节点密码, 别外发。恢复会覆盖当前配置。",
+                12, SUB, false);
+        backupCard.addView(backupNote);
+        LinearLayout localRow = new LinearLayout(this);
+        localRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button exportBtn = smallButton("导出到本地文件");
+        exportBtn.setOnClickListener(v -> exportBackupLocal());
+        localRow.addView(exportBtn);
+        Button importBtn = smallButton("从本地文件恢复");
+        importBtn.setOnClickListener(v -> importBackupLocal());
+        localRow.addView(importBtn);
+        backupCard.addView(localRow);
+        backupCard.addView(label("WebDAV 地址 (目录或 .json 文件地址)"));
+        webdavUrlInput = input(prefs.getString("webdavUrl", ""),
+                "https://example.com/dav/tsuxray/");
+        backupCard.addView(webdavUrlInput);
+        backupCard.addView(label("WebDAV 用户名"));
+        webdavUserInput = input(prefs.getString("webdavUser", ""), "用户名");
+        backupCard.addView(webdavUserInput);
+        backupCard.addView(label("WebDAV 密码"));
+        webdavPassInput = input(prefs.getString("webdavPass", ""), "密码");
+        webdavPassInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        backupCard.addView(webdavPassInput);
+        LinearLayout davRow = new LinearLayout(this);
+        davRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button davUpBtn = smallButton("上传备份到 WebDAV");
+        davUpBtn.setOnClickListener(v -> webdavBackup(true));
+        davRow.addView(davUpBtn);
+        Button davDownBtn = smallButton("从 WebDAV 恢复");
+        davDownBtn.setOnClickListener(v -> webdavBackup(false));
+        davRow.addView(davDownBtn);
+        backupCard.addView(davRow);
+        backupStatus = text("", 12, SUB, false);
+        backupStatus.setPadding(0, dp(4), 0, 0);
+        backupCard.addView(backupStatus);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(inner);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(sv);
+        page.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return page;
+    }
 
     private View buildAppsPage() {
         LinearLayout page = new LinearLayout(this);
@@ -1225,7 +1348,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshAppEntry() {
-        if (appEntryBtn == null) return;
+        if (appEntryBtn == null || settingsEditing()) return;
         int mode = prefs.getInt("appMode", 0);
         appEntryBtn.setText("分应用代理: " + APP_MODES[mode]
                 + (mode == 0 ? "" : " (" + checkedPkgs.size() + " 个)") + "  ›");
@@ -1876,6 +1999,19 @@ public class MainActivity extends Activity {
 
     private void showTab(int idx) {
         boolean changed = curTab != idx;
+        if (changed && (curTab == 3 || curTab == 7) && idx != curTab) {
+            // 离开设置页先失焦关键盘 (触发失焦保存/补重启),
+            // 未保存的手动规则文本留在输入框里不丢。
+            View f = getCurrentFocus();
+            if (f instanceof EditText) {
+                f.clearFocus();
+                InputMethodManager imm = (InputMethodManager)
+                        getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+                }
+            }
+        }
         curTab = idx;
         if (toggleBar != null) {
             toggleBar.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
@@ -1898,12 +2034,19 @@ public class MainActivity extends Activity {
         }
         if (idx == 0) refreshHome();
         if (idx == 1) rebuildNodeList();
+        if (idx == 2) rebuildLogView();
+        if (idx == 3) {
+            // 编辑期间暂停的设置页小字刷新, 进页时补上。
+            refreshAppEntry();
+            refreshVersions();
+            refreshGeodataStatus();
+        }
     }
 
     // 多路径轨道渲染: pathsJson 为 control paths 数组原文, 空/无数据整卡隐藏。
     // 只在 UI 线程调用; 内容没变不重建行, 避免每秒 tick 抖动。
     private void renderPaths(String pathsJson) {
-        if (pathsCard == null) return;
+        if (pathsCard == null || curTab != 0) return;
         String json = pathsJson == null ? "" : pathsJson;
         if (json.equals(lastPathsJson)) return;
         lastPathsJson = json;
@@ -2003,7 +2146,9 @@ public class MainActivity extends Activity {
     }
 
     private void refreshHome() {
-        if (homeState == null) return;
+        // 主页不可见时不刷控件: 每秒 tick 的 setText 会触发整窗
+        // relayout, 打断设置页输入。回主页 showTab 时刷新。
+        if (homeState == null || curTab != 0) return;
         boolean running = CoreService.running;
         homeState.setText(running ? "● 已连接" : "○ 未连接");
         homeState.setTextColor(running ? GOOD : SUB);
@@ -2271,16 +2416,20 @@ public class MainActivity extends Activity {
             renderPaths("");
             cachedRtt = "--";
             clearLossWindow();
-            speedView.setText(speed);
-            lossView.setText("--");
-            recoveredView.setText("--");
-            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
-            rttView.setText(sel == null ? "--" : delayText(sel, false));
-            if (rttLabel != null) rttLabel.setText("延迟");
+            if (curTab == 0) {
+                speedView.setText(speed);
+                lossView.setText("--");
+                recoveredView.setText("--");
+                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+                rttView.setText(sel == null ? "--" : delayText(sel, false));
+                if (rttLabel != null) rttLabel.setText("延迟");
+            }
             return;
         }
-        if (rttLabel != null) rttLabel.setText("延迟");
-        speedView.setText(speed);
+        if (curTab == 0) {
+            if (rttLabel != null) rttLabel.setText("延迟");
+            speedView.setText(speed);
+        }
         // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计
         // 再轮询, 防新旧计数差分混算 (新 delivered 快速超过旧
         // 样本时计数回退检测抓不到, 窗口会串会话)。
@@ -2294,22 +2443,26 @@ public class MainActivity extends Activity {
         if (restartInProgress || CoreService.switchInProgress) {
             // 切换中旧 control 已死/新 control 未起: 显示 --,
             // 不轮询旧会话、不把旧样本塞回窗口。
-            lossView.setText("--");
-            recoveredView.setText("--");
-            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+            if (curTab == 0) {
+                lossView.setText("--");
+                recoveredView.setText("--");
+                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+                rttView.setText(cachedRtt);
+            }
             renderPaths("");
-            rttView.setText(cachedRtt);
             return;
         }
         // tsubasa 恒集成 TUN 无 SOCKS 监听, 延迟只靠 control,
         // TUN 开关关也不启动 SOCKS 延迟探针。
         // control 每 3 秒查一次; 未到时间只刷新速度, 丢包/延迟显示缓存。
         if (now - lastControlPollAt < 3000) {
-            lossView.setText(cachedLoss);
-            recoveredView.setText(cachedRecovered);
-            if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+            if (curTab == 0) {
+                lossView.setText(cachedLoss);
+                recoveredView.setText(cachedRecovered);
+                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
+                rttView.setText(cachedRtt);
+            }
             renderPaths(cachedPathsJson);
-            rttView.setText(cachedRtt);
             return;
         }
         lastControlPollAt = now;
@@ -2452,6 +2605,7 @@ public class MainActivity extends Activity {
             cachedRtt = rtt;
             final String pathsJsonF = pathsJson;
             runOnUiThread(() -> {
+                if (curTab != 0) return;
                 lossView.setText(lossF);
                 recoveredView.setText(recoveredF);
                 if (homeLossNote != null) homeLossNote.setText(lossNoteF);
@@ -2646,6 +2800,8 @@ public class MainActivity extends Activity {
                     + prefs.getInt("ipv6Mode", 0) + "|"
                     + prefs.getInt("heartbeatMode", 0) + "|"
                     + fecTargetText() + "|"
+                    + prefs.getBoolean("smartDns", true) + "|"
+                    + prefs.getString("manualRules", "") + "|"
                     + prefs.getInt("appMode", 0);
         }
         return prefs.getString("dnsDirect", DEFAULT_DNS_DIRECT) + "|"
@@ -2656,6 +2812,7 @@ public class MainActivity extends Activity {
                 + prefs.getInt("ipv6Mode", 0) + "|"
                 + prefs.getInt("logLevel", 0) + "|"
                 + prefs.getInt("heartbeatMode", 0) + "|"
+                + prefs.getString("manualRules", "") + "|"
                 + prefs.getInt("appMode", 0);
     }
 
@@ -2670,7 +2827,7 @@ public class MainActivity extends Activity {
         if (heartbeatSpinner != null) {
             heartbeatSpinner.setOnItemSelectedListener(spinnerListener);
         }
-        for (Switch sw : new Switch[]{tunSwitch}) {
+        for (Switch sw : new Switch[]{tunSwitch, smartDnsSwitch}) {
             sw.setOnCheckedChangeListener((b, checked) -> saveSettings());
         }
         if (bootSwitch != null) {
@@ -2680,7 +2837,10 @@ public class MainActivity extends Activity {
         }
         // DNS/端口在输入框失焦时保存并自动重启, 避免逐字输入反复重启。
         View.OnFocusChangeListener focusListener = (v, hasFocus) -> {
-            if (!hasFocus) saveSettings();
+            if (!hasFocus) {
+                saveSettings();
+                flushPendingSettingsRestart();
+            }
         };
         dnsDirectInput.setOnFocusChangeListener(focusListener);
         dnsProxyInput.setOnFocusChangeListener(focusListener);
@@ -2688,10 +2848,111 @@ public class MainActivity extends Activity {
         if (fecTargetInput != null) {
             fecTargetInput.setOnFocusChangeListener(focusListener);
         }
+        // 手动规则不挂失焦自动保存: 只点「保存规则」才存,
+        // 免得复制粘贴中途失焦触发保存/重启弹窗。失焦只补
+        // 编辑期间被推迟的其它设置自动重启。
+        if (manualRulesInput != null) {
+            manualRulesInput.setOnFocusChangeListener((v, hasFocus) -> {
+                if (!hasFocus) flushPendingSettingsRestart();
+            });
+        }
+    }
+
+    private void refreshManualRulesSaveBtn() {
+        if (manualRulesSaveBtn == null || manualRulesInput == null) return;
+        boolean dirty = !manualRulesInput.getText().toString().trim()
+                .equals(prefs.getString("manualRules", "").trim());
+        manualRulesSaveBtn.setText(dirty ? "保存规则 (未保存)" : "保存规则");
+    }
+
+    private void saveManualRules() {
+        if (manualRulesInput == null) return;
+        String text = manualRulesInput.getText().toString().trim();
+        java.util.List<ManualRule> rules;
+        try {
+            rules = parseManualRules(text);
+        } catch (Exception e) {
+            toast("手动分流规则不对: " + e.getMessage());
+            LogBus.add("手动分流规则不对: " + e.getMessage());
+            return;
+        }
+        String before = settingsSignature();
+        boolean changed = !text.equals(
+                prefs.getString("manualRules", "").trim());
+        prefs.edit().putString("manualRules", text).apply();
+        refreshManualRulesSaveBtn();
+        // 保存后关输入法并失焦, 免得键盘挡着看保存结果/重启状态。
+        manualRulesInput.clearFocus();
+        InputMethodManager imm = (InputMethodManager)
+                getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(manualRulesInput.getWindowToken(), 0);
+        }
+        if (!changed) {
+            toast("规则未改动");
+            return;
+        }
+        restartQueued = false;
+        LogBus.add("手动分流规则已保存 " + rules.size() + " 条");
+        toast("规则已保存 " + rules.size() + " 条");
+        if (!before.equals(settingsSignature())) {
+            scheduleAutoRestart("手动分流规则");
+        }
+    }
+
+    // 设置页有输入框聚焦 (打字/粘贴中): 定时刷新、日志 append、
+    // 其它控件 setText 都会触发整窗 relayout, 滚动位置/粘贴菜单
+    // 被打断。编辑期间一律暂停这类 UI 刷新, 失焦/切页再补。
+    private boolean settingsEditing() {
+        if (curTab != 3 && curTab != 7) return false;
+        View f = getCurrentFocus();
+        return f instanceof EditText;
+    }
+
+    private void flushPendingSettingsRestart() {
+        if (restartQueued && !settingsEditing() && CoreService.running
+                && !restartInProgress) {
+            restartQueued = false;
+            scheduleAutoRestart("设置变更");
+        }
     }
 
     private void saveSettings() {
         if (dnsDirectInput == null) return;
+        // spinner 在 relayout 时也会回调 onItemSelected, 无变化
+        // 直接返回: 不整表写 prefs、不刷控件、不触发重启,
+        // 免得几秒一次的假保存打断输入。
+        if (dnsDirectInput.getText().toString().trim()
+                    .equals(prefs.getString("dnsDirect", DEFAULT_DNS_DIRECT))
+                && dnsProxyInput.getText().toString().trim()
+                    .equals(prefs.getString("dnsProxy",
+                            "https://1.1.1.1/dns-query"))
+                && portInput.getText().toString().trim()
+                    .equals(prefs.getString("port", "1080"))
+                && tunSwitch.isChecked() == prefs.getBoolean("tun", true)
+                && ruleSpinner.getSelectedItemPosition()
+                    == prefs.getInt("ruleMode", 0)
+                && (ipv6Spinner == null
+                    || ipv6Spinner.getSelectedItemPosition()
+                        == prefs.getInt("ipv6Mode", 0))
+                && (logSpinner == null
+                    || logSpinner.getSelectedItemPosition()
+                        == prefs.getInt("logLevel", 0))
+                && (heartbeatSpinner == null
+                    || heartbeatSpinner.getSelectedItemPosition()
+                        == prefs.getInt("heartbeatMode", 0))
+                && (appModeSpinner2 == null
+                    || appModeSpinner2.getSelectedItemPosition()
+                        == prefs.getInt("appMode", 0))
+                && (smartDnsSwitch == null
+                    || smartDnsSwitch.isChecked()
+                        == prefs.getBoolean("smartDns", true))
+                && (fecTargetInput == null
+                    || normalizeFecTarget(
+                            fecTargetInput.getText().toString())
+                        .equals(fecTargetText()))) {
+            return;
+        }
         String before = settingsSignature();
         prefs.edit()
                 .putString("dnsDirect", dnsDirectInput.getText().toString().trim())
@@ -2711,12 +2972,18 @@ public class MainActivity extends Activity {
                 .putInt("appMode", appModeSpinner2 == null
                         ? prefs.getInt("appMode", 0)
                         : appModeSpinner2.getSelectedItemPosition())
+                .putBoolean("smartDns", smartDnsSwitch == null
+                        ? prefs.getBoolean("smartDns", true)
+                        : smartDnsSwitch.isChecked())
+                // 手动规则不随其它设置自动保存, 只点保存按钮落盘,
+                // 免得编辑/粘贴中途被开关/失焦触发的保存带走。
+                .putString("manualRules", prefs.getString("manualRules", ""))
                 .putString("fecTarget", fecTargetInput == null
                         ? fecTargetText()
                         : normalizeFecTarget(
                                 fecTargetInput.getText().toString()))
                 .apply();
-        if (fecTargetInput != null
+        if (fecTargetInput != null && !settingsEditing()
                 && !fecTargetText().equals(
                         fecTargetInput.getText().toString().trim())) {
             fecTargetInput.setText(fecTargetText());
@@ -2735,6 +3002,11 @@ public class MainActivity extends Activity {
     // 运行中改配置自动重启生效; 未运行只保存。短时间多次改动合并成一次。
     private void scheduleAutoRestart(String reason) {
         if (suppressAutoRestart || !CoreService.running) return;
+        if (settingsEditing() && reason.contains("设置")) {
+            // 编辑中不重启打断输入, 失焦/切页时补上。
+            restartQueued = true;
+            return;
+        }
         resetStatsDisplay(); // 重启/切节点后统计不串旧会话
         LogBus.add("配置变更 (" + reason + "), 将自动重启生效");
         if (restartInProgress) {
@@ -2858,6 +3130,13 @@ public class MainActivity extends Activity {
             toast("节点密码为空");
             return false;
         }
+        try {
+            parseManualRules(prefs.getString("manualRules", ""));
+        } catch (Exception e) {
+            toast("手动分流规则不对: " + e.getMessage());
+            LogBus.add("手动分流规则不对: " + e.getMessage());
+            return false;
+        }
         int portNum;
         try {
             portNum = Integer.parseInt(portInput.getText().toString().trim());
@@ -2929,6 +3208,12 @@ public class MainActivity extends Activity {
                     + "), control=127.0.0.1:" + specControlPort
                     + ", MTU 1380, 更新走临时 SOCKS");
             int ipv6Mode = prefs.getInt("ipv6Mode", 0);
+            try {
+                LogBus.add("手动分流规则 " + parseManualRules(
+                        prefs.getString("manualRules", "")).size()
+                        + " 条 (优先于模式), 智能 DNS "
+                        + (prefs.getBoolean("smartDns", true) ? "开" : "关"));
+            } catch (Exception ignored) {}
             LogBus.add("IPv6: 集成配置 route.ipv6="
                     + (ipv6Mode == 2 ? "direct (允许, 绕隧道直连)"
                             : "block (自动/禁止, 隧道内拒绝逼回 IPv4)"));
@@ -2994,6 +3279,13 @@ i.putExtra("integrated", tsu);
                     : requestCode == 12 ? "gojni" : "yamabiko");
             return;
         }
+        if ((requestCode == 20 || requestCode == 21)
+                && resultCode == RESULT_OK && data != null
+                && data.getData() != null) {
+            if (requestCode == 20) writeBackupLocal(data.getData());
+            else readBackupLocal(data.getData());
+            return;
+        }
         if (requestCode == 2) {
             boolean restart = pendingVpnRestart;
             pendingVpnRestart = false;
@@ -3011,10 +3303,159 @@ i.putExtra("integrated", tsu);
         }
     }
 
+
+    // ---------- 手动分流规则 ----------
+    // 每行一条: direct/proxy/block + 域名(含子域)或 IP/CIDR, 也认
+    // 直连/代理/拦截、值在前、官方 suffix,域名,direct 与
+    // cidr,网段,block 写法。双核心同时写入: 集成核心写
+    // [android] rules 官方格式, Xray 写 routing rules, 手动优先于
+    // 规则模式与智能 DNS。
+    static final class ManualRule {
+        final String action; // direct | proxy | block
+        final boolean isIp;
+        final boolean v6;
+        final String value;  // 域名后缀, 或 IP/CIDR (单 IP 已补 /32 /128)
+        ManualRule(String action, boolean isIp, boolean v6, String value) {
+            this.action = action; this.isIp = isIp;
+            this.v6 = v6; this.value = value;
+        }
+        String goLine() {
+            return (isIp ? "cidr," : "suffix,") + value + "," + action;
+        }
+    }
+
+    private static String manualAction(String t) {
+        switch (t.toLowerCase(java.util.Locale.ROOT)) {
+            case "direct": case "直连": return "direct";
+            case "proxy": case "代理": return "proxy";
+            case "block": case "reject": case "拦截": case "拒绝": return "block";
+            default: return null;
+        }
+    }
+
+    static java.util.List<ManualRule> parseManualRules(String text) throws Exception {
+        java.util.List<ManualRule> out = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        if (text == null) return out;
+        String[] lines = text.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String action = null, value = null;
+            if (line.contains(",")) {
+                String[] parts = line.split(",", -1);
+                if (parts.length == 3) {
+                    String kind = parts[0].trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!kind.equals("suffix") && !kind.equals("domain")
+                            && !kind.equals("domain-suffix") && !kind.equals("cidr")
+                            && !kind.equals("ip") && !kind.equals("ip-cidr")
+                            && !kind.equals("keyword")) {
+                        throw new Exception("第 " + (i + 1) + " 行类型不对: " + line);
+                    }
+                    if (kind.equals("keyword")) {
+                        throw new Exception("第 " + (i + 1) + " 行 keyword 双核心口径不一致, 请改域名后缀");
+                    }
+                    value = parts[1].trim();
+                    action = manualAction(parts[2].trim());
+                } else if (parts.length == 2) {
+                    action = manualAction(parts[0].trim());
+                    value = parts[1].trim();
+                    if (action == null) {
+                        action = manualAction(parts[1].trim());
+                        value = parts[0].trim();
+                    }
+                }
+            } else {
+                String[] parts = line.split("\\s+");
+                if (parts.length == 2) {
+                    action = manualAction(parts[0]);
+                    value = parts[1];
+                    if (action == null) {
+                        action = manualAction(parts[1]);
+                        value = parts[0];
+                    }
+                }
+            }
+            if (action == null || value == null || value.isEmpty()) {
+                throw new Exception("第 " + (i + 1) + " 行格式不对: " + line
+                        + " (应为 direct/proxy/block + 域名或 IP/CIDR)");
+            }
+            ManualRule rule = manualRule(action, value, i + 1);
+            if (seen.add(rule.goLine())) out.add(rule);
+        }
+        return out;
+    }
+
+    private static ManualRule manualRule(String action, String value, int lineNo)
+            throws Exception {
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        if (v.startsWith("*.")) v = v.substring(2);
+        if (v.startsWith("+.")) v = v.substring(2);
+        while (v.startsWith(".")) v = v.substring(1);
+        while (v.endsWith(".")) v = v.substring(0, v.length() - 1);
+        boolean looksIp = v.contains(":") || v.matches("[0-9.]+(/[0-9]+)?");
+        if (looksIp) {
+            String addr = v;
+            int bits = -1;
+            int slash = v.indexOf('/');
+            if (slash >= 0) {
+                addr = v.substring(0, slash);
+                try {
+                    bits = Integer.parseInt(v.substring(slash + 1));
+                } catch (Exception e) {
+                    throw new Exception("第 " + lineNo + " 行 CIDR 不对: " + value);
+                }
+            }
+            boolean v6 = addr.contains(":");
+            if (!v6) {
+                // InetAddress 会把 999.1.1.1 当主机名解析, IPv4 先逐段验。
+                String[] octets = addr.split("\\.", -1);
+                boolean ok4 = octets.length == 4;
+                for (String o : octets) {
+                    try {
+                        int n = Integer.parseInt(o);
+                        if (o.isEmpty() || n < 0 || n > 255) ok4 = false;
+                    } catch (Exception e) { ok4 = false; }
+                }
+                if (!ok4) {
+                    throw new Exception("第 " + lineNo + " 行 IP 不对: " + value);
+                }
+            }
+            try {
+                java.net.InetAddress ia = java.net.InetAddress.getByName(addr);
+                if (v6 != (ia instanceof java.net.Inet6Address)) {
+                    throw new Exception("bad ip");
+                }
+                addr = ia.getHostAddress().toLowerCase(java.util.Locale.ROOT);
+            } catch (Exception e) {
+                throw new Exception("第 " + lineNo + " 行 IP 不对: " + value);
+            }
+            int max = v6 ? 128 : 32;
+            if (bits < 0) bits = max;
+            if (bits > max) {
+                throw new Exception("第 " + lineNo + " 行 CIDR 位数不对: " + value);
+            }
+            return new ManualRule(action, true, v6, addr + "/" + bits);
+        }
+        if (!v.matches("[a-z0-9_\u0080-\uffff-]+(\\.[a-z0-9_\u0080-\uffff-]+)*")
+                || v.length() > 253) {
+            throw new Exception("第 " + lineNo + " 行域名不对: " + value);
+        }
+        return new ManualRule(action, false, false, v);
+    }
+
+    private java.util.List<ManualRule> manualRules() {
+        try {
+            return parseManualRules(prefs.getString("manualRules", ""));
+        } catch (Exception e) {
+            return new java.util.ArrayList<>();
+        }
+    }
+
     // yamabiko/集成核心共用配置。集成模式 (tsubasa 恒集成): 去掉
     // socks-listen (TUN fd 直喂, 无 SOCKS 监听), control 初次启动
     // 9301 (切换时用备用端口避开旧栈, 主页按 runtimeControlPort
-    // 轮询), 加 android.mode 规则映射与 direct-domains 路径,
+    // 轮询), 加 android.mode 规则映射、手动规则与智能 DNS 表路径,
     // tun-mtu=1380 与 TunService establish MTU 对齐。其余节点
     // 参数 (paths=4/fec/obfs/cc/transport) 两模式一致。
     private void writeConfig(JSONObject node, String server, String password,
@@ -3057,14 +3498,32 @@ i.putExtra("integrated", tsu);
                         : "")
                 // conf 解析器不支持顶层点号键 (validName 无 '.'), 必须
                 // 写 [android] 段; 放最后避免后续根键被吞进该段。
-                + (integrated
-                        ? "\n[android]\nmode = \"" + androidMode + "\"\n"
-                                + "direct-domains = \""
-                                + tomlEscape(new File(getFilesDir(),
-                                        "direct-domains.txt")
-                                        .getAbsolutePath()) + "\"\n"
-                        : "");
+                + (integrated ? androidSection(androidMode) : "");
         writeFile(file, cfg);
+    }
+
+
+    // [android] 段: mode + 手动规则 (官方格式) + 智能 DNS 表路径
+    // (智能关时不写, 核心不加载)。
+    private String androidSection(String androidMode) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\n[android]\nmode = \"").append(androidMode).append("\"\n");
+        java.util.List<ManualRule> rules = manualRules();
+        if (!rules.isEmpty()) {
+            sb.append("rules = [");
+            for (int i = 0; i < rules.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append("\"").append(tomlEscape(rules.get(i).goLine())).append("\"");
+            }
+            sb.append("]\n");
+        }
+        if (prefs.getBoolean("smartDns", true)) {
+            sb.append("direct-domains = \"") // 旧键名兼容下载版旧核心 (它认识但忽略, 智能不生效也能起)
+                    .append(tomlEscape(new File(getFilesDir(),
+                            GeositeCn.OUTPUT_NAME).getAbsolutePath()))
+                    .append("\"\n");
+        }
+        return sb.toString();
     }
 
     private String dnsServerJson(String addr, String domains, String expect, String tag) {
@@ -3092,7 +3551,8 @@ i.putExtra("integrated", tsu);
     // Xray 路由规则拼装。顺序: DNS 劫持 -> 私有直连 (局域网 IPv6 不拒)
     // -> 规则模式 (国内直连/全局直连) -> [v4 改写: 域名 catch-all ->
     // v4rewrite, IPv6 字面 -> block] -> 默认 proxy (IPv4 字面)。
-    static String buildRules(int mode, int ipv6Mode, boolean tsubasa) {
+    static String buildRules(int mode, int ipv6Mode, boolean tsubasa,
+                             java.util.List<ManualRule> manual) {
         String blockV6 = ",{\"type\":\"field\",\"ip\":[\"::/0\"],"
                 + "\"outboundTag\":\"block\"}";
         StringBuilder rules = new StringBuilder();
@@ -3101,24 +3561,44 @@ i.putExtra("integrated", tsu);
         // v6loop 回第二入站 (routeOnly:false 目标改域名) 再 v4rewrite
         // 本地解析 IPv4 经 dialerProxy 交 proxy。IPv4 来源连接不解析、
         // 直达 proxy (最初行为), 避免所有国外域名都等 DoH 解析拖慢建连。
-        boolean rewrite = mode != 2 && (ipv6Mode == 1 || (ipv6Mode == 0 && tsubasa));
+        boolean rewrite = mode != 2 && ipv6Mode != 2;
         boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
+        rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},");
+        rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-proxy\"],\"outboundTag\":\"proxy\"},");
+        rules.append("{\"type\":\"field\",\"protocol\":[\"dns\"],\"outboundTag\":\"dns-out\"}");
+        // 手动规则优先于模式/智能 (DNS 自身流量除外, 上面已放行):
+        // 按用户顺序逐条写, 先写的先命中。代理域名在 IPv6 改写
+        // 场景走 v4rewrite 本地解析 IPv4 再交 proxy, 与 catch-all
+        // 同口径; 代理 IPv6 字面在改写/禁止场景拦截逼回 IPv4。
+        if (manual != null) {
+            for (ManualRule r : manual) {
+                String tag = r.action;
+                if ("proxy".equals(tag) && !r.isIp
+                        && (rewrite || ipv6Mode == 1)) {
+                    tag = "v4rewrite";
+                } else if ("proxy".equals(tag) && r.isIp && r.v6
+                        && (rewrite || ipv6Mode == 1)) {
+                    tag = "block";
+                }
+                rules.append(",{\"type\":\"field\",")
+                        .append(r.isIp ? "\"ip\":[" : "\"domain\":[")
+                        .append(JSONObject.quote(r.isIp ? r.value : "domain:" + r.value))
+                        .append("],\"outboundTag\":\"").append(tag).append("\"}");
+            }
+        }
         if (v6loop) {
-            rules.append("{\"type\":\"field\",\"inboundTag\":[\"v6-in\"],"
+            rules.append(",{\"type\":\"field\",\"inboundTag\":[\"v6-in\"],"
                     + "\"domain\":[\"regexp:.*\"],\"outboundTag\":\""
                     + (mode == 2 ? "direct" : "v4rewrite") + "\"},");
             rules.append("{\"type\":\"field\",\"inboundTag\":[\"v6-in\"],"
-                    + "\"ip\":[\"::/0\"],\"outboundTag\":\"block\"},");
+                    + "\"ip\":[\"::/0\"],\"outboundTag\":\"block\"}");
         }
-        rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},");
-        rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-proxy\"],\"outboundTag\":\"proxy\"},");
-        rules.append("{\"type\":\"field\",\"protocol\":[\"dns\"],\"outboundTag\":\"dns-out\"},");
-        rules.append("{\"type\":\"field\",\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}");
+        rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}");
         if (mode == 0) {
             rules.append(",{\"type\":\"field\",\"domain\":[\"geosite:cn\"],\"outboundTag\":\"direct\"}");
             rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:cn\"],\"outboundTag\":\"direct\"}");
         }
-        if (rewrite) {
+        if (rewrite && tsubasa) {
             // 国外 UDP443 (QUIC) 快速拒绝逼 TCP: QUIC 经 v4rewrite 后
             // UDP over SOCKS TCP 流进隧道 streams, 高丢包下 YouTube
             // 测速远低于 TCP; 国内直连已在上面命中, 不受影响。
@@ -3139,9 +3619,7 @@ i.putExtra("integrated", tsu);
     static String ipv6LogLine(int ipv6Mode, boolean tsubasa) {
         if (ipv6Mode == 1) return "IPv6: 禁止, 域名底层改写 IPv4, 字面 IPv6 拒绝";
         if (ipv6Mode == 2) return "IPv6: 允许, 不拦截";
-        return tsubasa
-                ? "IPv6: 自动, 隧道节点域名底层改写 IPv4 (国内直连不受影响)"
-                : "IPv6: 自动, 普通节点放行";
+        return "IPv6: 自动, 域名底层改写 IPv4, 字面 IPv6 拒绝 (对齐 v2rayNG 默认关 IPv6)";
     }
 
     private void writeXrayConfig(int socksPort, JSONObject node,
@@ -3154,8 +3632,8 @@ i.putExtra("integrated", tsu);
         if (dnsProxy.isEmpty()) dnsProxy = "https://1.1.1.1/dns-query";
         int ipv6Mode = ipv6Spinner == null ? prefs.getInt("ipv6Mode", 0)
                 : ipv6Spinner.getSelectedItemPosition();
-        String rules = buildRules(mode, ipv6Mode, tsubasa);
-        boolean rewrite = mode != 2 && (ipv6Mode == 1 || (ipv6Mode == 0 && tsubasa));
+        String rules = buildRules(mode, ipv6Mode, tsubasa, manualRules());
+        boolean rewrite = mode != 2 && ipv6Mode != 2;
         boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
         // 主入站 routeOnly:true 同时看域名与原始 IP, 只把 IPv6 来源送
         // 第二入站改写; 路由 IPIfNonMatch 不预解析域名 (IPOnDemand 会
@@ -3171,13 +3649,27 @@ i.putExtra("integrated", tsu);
         // serveStale 过期先用旧结果后台刷新; disableFallbackIfMatch 保住
         // 国内/国外分流, 未分类域名走 skipFallback:false 的回退条目。
         String dnsProxy2 = "https://8.8.8.8/dns-query";
+        // 手动域名 DNS 优先: direct 域名问直连 DNS, proxy/block
+        // 域名问代理 DNS; 其余 geosite 智能分拣兜底 (Xray 侧智能
+        // DNS 本就有, 这里只加手动优先)。
+        StringBuilder manualDirectDomains = new StringBuilder();
+        StringBuilder manualProxyDomains = new StringBuilder();
+        for (ManualRule r : manualRules()) {
+            if (r.isIp) continue;
+            StringBuilder dst = "direct".equals(r.action)
+                    ? manualDirectDomains : manualProxyDomains;
+            dst.append(",").append(JSONObject.quote("domain:" + r.value));
+        }
         StringBuilder dnsServers = new StringBuilder();
-        dnsServers.append(dnsServerJson(dnsDirect, "\"geosite:cn\"", "\"geoip:cn\"", "dns-direct"));
+        dnsServers.append(dnsServerJson(dnsDirect,
+                "\"geosite:cn\"" + manualDirectDomains, "\"geoip:cn\"", "dns-direct"));
         dnsServers.append(",").append(dnsServerJson(dnsProxy,
-                "\"geosite:geolocation-!cn\"", "\"geoip:!cn\"", "dns-proxy"));
+                "\"geosite:geolocation-!cn\"" + manualProxyDomains,
+                "\"geoip:!cn\"", "dns-proxy"));
         if (!dnsProxy.equals(dnsProxy2)) {
             dnsServers.append(",").append(dnsServerJson(dnsProxy2,
-                    "\"geosite:geolocation-!cn\"", "\"geoip:!cn\"", "dns-proxy"));
+                    "\"geosite:geolocation-!cn\"" + manualProxyDomains,
+                    "\"geoip:!cn\"", "dns-proxy"));
         }
         dnsServers.append(",").append(dnsServerJson(dnsProxy, null, null, "dns-proxy", false));
         if (!dnsProxy.equals(dnsProxy2)) {
@@ -3657,7 +4149,10 @@ i.putExtra("integrated", tsu);
                 String flow = param(p, "flow");
                 if (!flow.isEmpty()) user.put("flow", flow);
                 String pkt = param(p, "packetEncoding");
-                if (!pkt.isEmpty()) user.put("packetEncoding", pkt);
+                // 链接未写时默认 xudp (全锥 UDP): 空值是单目标 UDP
+                // 编码, TG 通话/QUIC 等多目标 UDP 易卡; 显式写了
+                // packetaddr/xudp 的照链接不覆盖。
+                user.put("packetEncoding", pkt.isEmpty() ? "xudp" : pkt);
                 JSONObject vnext = new JSONObject();
                 vnext.put("address", host);
                 vnext.put("port", port);
@@ -4398,7 +4893,7 @@ i.putExtra("integrated", tsu);
     }
 
     private void refreshVersions() {
-        if (versionView == null) return;
+        if (versionView == null || settingsEditing()) return;
         String xs = xraySelected();
         String gs = gojniSelected();
         String tunLine;
@@ -5516,7 +6011,7 @@ i.putExtra("integrated", tsu);
     }
 
     private void refreshGeodataStatus() {
-        if (geodataView == null) return;
+        if (geodataView == null || settingsEditing()) return;
         java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
                 "yyyy-MM-dd HH:mm", java.util.Locale.US);
         long at = prefs.getLong("geodataUpdatedAt", 0);
@@ -5616,7 +6111,7 @@ i.putExtra("integrated", tsu);
                 prefs.edit().putLong("geodataUpdatedAt", now)
                         .putBoolean("geodataAutoDisabled", false).apply();
                 LogBus.add("geodata 已更新 (Loyalsoldier/v2ray-rules-dat)");
-                // 同步重生成直连域名规则, 赶在下面自动重启连接前
+                // 同步重生成智能 DNS 域名表, 赶在下面自动重启连接前
                 // 落盘; 失败保留旧文件, 不影响本次 geodata 更新。
                 GeositeCn.regenerate(this);
                 runOnUiThread(() -> {
@@ -5990,7 +6485,7 @@ i.putExtra("integrated", tsu);
     // 日志 UI 上限与 LogBus 一致约 500 行。字符数超阈值才批量截断,
     // 按行边界删最早部分, 避免每条全量重排。
     private void appendLog(String line) {
-        if (logView == null) return;
+        if (logView == null || curTab != 2) return;
         logView.append(line + "\n");
         if (logView.length() > 120_000) {
             CharSequence text = logView.getText();
@@ -6008,7 +6503,7 @@ i.putExtra("integrated", tsu);
     }
 
     private void rebuildLogView() {
-        if (logView == null) return;
+        if (logView == null || curTab != 2) return;
         StringBuilder sb = new StringBuilder();
         for (String line : LogBus.snapshot()) sb.append(line).append('\n');
         logView.setText(sb.toString());
@@ -6032,6 +6527,369 @@ i.putExtra("integrated", tsu);
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             } catch (Exception ignored) {}
         }
+    }
+
+    // ---------- 备份与恢复 (本地文件 + WebDAV) ----------
+    // 备份 = prefs "cfg" 全量 JSON (节点/订阅/规则/设置都在里面),
+    // 排除瞬态键: runtime* 运行状态、geodata*/appUpdate* 时间戳、
+    // 核心选择与哈希 (核心文件不在备份里, 恢复后用内置)、tab、
+    // WebDAV 密码本身 (备份文件常就存在该服务器上)。
+    private static boolean backupKeyExcluded(String k) {
+        return k.startsWith("runtime") || k.startsWith("geodata")
+                || k.startsWith("appUpdate") || k.equals("tab")
+                || k.equals("activePortSet") || k.equals("webdavPass")
+                || k.endsWith("Selected") || k.contains("Hash-");
+    }
+
+    private String buildBackupJson() throws Exception {
+        saveSettingsQuiet();
+        JSONObject vals = new JSONObject();
+        for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+            String k = e.getKey();
+            if (backupKeyExcluded(k) || e.getValue() == null) continue;
+            JSONObject item = new JSONObject();
+            Object v = e.getValue();
+            if (v instanceof String) {
+                item.put("t", "s"); item.put("v", v);
+            } else if (v instanceof Integer) {
+                item.put("t", "i"); item.put("v", v);
+            } else if (v instanceof Boolean) {
+                item.put("t", "b"); item.put("v", v);
+            } else if (v instanceof Long) {
+                item.put("t", "l"); item.put("v", v);
+            } else if (v instanceof Float) {
+                item.put("t", "f"); item.put("v", ((Float) v).doubleValue());
+            } else if (v instanceof Set) {
+                JSONArray arr = new JSONArray();
+                for (Object o : (Set<?>) v) arr.put(String.valueOf(o));
+                item.put("t", "set"); item.put("v", arr);
+            } else {
+                continue;
+            }
+            vals.put(k, item);
+        }
+        JSONObject root = new JSONObject();
+        root.put("app", "TsuXray");
+        root.put("kind", "backup");
+        root.put("version", 1);
+        root.put("appVersion", currentVersionName());
+        root.put("exportedAt", new SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
+        root.put("prefs", vals);
+        return root.toString(2);
+    }
+
+    private void setBackupStatus(String s) {
+        runOnUiThread(() -> {
+            if (backupStatus != null) backupStatus.setText(s);
+        });
+    }
+
+    private void exportBackupLocal() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.setType("application/json");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_TITLE, "tsuxray-backup-"
+                + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+                        .format(new Date()) + ".json");
+        try {
+            startActivityForResult(i, 20);
+        } catch (Exception e) {
+            toast("打不开文件选择器: " + e.getMessage());
+        }
+    }
+
+    private void writeBackupLocal(Uri uri) {
+        new Thread(() -> {
+            try {
+                String json = buildBackupJson();
+                try (OutputStream os = getContentResolver()
+                        .openOutputStream(uri, "wt")) {
+                    if (os == null) throw new Exception("无法打开目标文件");
+                    os.write(json.getBytes(StandardCharsets.UTF_8));
+                }
+                LogBus.add("备份已导出到本地文件 (" + json.length() + " 字符)");
+                setBackupStatus("已导出本地备份");
+                runOnUiThread(() -> toast("备份已导出"));
+            } catch (Exception e) {
+                LogBus.add("本地备份导出失败: " + errText(e));
+                setBackupStatus("导出失败: " + e.getMessage());
+            }
+        }, "backup-export").start();
+    }
+
+    private void importBackupLocal() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.setType("*/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(i, 21);
+        } catch (Exception e) {
+            toast("打不开文件选择器: " + e.getMessage());
+        }
+    }
+
+    private void readBackupLocal(Uri uri) {
+        new Thread(() -> {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                if (is == null) throw new Exception("无法打开文件");
+                String json = readAllText(is);
+                runOnUiThread(() -> confirmRestore(json, "本地文件"));
+            } catch (Exception e) {
+                LogBus.add("本地备份读取失败: " + errText(e));
+                setBackupStatus("读取失败: " + e.getMessage());
+            }
+        }, "backup-import").start();
+    }
+
+    private static String readAllText(InputStream is) throws Exception {
+        java.io.ByteArrayOutputStream bos =
+                new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            bos.write(buf, 0, n);
+            if (bos.size() > 10 * 1024 * 1024) {
+                throw new Exception("文件过大 (>10MB), 不是备份文件");
+            }
+        }
+        return bos.toString("UTF-8");
+    }
+
+    // 解析校验后弹窗确认才覆盖: 显示导出时间与节点数。
+    private void confirmRestore(String json, String source) {
+        final JSONObject root;
+        try {
+            root = new JSONObject(json);
+            if (!"TsuXray".equals(root.optString("app"))
+                    || !"backup".equals(root.optString("kind"))) {
+                throw new Exception("不是 TsuXray 备份文件");
+            }
+            if (root.optInt("version", 0) > 1) {
+                throw new Exception("备份版本太新, 先更新 App");
+            }
+            if (root.optJSONObject("prefs") == null) {
+                throw new Exception("备份内容为空");
+            }
+        } catch (Exception e) {
+            toast("恢复失败: " + e.getMessage());
+            setBackupStatus("恢复失败: " + e.getMessage());
+            return;
+        }
+        int nodeCount = 0;
+        try {
+            JSONObject item = root.getJSONObject("prefs")
+                    .optJSONObject("nodes");
+            if (item != null) {
+                nodeCount = new JSONArray(item.optString("v")).length();
+            }
+        } catch (Exception ignored) {}
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("恢复备份")
+                .setMessage("来源: " + source
+                        + "\n导出时间: " + root.optString("exportedAt", "未知")
+                        + "\n节点数: " + nodeCount
+                        + "\n\n将覆盖当前全部节点与设置, 确定恢复?")
+                .setPositiveButton("恢复", (d, w) -> applyBackup(root))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void applyBackup(JSONObject root) {
+        try {
+            JSONObject vals = root.getJSONObject("prefs");
+            SharedPreferences.Editor ed = prefs.edit();
+            // 先删现有可备份键 (备份里没有的也清掉, 真恢复),
+            // 瞬态键不动, 运行中核心不受影响。
+            for (String k : prefs.getAll().keySet()) {
+                if (!backupKeyExcluded(k)) ed.remove(k);
+            }
+            int count = 0;
+            Iterator<String> it = vals.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (backupKeyExcluded(k)) continue;
+                JSONObject item = vals.optJSONObject(k);
+                if (item == null) continue;
+                switch (item.optString("t")) {
+                    case "s": ed.putString(k, item.optString("v")); break;
+                    case "i": ed.putInt(k, item.optInt("v")); break;
+                    case "b": ed.putBoolean(k, item.optBoolean("v")); break;
+                    case "l": ed.putLong(k, item.optLong("v")); break;
+                    case "f":
+                        ed.putFloat(k, (float) item.optDouble("v")); break;
+                    case "set": {
+                        Set<String> set = new HashSet<>();
+                        JSONArray arr = item.optJSONArray("v");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                set.add(arr.optString(i));
+                            }
+                        }
+                        ed.putStringSet(k, set);
+                        break;
+                    }
+                    default: continue;
+                }
+                count++;
+            }
+            if (!ed.commit()) throw new Exception("写入配置失败");
+            boolean running = CoreService.running;
+            LogBus.add("备份已恢复 (" + count + " 项配置)"
+                    + (running ? ", 运行中请断开重连生效" : ""));
+            toast(running ? "已恢复, 断开重连后生效" : "已恢复备份");
+            // 设置页控件还是旧值, 不重建会被自动保存覆盖回去。
+            recreate();
+        } catch (Exception e) {
+            toast("恢复失败: " + e.getMessage());
+            setBackupStatus("恢复失败: " + e.getMessage());
+        }
+    }
+
+    private String webdavFileUrl(String raw) throws Exception {
+        String u = raw == null ? "" : raw.trim();
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            throw new Exception("WebDAV 地址要以 http:// 或 https:// 开头");
+        }
+        if (u.toLowerCase(Locale.US).endsWith(".json")) return u;
+        if (!u.endsWith("/")) u += "/";
+        return u + "tsuxray-backup.json";
+    }
+
+    private HttpURLConnection webdavConn(String url, String method,
+            String user, String pass, Proxy proxy) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) (proxy != null
+                ? new URL(url).openConnection(proxy)
+                : new URL(url).openConnection());
+        c.setRequestMethod(method);
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(30000);
+        c.setUseCaches(false);
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", "TsuXray");
+        if (user != null && !user.isEmpty()) {
+            String auth = Base64.encodeToString(
+                    (user + ":" + (pass == null ? "" : pass))
+                            .getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP);
+            c.setRequestProperty("Authorization", "Basic " + auth);
+        }
+        return c;
+    }
+
+    // WebDAV 上传/恢复: 先直连 (局域网 NAS 只能直连), 失败再走
+    // 临时 SOCKS 隧道 (公网服务器被墙时)。目录不存在自动 MKCOL。
+    private void webdavBackup(boolean upload) {
+        if (backupBusy) { toast("备份进行中"); return; }
+        final String rawUrl = webdavUrlInput.getText().toString().trim();
+        final String user = webdavUserInput.getText().toString().trim();
+        final String pass = webdavPassInput.getText().toString();
+        prefs.edit().putString("webdavUrl", rawUrl)
+                .putString("webdavUser", user)
+                .putString("webdavPass", pass).apply();
+        final String fileUrl;
+        try {
+            fileUrl = webdavFileUrl(rawUrl);
+        } catch (Exception e) {
+            toast(e.getMessage());
+            return;
+        }
+        backupBusy = true;
+        setBackupStatus(upload ? "正在上传到 WebDAV…" : "正在从 WebDAV 下载…");
+        new Thread(() -> {
+            StringBuilder errors = new StringBuilder();
+            try (UpdateSession sess = acquireUpdateSocks()) {
+                Proxy socks = sess.port > 0 ? new Proxy(Proxy.Type.SOCKS,
+                        new InetSocketAddress("127.0.0.1", sess.port)) : null;
+                Proxy[] routes = socks != null
+                        ? new Proxy[]{null, socks} : new Proxy[]{null};
+                String[] names = {"直连", "临时SOCKS隧道"};
+                for (int r = 0; r < routes.length; r++) {
+                    try {
+                        if (upload) {
+                            webdavPut(fileUrl, user, pass, routes[r],
+                                    buildBackupJson());
+                            LogBus.add("备份已上传 WebDAV (" + names[r]
+                                    + "): " + fileUrl);
+                            setBackupStatus("已上传到 WebDAV (" + names[r] + ")");
+                            runOnUiThread(() -> toast("已上传备份"));
+                        } else {
+                            String json = webdavGet(fileUrl, user, pass,
+                                    routes[r]);
+                            LogBus.add("已从 WebDAV 下载备份 (" + names[r] + ")");
+                            setBackupStatus("已下载, 待确认恢复");
+                            runOnUiThread(() ->
+                                    confirmRestore(json, "WebDAV"));
+                        }
+                        return;
+                    } catch (Exception e) {
+                        if (errors.length() > 0) errors.append("; ");
+                        errors.append(names[r]).append(" ")
+                                .append(errText(e));
+                    }
+                }
+                throw new Exception(errors.toString());
+            } catch (Exception e) {
+                LogBus.add("WebDAV 备份" + (upload ? "上传" : "下载")
+                        + "失败: " + e.getMessage());
+                setBackupStatus("失败: " + e.getMessage());
+            } finally {
+                backupBusy = false;
+            }
+        }, "backup-webdav").start();
+    }
+
+    private void webdavPut(String url, String user, String pass,
+            Proxy proxy, String json) throws Exception {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection c = webdavConn(url, "PUT", user, pass, proxy);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setFixedLengthStreamingMode(body.length);
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body);
+            }
+            int code = c.getResponseCode();
+            c.disconnect();
+            if (code >= 200 && code < 300) return;
+            if ((code == 404 || code == 409) && attempt == 0) {
+                // 父目录不存在: MKCOL 建一层再重试。
+                String parent = url.substring(0, url.lastIndexOf('/') + 1);
+                HttpURLConnection m = webdavConn(parent, "MKCOL",
+                        user, pass, proxy);
+                int mc = m.getResponseCode();
+                m.disconnect();
+                if (mc >= 200 && mc < 300 || mc == 405) continue;
+                throw new Exception("建目录失败 HTTP " + mc
+                        + ", 先在服务器上建好目录");
+            }
+            throw new Exception(webdavHttpError(code));
+        }
+    }
+
+    private String webdavGet(String url, String user, String pass,
+            Proxy proxy) throws Exception {
+        HttpURLConnection c = webdavConn(url, "GET", user, pass, proxy);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) {
+            c.disconnect();
+            throw new Exception(code == 404
+                    ? "服务器上还没有备份文件 (先上传一次)"
+                    : webdavHttpError(code));
+        }
+        try (InputStream is = c.getInputStream()) {
+            return readAllText(is);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static String webdavHttpError(int code) {
+        if (code == 401 || code == 403) {
+            return "HTTP " + code + " 认证失败, 检查用户名/密码";
+        }
+        return "HTTP " + code;
     }
 
     private void toast(String s) {

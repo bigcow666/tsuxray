@@ -1,6 +1,7 @@
 package cc.bgb.tsuxray;
 
 import android.content.Intent;
+import android.os.Build;
 import android.os.Process;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
@@ -179,6 +180,12 @@ public class TunService extends VpnService {
         Builder builder = new Builder();
         builder.setSession("TsuXray");
         builder.setMtu(mtu);
+        // 对齐 v2rayNG: VPN 网络标 unmetered。不标时系统按底层网络
+        // 计费状态上报, TG 等按计费/移动网络分类禁自动下载/自动播
+        // 小视频 (手动点播正常, 表现为不慢但不自动播)。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false);
+        }
         // 集成模式 TUN 地址必须在隧道子网内 (10.9.0.2/24, 与配置
         // tun-addr 及服务端网关 10.9.0.1/24 对齐): 以包形态进隧道
         // 的流量 (国外 UDP53 DNS 等) 源地址就是 TUN 地址, 服务端
