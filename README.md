@@ -29,9 +29,9 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 - App 更新提示，跳浏览器下载 APK
 - 切节点并行预启动新栈，只杀 TUN 子进程重建，断流短
 
-## 服务端安装
+## tsubasa 协议服务端安装教程
 
-一台能开 TUN 的 VPS 就行，容器机大概率不行。安全组放行 UDP + TCP 20000（UDP 为主，TCP 为兜底）。
+这是官方 tsubasa 的服务端程序，不是 TsuXray 的。TsuXray 只是安卓客户端，连的就是这个服务端。一台能开 TUN 的 VPS 就行，容器机大概率不行。安全组放行 UDP + TCP 20000（UDP 为主，TCP 为兜底）。
 
 先去官方下 release（当前 v1.0.0-rc.2.5）：https://github.com/AFK-in-RL/tsubasa/releases
 
