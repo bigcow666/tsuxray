@@ -11,6 +11,7 @@ SWAPFILE=/swapfile-tsubasa
 PORT=20000
 PASSWORD=""
 MIGRATED=""
+SCRIPT_VERSION=2
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -374,9 +375,15 @@ self_update() {
     [ -n "${TSU_SELF_UPDATED:-}" ] && return
     command -v curl >/dev/null 2>&1 || { install_shortcut; return; }
     local tmp; tmp=$(mktemp) || { install_shortcut; return; }
-    if ! curl -fsSL --connect-timeout 3 --max-time 5 "$SCRIPT_URL" -o "$tmp" 2>/dev/null \
+    if ! curl -fsSL --connect-timeout 3 --max-time 5 "$SCRIPT_URL?$(date +%s)" -o "$tmp" 2>/dev/null \
         || [ "$(head -n1 "$tmp")" != '#!/usr/bin/env bash' ] \
         || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; install_shortcut; return
+    fi
+    # raw 缓存可能给旧版：拉到的版本号低于当前绝不替换、不 exec（无版本号按 0 算）
+    local remote_ver
+    remote_ver=$(sed -n 's/^SCRIPT_VERSION=\([0-9][0-9]*\).*/\1/p' "$tmp" | head -n1)
+    if [ "${remote_ver:-0}" -lt "$SCRIPT_VERSION" ]; then
         rm -f "$tmp"; install_shortcut; return
     fi
     if [ -f "$0" ] && cmp -s "$0" "$tmp"; then
