@@ -71,8 +71,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -126,6 +129,41 @@ public class MainActivity extends Activity {
     private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
     private static final String[] TRANSPORT_LABELS =
             {"自动 auto (UDP 优先, 失败切 TCP)", "仅 UDP", "仅 TCP"};
+    // 结构化节点表单的下拉选项 (值与 params 里存的一致)。
+    private static final String[] NET_TYPES =
+            {"tcp", "ws", "grpc", "httpupgrade", "xhttp", "kcp"};
+    private static final String[] NET_LABELS =
+            {"tcp (RAW)", "ws (WebSocket)", "grpc", "httpupgrade", "xhttp", "kcp (mKCP)"};
+    private static final String[] SEC_TYPES = {"none", "tls", "reality"};
+    private static final String[] SEC_LABELS = {"none (无)", "tls", "reality"};
+    private static final String[] SS_METHODS = {
+            "aes-256-gcm", "aes-128-gcm", "chacha20-poly1305",
+            "xchacha20-poly1305", "2022-blake3-aes-128-gcm",
+            "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+            "none", "plain"};
+    private static final String[] FP_VALUES = {"", "chrome", "firefox",
+            "safari", "ios", "android", "edge", "360", "qq", "random",
+            "randomized"};
+    private static final String[] FLOW_VALUES = {"", "xtls-rprx-vision",
+            "xtls-rprx-vision-udp443"};
+    private static final String[] SCY_VALUES = {"", "auto", "aes-128-gcm",
+            "chacha20-poly1305", "none", "zero"};
+    private static final String[] PKT_VALUES = {"", "xudp", "packetaddr",
+            "none"};
+    // 表单接管的 params 键 (规范名); 其余键进高级参数文本框原样保留。
+    private static final String[] KNOWN_PARAM_KEYS = {
+            "type", "security", "sni", "path", "host", "flow", "pbk", "sid",
+            "fp", "alpn", "method", "mode", "extra", "serviceName",
+            "authority", "headerType", "seed", "spx", "encryption",
+            "packetEncoding", "aid", "scy", "ech", "pcs", "vcn"};
+    // 导入链接里的别名键 -> 规范键, 保存时统一成规范名。
+    private static final String[][] PARAM_ALIASES = {
+            {"network", "type"}, {"serverName", "sni"}, {"peer", "sni"},
+            {"fingerprint", "fp"}, {"publicKey", "pbk"},
+            {"shortId", "sid"}, {"spiderX", "spx"},
+            {"echConfigList", "ech"}, {"pinnedPeerCertSha256", "pcs"},
+            {"verifyPeerCertByName", "vcn"}, {"alterId", "aid"},
+            {"cipher", "scy"}};
 
     // Core versions baked in at build time.
     private static final String VER_YAMABIKO = "yamabiko 1cdd0f5 (2026-12-16)";
@@ -142,7 +180,7 @@ public class MainActivity extends Activity {
     private int curTab = 0;
 
     // home
-    private TextView homeState, homeNode, homeNodeType, homeRule;
+    private TextView homeState, homeNode, homeNodeType, homeRule, homeTransport;
     private TextView speedView, lossView, lossLabel, rttView, rttLabel, homeDelayNote;
     private Button toggleButton;
     private LinearLayout toggleBar;
@@ -161,6 +199,7 @@ public class MainActivity extends Activity {
     private final List<String[]> xrayReleases = new ArrayList<>(); // tag, assetUrl
     private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl
     private Switch tunSwitch;
+    private Switch bootSwitch;
     private Spinner ruleSpinner, appSpinner, logSpinner;
     private TextView appEntrySummary, versionView, updateView;
     // apps page
@@ -273,6 +312,7 @@ public class MainActivity extends Activity {
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
+        maybeAutoCheckAppUpdate();
     }
 
     @Override
@@ -314,6 +354,9 @@ public class MainActivity extends Activity {
         homeRule = text("", 13, SUB, false);
         homeRule.setPadding(0, dp(4), 0, 0);
         stateCard.addView(homeRule);
+        homeTransport = text("", 14, ACCENT, true);
+        homeTransport.setPadding(0, dp(4), 0, 0);
+        stateCard.addView(homeTransport);
         Button switchBtn = new Button(this);
         switchBtn.setText("切换节点 ›");
         switchBtn.setTextSize(15);
@@ -554,6 +597,12 @@ public class MainActivity extends Activity {
         Button battery = smallButton("忽略电池优化");
         battery.setOnClickListener(v -> requestIgnoreBattery());
         coreCard.addView(battery);
+        bootSwitch = switchRow(coreCard, "开机自启 (默认关, 需上次运行中关机)",
+                prefs.getBoolean("bootStart", false));
+        TextView bootNote = text("开机自启还需在系统里给 TsuXray 开自启动/后台无限制;"
+                + "VPN 未授权时无法后台拉起。", 12, SUB, false);
+        bootNote.setPadding(0, dp(4), 0, 0);
+        coreCard.addView(bootNote);
 
         LinearLayout verCard = card(page, "核心管理");
         versionView = text("", 13, TXT, false);
@@ -576,7 +625,9 @@ public class MainActivity extends Activity {
         updateView = text("", 13, SUB, false);
         updateView.setPadding(0, dp(6), 0, dp(6));
         verCard.addView(updateView);
-        Button checkBtn = smallButton("检查上游更新");
+        updateView.setText("App 当前版 " + currentVersionName()
+                + ", 点检查更新看最新版");
+        Button checkBtn = smallButton("检查更新 (App + 核心)");
         checkBtn.setOnClickListener(v -> checkUpdates());
         verCard.addView(checkBtn);
         TextView note = text("隧道核心默认源 bigcow666/yamabiko 的 GitHub releases"
@@ -670,17 +721,82 @@ public class MainActivity extends Activity {
     }
 
     // d8 对非静态匿名类会 NPE, 监听器用静态类持 Activity 引用。
-    // d8 对非静态匿名类会 NPE, 节点类型监听器用静态类。
-    private static class NodeTypeListener
+    // 节点表单监听器: 类型/传输/安全变化时刷新字段显隐。
+    private static class NodeFormListener
             implements AdapterView.OnItemSelectedListener {
-        private final View tunnelForm;
-        NodeTypeListener(View tunnelForm) { this.tunnelForm = tunnelForm; }
+        private final MainActivity act;
+        private final Spinner typeSpinner, netSpinner, secSpinner;
+        private final View tunnelForm, proxyForm;
+        private final Map<String, View> rows;
+        NodeFormListener(MainActivity act, Spinner typeSpinner,
+                         Spinner netSpinner, Spinner secSpinner,
+                         View tunnelForm, View proxyForm,
+                         Map<String, View> rows) {
+            this.act = act;
+            this.typeSpinner = typeSpinner;
+            this.netSpinner = netSpinner;
+            this.secSpinner = secSpinner;
+            this.tunnelForm = tunnelForm;
+            this.proxyForm = proxyForm;
+            this.rows = rows;
+        }
         @Override public void onItemSelected(AdapterView<?> parent, View view,
                                              int pos, long id) {
-            tunnelForm.setVisibility("tsubasa".equals(NODE_TYPES[pos])
-                    ? View.VISIBLE : View.GONE);
+            act.updateNodeFormVisibility(typeSpinner, netSpinner, secSpinner,
+                    tunnelForm, proxyForm, rows);
         }
         @Override public void onNothingSelected(AdapterView<?> parent) {}
+    }
+
+    private void updateNodeFormVisibility(Spinner typeSpinner,
+                                          Spinner netSpinner,
+                                          Spinner secSpinner,
+                                          View tunnelForm, View proxyForm,
+                                          Map<String, View> rows) {
+        String type = NODE_TYPES[typeSpinner.getSelectedItemPosition()];
+        String net = NET_TYPES[netSpinner.getSelectedItemPosition()];
+        String sec = SEC_TYPES[secSpinner.getSelectedItemPosition()];
+        tunnelForm.setVisibility("tsubasa".equals(type)
+                ? View.VISIBLE : View.GONE);
+        proxyForm.setVisibility("tsubasa".equals(type)
+                ? View.GONE : View.VISIBLE);
+        for (Map.Entry<String, View> e : rows.entrySet()) {
+            e.getValue().setVisibility(
+                    fieldVisible(type, net, sec, e.getKey())
+                            ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    // 结构化字段按类型/传输/安全显隐; 高级参数除隧道外都显示。
+    private static boolean fieldVisible(String type, String net, String sec,
+                                        String key) {
+        if ("advanced".equals(key)) return !"tsubasa".equals(type);
+        if ("ss".equals(type)) return "method".equals(key);
+        if ("socks".equals(type) || "tsubasa".equals(type)) return false;
+        boolean tls = "tls".equals(sec);
+        boolean reality = "reality".equals(sec);
+        switch (key) {
+            case "net": case "sec": return true;
+            case "sni": case "fp": return tls || reality;
+            case "alpn": case "ech": case "pcs": case "vcn": return tls;
+            case "pbk": case "sid": case "spx": return reality;
+            case "flow": case "encryption": case "packetEncoding":
+                return "vless".equals(type);
+            case "aid": case "scy": return "vmess".equals(type);
+            case "path":
+                return "ws".equals(net) || "httpupgrade".equals(net)
+                        || "xhttp".equals(net) || "tcp".equals(net);
+            case "host":
+                return "ws".equals(net) || "httpupgrade".equals(net)
+                        || "xhttp".equals(net) || "tcp".equals(net);
+            case "serviceName": case "authority": return "grpc".equals(net);
+            case "mode": return "xhttp".equals(net) || "grpc".equals(net);
+            case "extra": return "xhttp".equals(net);
+            case "headerType":
+                return "tcp".equals(net) || "kcp".equals(net);
+            case "seed": return "kcp".equals(net);
+            default: return false;
+        }
     }
 
     private static class ThemeSpinnerListener
@@ -877,8 +993,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             texts.addView(text((i == nodeSel ? "● " : "○ ") + n.optString("remark", "节点"),
                     16, TXT, true));
-            String summary = nodeTypeLabel(nodeType(n)) + " · "
-                    + n.optString("server", "");
+            String summary = nodeSummary(n);
             if ("tsubasa".equals(nodeType(n))) {
                 summary += "\nFEC " + (nodeFec(n) ? "开" : "关")
                         + " · 混淆 " + (nodeObfs(n) ? "开" : "关")
@@ -1031,26 +1146,31 @@ public class MainActivity extends Activity {
 
     private void editNodeDialog(int idx) {
         JSONObject old = idx >= 0 ? nodes.optJSONObject(idx) : null;
+        String oldType = old == null ? "tsubasa" : nodeType(old);
+        JSONObject oldParams = old == null ? new JSONObject()
+                : nodeParams(old);
+        JSONObject fields;
+        String advancedText;
+        try {
+            fields = structuredFields(oldParams, oldType);
+            advancedText = paramsToText(remainingParams(oldParams));
+        } catch (Exception e) {
+            fields = new JSONObject();
+            advancedText = paramsToText(oldParams);
+        }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), dp(12));
         form.setBackgroundColor(CARD);
-        int typeIdx = 0;
-        if (old != null) {
-            for (int i = 0; i < NODE_TYPES.length; i++) {
-                if (NODE_TYPES[i].equals(nodeType(old))) typeIdx = i;
-            }
-        }
+        int typeIdx = Math.max(0, indexOf(NODE_TYPES, oldType));
         Spinner typeSpinner = spinner(NODE_TYPE_LABELS, typeIdx);
         EditText remark = input(old == null ? "" : old.optString("remark", ""), "备注, 如 新加坡");
         EditText server = input(old == null ? "" : old.optString("server", ""), "IP:20000 或 域名:443");
         EditText password = input(old == null ? "" : old.optString("password", ""), "密码 / UUID (SOCKS 可填 user:pass)");
-        EditText params = input(old == null ? "" : paramsToText(nodeParams(old)),
-                "type=ws&security=tls&sni=&path=&host=&flow=&pbk=&sid=&method=");
-        params.setSingleLine(false);
+
+        // 隧道节点表单: FEC/混淆/传输, 新建默认开/开/auto。
         LinearLayout tunnelForm = new LinearLayout(this);
         tunnelForm.setOrientation(LinearLayout.VERTICAL);
-        // 新建隧道节点写死默认: FEC 开、混淆开、传输 auto。
         boolean initFec = old != null ? nodeFec(old) : true;
         boolean initObfs = old != null ? nodeObfs(old) : true;
         String initTransport = old != null ? nodeTransport(old) : "auto";
@@ -1060,15 +1180,105 @@ public class MainActivity extends Activity {
         Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
                 transportIndex(initTransport));
         tunnelForm.addView(nodeTransportSpinner);
-        tunnelForm.setVisibility("tsubasa".equals(NODE_TYPES[typeIdx])
-                ? View.VISIBLE : View.GONE);
-        typeSpinner.setOnItemSelectedListener(new NodeTypeListener(tunnelForm));
+
+        // 普通节点结构化表单: 导入 params 回填, 按类型/传输/安全显隐。
+        LinearLayout proxyForm = new LinearLayout(this);
+        proxyForm.setOrientation(LinearLayout.VERTICAL);
+        Map<String, View> rows = new HashMap<>();
+        Spinner netSpinner = spinner(NET_LABELS, Math.max(0,
+                indexOf(NET_TYPES, fields.optString("type", "tcp"))));
+        Spinner secSpinner = spinner(SEC_LABELS, Math.max(0,
+                indexOf(SEC_TYPES, fields.optString("security", "none"))));
+        rows.put("net", fieldRow(proxyForm, "传输方式", netSpinner));
+        rows.put("sec", fieldRow(proxyForm, "安全", secSpinner));
+        EditText sni = input(fields.optString("sni", ""), "SNI / serverName, 空=用服务器域名");
+        rows.put("sni", fieldRow(proxyForm, "SNI", sni));
+        EditText path = input(fields.optString("path", ""), "/path");
+        rows.put("path", fieldRow(proxyForm, "路径 path", path));
+        EditText host = input(fields.optString("host", ""), "Host 头 / xhttp host");
+        rows.put("host", fieldRow(proxyForm, "Host", host));
+        Spinner flowSpinner = valueSpinner(FLOW_VALUES,
+                fields.optString("flow", ""));
+        rows.put("flow", fieldRow(proxyForm, "Flow", flowSpinner));
+        EditText pbk = input(fields.optString("pbk", ""), "Reality publicKey");
+        rows.put("pbk", fieldRow(proxyForm, "pbk (Reality 公钥)", pbk));
+        EditText sid = input(fields.optString("sid", ""), "Reality shortId");
+        rows.put("sid", fieldRow(proxyForm, "sid (Reality shortId)", sid));
+        EditText spx = input(fields.optString("spx", ""), "spiderX, 如 /");
+        rows.put("spx", fieldRow(proxyForm, "spx (spiderX)", spx));
+        Spinner fpSpinner = valueSpinner(FP_VALUES,
+                fields.optString("fp", ""));
+        rows.put("fp", fieldRow(proxyForm, "指纹 fp (uTLS)", fpSpinner));
+        EditText alpn = input(fields.optString("alpn", ""), "h2,http/1.1");
+        rows.put("alpn", fieldRow(proxyForm, "ALPN", alpn));
+        Spinner methodSpinner = valueSpinner(SS_METHODS,
+                fields.optString("method", "aes-256-gcm"));
+        rows.put("method", fieldRow(proxyForm, "加密方式 method",
+                methodSpinner));
+        EditText mode = input(fields.optString("mode", ""),
+                "xhttp: auto/stream-one/stream-up/packet-up; grpc: multi");
+        rows.put("mode", fieldRow(proxyForm, "模式 mode", mode));
+        EditText extra = input(fields.optString("extra", ""),
+                "xhttp extra JSON, 如 {\"xmux\":{...}}");
+        extra.setSingleLine(false);
+        rows.put("extra", fieldRow(proxyForm, "xhttp extra (JSON)", extra));
+        EditText serviceName = input(fields.optString("serviceName", ""),
+                "gRPC serviceName");
+        rows.put("serviceName", fieldRow(proxyForm,
+                "gRPC serviceName", serviceName));
+        EditText authority = input(fields.optString("authority", ""),
+                "gRPC authority");
+        rows.put("authority", fieldRow(proxyForm,
+                "gRPC authority", authority));
+        EditText headerType = input(fields.optString("headerType", ""),
+                "tcp: none/http; kcp: none/srtp/utp/wechat-video");
+        rows.put("headerType", fieldRow(proxyForm,
+                "伪装头 headerType", headerType));
+        EditText seed = input(fields.optString("seed", ""), "mKCP seed");
+        rows.put("seed", fieldRow(proxyForm, "mKCP seed", seed));
+        EditText encryption = input(fields.optString("encryption", ""),
+                "none 或 VLESS encryption 串");
+        rows.put("encryption", fieldRow(proxyForm,
+                "VLESS encryption", encryption));
+        Spinner pktSpinner = valueSpinner(PKT_VALUES,
+                fields.optString("packetEncoding", ""));
+        rows.put("packetEncoding", fieldRow(proxyForm,
+                "packetEncoding", pktSpinner));
+        EditText aid = input(fields.optString("aid", ""), "alterId, 一般 0");
+        rows.put("aid", fieldRow(proxyForm, "VMess alterId (aid)", aid));
+        Spinner scySpinner = valueSpinner(SCY_VALUES,
+                fields.optString("scy", ""));
+        rows.put("scy", fieldRow(proxyForm, "VMess 加密 scy", scySpinner));
+        EditText ech = input(fields.optString("ech", ""), "ECH config list");
+        rows.put("ech", fieldRow(proxyForm, "ECH (echConfigList)", ech));
+        EditText pcs = input(fields.optString("pcs", ""),
+                "证书 SHA256 (hex/base64)");
+        rows.put("pcs", fieldRow(proxyForm,
+                "pcs (pinnedPeerCertSha256)", pcs));
+        EditText vcn = input(fields.optString("vcn", ""),
+                "verifyPeerCertByName");
+        rows.put("vcn", fieldRow(proxyForm, "vcn (证书校验名)", vcn));
+        EditText advanced = input(advancedText,
+                "表单外参数, 如 insecure=1&foo=bar");
+        advanced.setSingleLine(false);
+        rows.put("advanced", fieldRow(proxyForm,
+                "高级参数 (其余 params, 原样保留)", advanced));
+
+        NodeFormListener formListener = new NodeFormListener(this,
+                typeSpinner, netSpinner, secSpinner, tunnelForm, proxyForm,
+                rows);
+        typeSpinner.setOnItemSelectedListener(formListener);
+        netSpinner.setOnItemSelectedListener(formListener);
+        secSpinner.setOnItemSelectedListener(formListener);
+        updateNodeFormVisibility(typeSpinner, netSpinner, secSpinner,
+                tunnelForm, proxyForm, rows);
+
         form.addView(label("类型")); form.addView(typeSpinner);
         form.addView(label("备注")); form.addView(remark);
         form.addView(label("服务器地址:端口")); form.addView(server);
         form.addView(label("密码 / UUID")); form.addView(password);
         form.addView(tunnelForm);
-        form.addView(label("传输/安全参数 (隧道节点不用填)")); form.addView(params);
+        form.addView(proxyForm);
         ScrollView sv = new ScrollView(this);
         sv.addView(form);
         new AlertDialog.Builder(this, dialogTheme())
@@ -1085,7 +1295,66 @@ public class MainActivity extends Activity {
                         n.put("remark", r.isEmpty() ? hostOf(srv) : r);
                         n.put("server", srv);
                         n.put("password", password.getText().toString());
-                        n.put("params", parseQuery(params.getText().toString().trim()));
+                        if ("tsubasa".equals(type)) {
+                            // 隧道不用 params, 原样保留不丢。
+                            n.put("params", new JSONObject(
+                                    oldParams.toString()));
+                        } else {
+                            String net = NET_TYPES[
+                                    netSpinner.getSelectedItemPosition()];
+                            String sec = SEC_TYPES[
+                                    secSpinner.getSelectedItemPosition()];
+                            JSONObject visible = new JSONObject();
+                            if (fieldVisible(type, net, sec, "net")) {
+                                visible.put("type", net);
+                                visible.put("security", sec);
+                            }
+                            Map<String, EditText> textFields =
+                                    new HashMap<>();
+                            textFields.put("sni", sni);
+                            textFields.put("path", path);
+                            textFields.put("host", host);
+                            textFields.put("pbk", pbk);
+                            textFields.put("sid", sid);
+                            textFields.put("spx", spx);
+                            textFields.put("alpn", alpn);
+                            textFields.put("mode", mode);
+                            textFields.put("extra", extra);
+                            textFields.put("serviceName", serviceName);
+                            textFields.put("authority", authority);
+                            textFields.put("headerType", headerType);
+                            textFields.put("seed", seed);
+                            textFields.put("encryption", encryption);
+                            textFields.put("aid", aid);
+                            textFields.put("ech", ech);
+                            textFields.put("pcs", pcs);
+                            textFields.put("vcn", vcn);
+                            for (Map.Entry<String, EditText> e
+                                    : textFields.entrySet()) {
+                                if (fieldVisible(type, net, sec, e.getKey())) {
+                                    visible.put(e.getKey(), e.getValue()
+                                            .getText().toString().trim());
+                                }
+                            }
+                            Map<String, Spinner> spinnerFields =
+                                    new HashMap<>();
+                            spinnerFields.put("flow", flowSpinner);
+                            spinnerFields.put("fp", fpSpinner);
+                            spinnerFields.put("method", methodSpinner);
+                            spinnerFields.put("packetEncoding", pktSpinner);
+                            spinnerFields.put("scy", scySpinner);
+                            for (Map.Entry<String, Spinner> e
+                                    : spinnerFields.entrySet()) {
+                                if (fieldVisible(type, net, sec, e.getKey())) {
+                                    visible.put(e.getKey(),
+                                            spinnerValue(e.getValue()));
+                                }
+                            }
+                            JSONObject advancedParams = parseQuery(
+                                    advanced.getText().toString().trim());
+                            n.put("params", assembleParams(oldParams,
+                                    advancedParams, visible));
+                        }
                         n.put("fec", nodeFecSwitch.isChecked());
                         n.put("obfs", nodeObfsSwitch.isChecked());
                         n.put("transport", TRANSPORTS[
@@ -1145,13 +1414,13 @@ public class MainActivity extends Activity {
                 : n.optString("remark", "节点"));
         if (homeNodeType != null) {
             homeNodeType.setText(n == null ? ""
-                    : "类型: " + nodeTypeLabel(nodeType(n)) + "  ·  "
-                            + n.optString("server", ""));
+                    : "类型: " + nodeSummary(n));
         }
         int mode = prefs.getInt("ruleMode", 0);
         homeRule.setText("规则: " + RULE_MODES[Math.min(mode, 2)]
                 + (prefs.getBoolean("tun", true) ? " · TUN 全局" : " · 纯 SOCKS"));
         boolean tunnel = n != null && "tsubasa".equals(nodeType(n));
+        refreshTransportLabel(tunnel, running);
         if (rttLabel != null) {
             rttLabel.setText(tunnel && running
                     ? "延迟·隧道实测" : "延迟·手动测速");
@@ -1177,6 +1446,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void refreshTransportLabel(boolean tunnel, boolean running) {
+        if (homeTransport == null) return;
+        if (!tunnel || !running) {
+            homeTransport.setVisibility(View.GONE);
+            return;
+        }
+        homeTransport.setVisibility(View.VISIBLE);
+        String t = CoreService.tunnelTransport;
+        if ("udp".equals(t)) homeTransport.setText("隧道 UDP");
+        else if ("tcp-fallback".equals(t)) homeTransport.setText("隧道 TCP 回退");
+        else if ("tcp".equals(t)) homeTransport.setText("隧道 TCP");
+        else homeTransport.setText("隧道连接中…");
+    }
+
     private void showNodePicker() {
         if (nodes.length() == 0) {
             toast("暂无节点, 先添加/导入");
@@ -1188,8 +1471,7 @@ public class MainActivity extends Activity {
             JSONObject n = nodes.optJSONObject(i);
             if (n == null) { items[i] = "?"; continue; }
             items[i] = n.optString("remark", "节点") + "  ·  "
-                    + nodeTypeLabel(nodeType(n)) + "  ·  "
-                    + n.optString("server", "") + "  ·  "
+                    + nodeSummary(n) + "  ·  "
                     + delayText(n, true);
         }
         new AlertDialog.Builder(this, dialogTheme())
@@ -1215,6 +1497,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 从「允许安装未知应用」设置回来后, 续上刚才下好的更新包安装。
+        String pending = prefs.getString("pendingInstallApk", "");
+        if (!pending.isEmpty() && Build.VERSION.SDK_INT >= 26
+                && getPackageManager().canRequestPackageInstalls()) {
+            prefs.edit().remove("pendingInstallApk").apply();
+            File f = new File(pending);
+            if (f.isFile()) launchInstaller(f);
+        }
         activityResumed = true;
         refreshHome();
         statusHandler.removeCallbacks(tickRunnable);
@@ -1259,6 +1549,7 @@ public class MainActivity extends Activity {
         final String speed = "↑" + up + " ↓" + down;
         JSONObject sel = selNode();
         boolean tunnel = sel != null && "tsubasa".equals(nodeType(sel));
+        refreshTransportLabel(tunnel, CoreService.running);
         if (!CoreService.running || !tunnel) {
             // 普通节点没有隧道控制面: 延迟显示手动测速值, 丢包无数据
             controlRttValid = false;
@@ -1553,6 +1844,11 @@ public class MainActivity extends Activity {
         logSpinner.setOnItemSelectedListener(spinnerListener);
         for (Switch sw : new Switch[]{tunSwitch}) {
             sw.setOnCheckedChangeListener((b, checked) -> saveSettings());
+        }
+        if (bootSwitch != null) {
+            // 只存开关, 不触发核心自动重启。
+            bootSwitch.setOnCheckedChangeListener((b, checked) ->
+                    prefs.edit().putBoolean("bootStart", checked).apply());
         }
         // DNS/端口在输入框失焦时保存并自动重启, 避免逐字输入反复重启。
         View.OnFocusChangeListener focusListener = (v, hasFocus) -> {
@@ -1895,6 +2191,143 @@ public class MainActivity extends Activity {
             if (v != null && !v.isEmpty()) return v;
         }
         return "";
+    }
+
+    private static int indexOf(String[] arr, String v) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i].equals(v)) return i;
+        }
+        return -1;
+    }
+
+    private static boolean isKnownParamKey(String k) {
+        if (indexOf(KNOWN_PARAM_KEYS, k) >= 0) return true;
+        for (String[] a : PARAM_ALIASES) {
+            if (a[0].equals(k)) return true;
+        }
+        return false;
+    }
+
+    // 传输归一: 与 streamSettingsJson 同口径 (raw->tcp, h2/quic->xhttp)。
+    private static String normalizedNetwork(JSONObject p) {
+        String net = param(p, "type", "network").toLowerCase();
+        if (net.isEmpty() || "raw".equals(net)) return "tcp";
+        if ("h2".equals(net) || "http".equals(net) || "quic".equals(net)
+                || "splithttp".equals(net)) return "xhttp";
+        return indexOf(NET_TYPES, net) >= 0 ? net : "tcp";
+    }
+
+    private static String normalizedSecurity(JSONObject p, String type) {
+        String sec = param(p, "security").toLowerCase();
+        if ("xtls".equals(sec)) sec = "tls";
+        if (sec.isEmpty() && !param(p, "pbk", "publicKey").isEmpty()) {
+            sec = "reality";
+        }
+        if (sec.isEmpty() && "trojan".equals(type)) sec = "tls";
+        if (sec.isEmpty()) sec = "none";
+        return indexOf(SEC_TYPES, sec) >= 0 ? sec : "none";
+    }
+
+    // 导入 params 回填结构化字段 (规范键 -> 值), 别名归一到规范键。
+    private static JSONObject structuredFields(JSONObject p, String type)
+            throws Exception {
+        JSONObject f = new JSONObject();
+        String rawNet = param(p, "type", "network").toLowerCase();
+        f.put("type", normalizedNetwork(p));
+        f.put("security", normalizedSecurity(p, type));
+        f.put("sni", param(p, "sni", "serverName", "peer"));
+        f.put("path", param(p, "path"));
+        f.put("host", param(p, "host"));
+        f.put("flow", param(p, "flow"));
+        f.put("pbk", param(p, "pbk", "publicKey"));
+        f.put("sid", param(p, "sid", "shortId"));
+        f.put("fp", param(p, "fp", "fingerprint"));
+        f.put("alpn", param(p, "alpn"));
+        f.put("method", param(p, "method"));
+        String mode = param(p, "mode");
+        if (mode.isEmpty() && ("h2".equals(rawNet) || "http".equals(rawNet)
+                || "quic".equals(rawNet))) {
+            mode = "stream-one"; // 与 streamSettingsJson 的旧传输迁移一致
+        }
+        f.put("mode", mode);
+        f.put("extra", param(p, "extra"));
+        f.put("serviceName", param(p, "serviceName"));
+        f.put("authority", param(p, "authority"));
+        f.put("headerType", param(p, "headerType"));
+        f.put("seed", param(p, "seed"));
+        f.put("spx", param(p, "spx", "spiderX"));
+        f.put("encryption", param(p, "encryption"));
+        f.put("packetEncoding", param(p, "packetEncoding"));
+        f.put("aid", param(p, "aid", "alterId"));
+        f.put("scy", param(p, "scy", "cipher"));
+        f.put("ech", param(p, "ech", "echConfigList"));
+        f.put("pcs", param(p, "pcs", "pinnedPeerCertSha256"));
+        f.put("vcn", param(p, "vcn", "verifyPeerCertByName"));
+        return f;
+    }
+
+    // 高级参数: 表单不接管的剩余键, 原样保留可编辑。
+    private static JSONObject remainingParams(JSONObject p) throws Exception {
+        JSONObject r = new JSONObject();
+        Iterator<String> keys = p.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            if (!isKnownParamKey(k)) r.put(k, p.optString(k, ""));
+        }
+        return r;
+    }
+
+    // 保存组装: 高级参数打底, 隐藏的已知键保留原值 (切类型不丢),
+    // 可见字段覆盖 (空值删键), 别名统一删掉只留规范键。
+    private static JSONObject assembleParams(JSONObject original,
+                                             JSONObject advanced,
+                                             JSONObject visibleFields)
+            throws Exception {
+        JSONObject out = new JSONObject();
+        Iterator<String> ak = advanced.keys();
+        while (ak.hasNext()) {
+            String k = ak.next();
+            out.put(k, advanced.optString(k, ""));
+        }
+        Iterator<String> ok = original.keys();
+        while (ok.hasNext()) {
+            String k = ok.next();
+            String canon = k;
+            for (String[] a : PARAM_ALIASES) {
+                if (a[0].equals(k)) canon = a[1];
+            }
+            if (isKnownParamKey(k) && !visibleFields.has(canon)) {
+                out.put(k, original.optString(k, ""));
+            }
+        }
+        Iterator<String> fk = visibleFields.keys();
+        while (fk.hasNext()) {
+            String k = fk.next();
+            for (String[] a : PARAM_ALIASES) {
+                if (a[1].equals(k)) out.remove(a[0]);
+            }
+            String v = visibleFields.optString(k, "").trim();
+            if (v.isEmpty()) out.remove(k);
+            else out.put(k, v);
+        }
+        return out;
+    }
+
+    // 节点摘要: VLESS · xhttp+reality · host:port; SS 显示加密方式。
+    private static String nodeSummary(JSONObject n) {
+        String type = nodeType(n);
+        StringBuilder sb = new StringBuilder(nodeTypeLabel(type));
+        JSONObject p = nodeParams(n);
+        if ("ss".equals(type)) {
+            String m = param(p, "method");
+            if (!m.isEmpty()) sb.append(" · ").append(m);
+        } else if (!"tsubasa".equals(type) && !"socks".equals(type)) {
+            sb.append(" · ").append(normalizedNetwork(p));
+            String sec = normalizedSecurity(p, type);
+            if (!"none".equals(sec)) sb.append("+").append(sec);
+        }
+        sb.append(" · ").append(n.optString("server", ""));
+        return sb.toString();
     }
 
     // server 字段 host:port, 支持 [IPv6]:port。返回 {host, port}。
@@ -2652,7 +3085,8 @@ public class MainActivity extends Activity {
         } else {
             xrayLine = "Xray " + xs + " (自定义/导入版)";
         }
-        versionView.setText(yamaLine + "\n" + tsubasaLine + "\n"
+        versionView.setText("TsuXray App " + currentVersionName() + "\n"
+                + yamaLine + "\n" + tsubasaLine + "\n"
                 + xrayLine + "\n" + VER_HEV);
         if (yamaEntryBtn != null) {
             yamaEntryBtn.setText("隧道核心: "
@@ -2754,36 +3188,322 @@ public class MainActivity extends Activity {
         throw new Exception(errors.toString());
     }
 
+    // 界面只显示简短原因, 完整多线路错误进日志, 避免刷屏。
+    private static String shortErr(Exception e) {
+        String m = errText(e);
+        int http = m.indexOf("HTTP ");
+        if (http >= 0 && http + 8 <= m.length()) {
+            return m.substring(http, http + 8).trim();
+        }
+        if (m.contains("SocketTimeoutException")
+                || m.contains("timed out") || m.contains("timeout")) {
+            return "超时";
+        }
+        if (m.contains("UnknownHostException")) return "DNS 失败";
+        if (m.contains("ConnectException")) return "连接失败";
+        if (m.contains("SSL")) return "TLS 失败";
+        return "网络错误";
+    }
+
     private String latestTag(String repo) {
         try {
-            JSONObject o = new JSONObject(httpGet(
-                    "https://api.github.com/repos/" + repo + "/releases/latest"));
-            String tag = o.optString("tag_name", "");
-            if (tag.isEmpty()) return "查询失败(响应无 tag_name)";
-            return tag;
+            // releases/latest 排除 prerelease (tsubasa 只有 rc 版会 404),
+            // 改取 releases 列表第一个 (含 prerelease); 无 release 再查 tags。
+            JSONArray rels = new JSONArray(httpGet(
+                    "https://api.github.com/repos/" + repo
+                            + "/releases?per_page=5"));
+            for (int i = 0; i < rels.length(); i++) {
+                JSONObject o = rels.optJSONObject(i);
+                if (o == null) continue;
+                String tag = o.optString("tag_name", "");
+                if (!tag.isEmpty()) return tag;
+            }
+            JSONArray tags = new JSONArray(httpGet(
+                    "https://api.github.com/repos/" + repo
+                            + "/tags?per_page=1"));
+            for (int i = 0; i < tags.length(); i++) {
+                JSONObject o = tags.optJSONObject(i);
+                if (o == null) continue;
+                String name = o.optString("name", "");
+                if (!name.isEmpty()) return name;
+            }
+            return "无 release";
         } catch (Exception e) {
-            return "查询失败(" + e.getMessage() + ")";
+            LogBus.add("检查更新查询 " + repo + " 失败: " + errText(e));
+            return "查询失败(" + shortErr(e) + ")";
         }
     }
 
     private void checkUpdates() {
         updateView.setText("检查中…(优先走本机代理, 核心没启动则直连/镜像)");
         new Thread(() -> {
+            AppRelease app = fetchAppRelease();
             String yamabiko = latestTag("AFK-in-RL/yamabiko");
             String androidCore = latestTag("bigcow666/yamabiko");
             String tsubasa = latestTag("AFK-in-RL/tsubasa");
             String xray = latestTag("XTLS/Xray-core");
             String hev = latestTag("heiher/hev-socks5-tunnel");
-            String xrayNote = xray.startsWith("查询失败") ? ""
+            String xrayNote = (xray.startsWith("查询失败")
+                    || xray.equals("无 release")) ? ""
                     : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载");
-            String msg = "上游最新: yamabiko " + yamabiko + " / tsubasa " + tsubasa
+            String androidNote = (androidCore.startsWith("查询失败")
+                    || androidCore.equals("无 release")) ? ""
+                    : ", 在隧道核心页下载";
+            String appLine;
+            int cmp = app == null ? 0
+                    : compareVersion(app.tag, currentVersionName());
+            if (app == null) {
+                appLine = "App 当前版 " + currentVersionName() + ", 最新版查询失败";
+            } else if (cmp > 0) {
+                appLine = "App 当前版 " + currentVersionName() + ", 最新版 "
+                        + app.tag + " (有更新)";
+            } else if (cmp < 0) {
+                appLine = "App 当前版 " + currentVersionName() + ", 已发布最新版 "
+                        + app.tag + " (当前比已发布版新, 未发布)";
+            } else {
+                appLine = "App 当前版 " + currentVersionName() + ", 最新版 "
+                        + app.tag + " (已最新)";
+            }
+            String msg = appLine
+                    + "\n上游最新: yamabiko " + yamabiko + " / tsubasa " + tsubasa
                     + "\n安卓隧道核心 (bigcow666/yamabiko) " + androidCore
-                    + ", 在隧道核心页下载"
+                    + androidNote
                     + "\nXray " + xray + " (内置 " + VER_XRAY_BUILTIN
                     + xrayNote + ")"
                     + "\nhev " + hev + " (JNI 库, 随 App 更新)";
-            runOnUiThread(() -> updateView.setText(msg));
+            runOnUiThread(() -> {
+                updateView.setText(msg);
+                // 手动检查不受 24 小时节流和「不再提示此版本」限制。
+                if (app != null
+                        && compareVersion(app.tag, currentVersionName()) > 0) {
+                    showAppUpdateDialog(app);
+                }
+            });
         }, "check-update").start();
+    }
+
+    // ---------- App 本身更新 (bigcow666/tsuxray releases) ----------
+
+    private static class AppRelease {
+        String tag, body, htmlUrl, apkUrl, apkName;
+        long apkSize;
+    }
+
+    private String currentVersionName() {
+        try {
+            String v = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+            return v == null ? "0" : v;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    // 语义版本比较: 去 v 前缀, 按 . 分段比数字, 后缀 (-rc 等) 忽略。
+    private static int compareVersion(String a, String b) {
+        int[] x = versionParts(a), y = versionParts(b);
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            int xv = i < x.length ? x[i] : 0;
+            int yv = i < y.length ? y[i] : 0;
+            if (xv != yv) return xv < yv ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private static int[] versionParts(String v) {
+        if (v == null) return new int[0];
+        String t = v.trim();
+        if (t.startsWith("v") || t.startsWith("V")) t = t.substring(1);
+        int cut = t.length();
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '-' || c == '+' || c == ' ') { cut = i; break; }
+        }
+        String[] parts = t.substring(0, cut).split("\\.");
+        int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            try { out[i] = Integer.parseInt(parts[i].trim()); }
+            catch (Exception e) { out[i] = 0; }
+        }
+        return out;
+    }
+
+    private AppRelease fetchAppRelease() {
+        try {
+            JSONObject o = new JSONObject(httpGet(
+                    "https://api.github.com/repos/bigcow666/tsuxray/releases/latest"));
+            AppRelease r = new AppRelease();
+            r.tag = o.optString("tag_name", "");
+            if (r.tag.isEmpty()) return null;
+            r.body = o.optString("body", "");
+            r.htmlUrl = o.optString("html_url",
+                    "https://github.com/bigcow666/tsuxray/releases");
+            JSONArray assets = o.optJSONArray("assets");
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject a = assets.optJSONObject(i);
+                    if (a == null) continue;
+                    String name = a.optString("name", "");
+                    if (!name.toLowerCase().endsWith(".apk")) continue;
+                    // 优先 arm64 的 APK, 没有才用任意 APK。
+                    if (r.apkUrl == null
+                            || name.toLowerCase().contains("arm64")) {
+                        r.apkUrl = a.optString("browser_download_url", "");
+                        r.apkName = name;
+                        r.apkSize = a.optLong("size", 0);
+                        if (name.toLowerCase().contains("arm64")) break;
+                    }
+                }
+            }
+            return r;
+        } catch (Exception e) {
+            LogBus.add("App 更新检查失败: " + errText(e));
+            return null;
+        }
+    }
+
+    // 启动自动查一次, 24 小时节流, 失败静默。
+    private void maybeAutoCheckAppUpdate() {
+        long now = System.currentTimeMillis();
+        long last = prefs.getLong("appUpdateLastCheck", 0);
+        if (now - last < 24L * 3600 * 1000) return;
+        prefs.edit().putLong("appUpdateLastCheck", now).apply();
+        new Thread(() -> {
+            AppRelease r = fetchAppRelease();
+            if (r == null) return;
+            if (compareVersion(r.tag, currentVersionName()) <= 0) return;
+            if (r.tag.equals(prefs.getString("appUpdateSkipped", ""))) return;
+            runOnUiThread(() -> {
+                if (!isFinishing()) showAppUpdateDialog(r);
+            });
+        }, "app-update-check").start();
+    }
+
+    private void showAppUpdateDialog(AppRelease r) {
+        String notes = r.body == null ? "" : r.body.trim();
+        if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
+        String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
+                + (notes.isEmpty() ? "" : "\n\n" + notes);
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("TsuXray 有新版本")
+                .setMessage(msg)
+                .setPositiveButton("下载更新", (d, w) -> downloadAppUpdate(r))
+                .setNegativeButton("稍后", null)
+                .setNeutralButton("不再提示此版本", (d, w) ->
+                        prefs.edit().putString("appUpdateSkipped", r.tag).apply())
+                .show();
+    }
+
+    private void openReleasePage(AppRelease r) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(r.htmlUrl)));
+        } catch (Exception e) {
+            toast("打不开发布页: " + r.htmlUrl);
+        }
+    }
+
+    private void downloadAppUpdate(AppRelease r) {
+        if (r.apkUrl == null || r.apkUrl.isEmpty()) {
+            toast("发布里没有 APK 资产, 打开发布页手动下");
+            openReleasePage(r);
+            return;
+        }
+        TextView prog = text("准备下载 " + r.apkName + "…", 14, TXT, false);
+        prog.setPadding(dp(20), dp(16), dp(20), dp(16));
+        AlertDialog dlg = new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("下载更新 " + r.tag)
+                .setView(prog)
+                .setCancelable(false)
+                .create();
+        dlg.show();
+        new Thread(() -> {
+            StringBuilder errors = new StringBuilder();
+            for (Route route : routesFor(r.apkUrl)) {
+                try {
+                    HttpURLConnection c = openRoute(route, 10000, 60000, false);
+                    long total = c.getContentLengthLong();
+                    if (total <= 0) total = r.apkSize;
+                    File dir = new File(getCacheDir(), "updates");
+                    dir.mkdirs();
+                    File out = new File(dir, sanitizeName(r.apkName));
+                    long done = 0;
+                    long lastUi = 0;
+                    try (InputStream in = new BufferedInputStream(
+                            c.getInputStream());
+                         FileOutputStream fos = new FileOutputStream(out)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            fos.write(buf, 0, n);
+                            done += n;
+                            long now = System.currentTimeMillis();
+                            if (now - lastUi > 300) {
+                                lastUi = now;
+                                final long d = done, t = total;
+                                runOnUiThread(() -> prog.setText(
+                                        "经" + route.name + "下载中 "
+                                        + (d / 1048576) + " MB"
+                                        + (t > 0 ? " / " + (t / 1048576)
+                                                + " MB (" + (d * 100 / t)
+                                                + "%)" : "")));
+                            }
+                        }
+                    }
+                    if (out.length() < 1024 * 1024) {
+                        throw new Exception("下载文件太小, 疑似损坏");
+                    }
+                    runOnUiThread(() -> {
+                        dlg.dismiss();
+                        installDownloadedApk(out, r);
+                    });
+                    return;
+                } catch (Exception e) {
+                    if (errors.length() > 0) errors.append("; ");
+                    errors.append(route.name).append(" ").append(errText(e));
+                }
+            }
+            final String msg = errors.toString();
+            runOnUiThread(() -> {
+                dlg.dismiss();
+                toast("下载失败, 打开发布页手动下");
+                LogBus.add("App 更新下载失败: " + msg);
+                openReleasePage(r);
+            });
+        }, "app-update-download").start();
+    }
+
+    private void installDownloadedApk(File apk, AppRelease r) {
+        if (Build.VERSION.SDK_INT >= 26
+                && !getPackageManager().canRequestPackageInstalls()) {
+            // 没给「安装未知应用」权限: 先去设置授权, 回来 onResume 续装。
+            prefs.edit().putString("pendingInstallApk",
+                    apk.getAbsolutePath()).apply();
+            toast("请允许 TsuXray 安装未知应用, 返回后自动继续");
+            try {
+                Intent i = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } catch (Exception e) {
+                openReleasePage(r);
+            }
+            return;
+        }
+        launchInstaller(apk);
+    }
+
+    private void launchInstaller(File apk) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(UpdateFileProvider.uriFor(apk),
+                    "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("拉起安装器失败: " + errText(e));
+            LogBus.add("拉起安装器失败: " + errText(e));
+        }
     }
 
     // ---------- core list pages ----------
@@ -3425,6 +4145,40 @@ public class MainActivity extends Activity {
         sp.setBackground(rounded(FIELD, dp(10)));
         sp.setPadding(dp(8), dp(6), dp(8), dp(6));
         return sp;
+    }
+
+    // 值下拉: 空值显示「(默认)」; 导入值不在预设里时动态加一项不丢。
+    private Spinner valueSpinner(String[] values, String current) {
+        List<String> vals = new ArrayList<>();
+        for (String v : values) vals.add(v);
+        if (current != null && !current.isEmpty() && !vals.contains(current)) {
+            vals.add(current);
+        }
+        String[] labels = new String[vals.size()];
+        for (int i = 0; i < vals.size(); i++) {
+            labels[i] = vals.get(i).isEmpty() ? "(默认)" : vals.get(i);
+        }
+        Spinner sp = spinner(labels, Math.max(0, vals.indexOf(
+                current == null ? "" : current)));
+        sp.setTag(vals.toArray(new String[0]));
+        return sp;
+    }
+
+    private static String spinnerValue(Spinner sp) {
+        String[] vals = (String[]) sp.getTag();
+        int pos = sp.getSelectedItemPosition();
+        return vals != null && pos >= 0 && pos < vals.length ? vals[pos] : "";
+    }
+
+    // 表单字段行: 标签+控件包一层, 整行显隐。
+    private LinearLayout fieldRow(LinearLayout parent, String labelText,
+                                  View control) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.addView(label(labelText));
+        row.addView(control);
+        parent.addView(row);
+        return row;
     }
 
     private Button smallButton(String s) {

@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
@@ -28,6 +29,13 @@ public class CoreService extends Service {
     private static final int NOTIF_ID = 1;
 
     public static volatile boolean running = false;
+    // 隧道实际传输: ""=未建立/连接中, "udp", "tcp"(显式), "tcp-fallback"(auto 回退)。
+    // 由核心日志行判定 (yamabiko socksmode.go):
+    //   transport=auto -> UDP established
+    //   transport=auto -> UDP timed out, using TCP
+    // 显式 udp/tcp 无专用日志, listening 出现即已建立, 按配置 transport 定。
+    public static volatile String tunnelTransport = "";
+    private volatile String configuredTransport = "auto";
 
     private Process process;
     private Process xrayProcess;
@@ -47,6 +55,16 @@ public class CoreService extends Service {
     private boolean serviceRestarting = false;
     private boolean serviceRestartAgain = false;
     private volatile int stopEpoch = 0;
+    // 异常退出自动重启: 退避封顶 60 秒, 连续失败 8 次停下等手动启动,
+    // 避免配置错误时无限高速重启刷日志。
+    private static final long[] RESTART_BACKOFF_MS = {2000, 5000, 10000, 30000, 60000};
+    private static final int MAX_AUTO_RESTARTS = 8;
+    private int coreFailures = 0;
+    private int xrayFailures = 0;
+    private volatile long coreStartedAt = 0;
+    private volatile long xrayStartedAt = 0;
+    // stopXray 递增; 主动停 Xray 时其读线程靠它识别, 不误触发自动重启。
+    private volatile int xrayEpoch = 0;
 
     @Override
     public IBinder onBind(Intent intent) { return null; }
@@ -56,6 +74,7 @@ public class CoreService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopEpoch++;
             stopRequested = true;
+            setDesiredRunning(false);
             stopCore();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -63,13 +82,29 @@ public class CoreService extends Service {
         }
         boolean restart = intent != null
                 && ACTION_RESTART.equals(intent.getAction());
-        if (intent != null) {
+        if (intent != null && intent.getAction() != null) {
             tunEnabled = intent.getBooleanExtra("tun", false);
             socksPort = intent.getIntExtra("port", 1080);
             String b = intent.getStringExtra("bypass");
             bypass = b == null ? "" : b;
             appMode = intent.getIntExtra("appMode", 0);
             noYamabiko = intent.getBooleanExtra("noYamabiko", false);
+            persistRuntimeParams();
+            if (!restart) {
+                // 手动启动清失败计数; 配置重启保留, 避免改配置绕过退避上限。
+                coreFailures = 0;
+                xrayFailures = 0;
+            }
+        } else {
+            // START_STICKY 被系统杀后以 null intent 重启: 按持久化参数恢复,
+            // 含 TUN。期望状态已清(手动停止过)则不拉起。
+            if (!loadRuntimeParams()) {
+                startForegroundWithNotification();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            LogBus.add("服务被系统重启, 按上次参数恢复 (TUN=" + tunEnabled + ")");
         }
         startForegroundWithNotification();
         if (restart) {
@@ -112,6 +147,144 @@ public class CoreService extends Service {
         return START_STICKY;
     }
 
+    private void persistRuntimeParams() {
+        getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                .putBoolean("runtimeDesired", true)
+                .putBoolean("runtimeTun", tunEnabled)
+                .putInt("runtimePort", socksPort)
+                .putString("runtimeBypass", bypass)
+                .putInt("runtimeAppMode", appMode)
+                .putBoolean("runtimeNoYamabiko", noYamabiko)
+                .apply();
+    }
+
+    private void setDesiredRunning(boolean desired) {
+        getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                .putBoolean("runtimeDesired", desired)
+                .apply();
+    }
+
+    private boolean loadRuntimeParams() {
+        SharedPreferences prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        if (!prefs.getBoolean("runtimeDesired", false)) return false;
+        tunEnabled = prefs.getBoolean("runtimeTun", true);
+        socksPort = prefs.getInt("runtimePort", 1080);
+        bypass = prefs.getString("runtimeBypass", "");
+        appMode = prefs.getInt("runtimeAppMode", 0);
+        noYamabiko = prefs.getBoolean("runtimeNoYamabiko", false);
+        return true;
+    }
+
+    private boolean desiredRunning() {
+        return getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("runtimeDesired", false);
+    }
+
+    private void ensureWakeLock() {
+        if (wakeLock == null) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    "tsuxray:core");
+            wakeLock.setReferenceCounted(false);
+        }
+        if (!wakeLock.isHeld()) wakeLock.acquire();
+    }
+
+    private long backoffMs(int failures) {
+        int idx = Math.min(Math.max(failures - 1, 0),
+                RESTART_BACKOFF_MS.length - 1);
+        return RESTART_BACKOFF_MS[idx];
+    }
+
+    private void giveUpAutoRestart(String what) {
+        LogBus.add(what + "连续失败 " + MAX_AUTO_RESTARTS
+                + " 次, 停止自动重启, 请检查节点/配置后手动启动");
+        setDesiredRunning(false);
+        stopRequested = true;
+        stopCore();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    // 隧道核心异常退出后整栈重启。epoch/generation 任一变化
+    // (手动停止/配置重启) 都取消这次自动重启。
+    private void scheduleCoreRestart(int gen, int epoch) {
+        if (coreStartedAt > 0
+                && System.currentTimeMillis() - coreStartedAt > 60000) coreFailures = 0;
+        coreStartedAt = 0;
+        coreFailures++;
+        if (coreFailures > MAX_AUTO_RESTARTS) {
+            giveUpAutoRestart("隧道核心");
+            return;
+        }
+        long delay = backoffMs(coreFailures);
+        LogBus.add("隧道核心异常退出, " + (delay / 1000)
+                + " 秒后自动重启 (第 " + coreFailures + " 次)");
+        running = true; // 退避期间仍算运行中, 手动停止可取消
+        ensureWakeLock();
+        Thread t = new Thread(() -> {
+            try { Thread.sleep(delay); } catch (Exception ignored) {}
+            synchronized (CoreService.this) {
+                if (stopRequested || epoch != stopEpoch || gen != generation
+                        || !desiredRunning()) return;
+                startCore();
+            }
+        }, "core-auto-restart");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // Xray 异常退出后只重启 Xray 并重建 TUN, 隧道核心不动;
+    // 非隧道节点则整栈就是 Xray, 同样走这里。
+    private void scheduleXrayRestart(int gen, int epoch) {
+        if (xrayStartedAt > 0
+                && System.currentTimeMillis() - xrayStartedAt > 60000) xrayFailures = 0;
+        xrayStartedAt = 0;
+        xrayFailures++;
+        if (xrayFailures > MAX_AUTO_RESTARTS) {
+            giveUpAutoRestart("Xray 核心");
+            return;
+        }
+        long delay = backoffMs(xrayFailures);
+        LogBus.add("Xray 异常退出, " + (delay / 1000)
+                + " 秒后自动重启 (第 " + xrayFailures + " 次)");
+        running = true;
+        ensureWakeLock();
+        stopTunService(); // 先拆 TUN, 避免流量进黑洞
+        Thread t = new Thread(() -> {
+            try { Thread.sleep(delay); } catch (Exception ignored) {}
+            synchronized (CoreService.this) {
+                if (stopRequested || epoch != stopEpoch || gen != generation
+                        || !desiredRunning()) return;
+            }
+            int xrayPort = startXray();
+            synchronized (CoreService.this) {
+                if (stopRequested || epoch != stopEpoch || gen != generation
+                        || !desiredRunning()) {
+                    stopXray();
+                    return;
+                }
+                if (xrayPort <= 0) {
+                    scheduleXrayRestart(gen, epoch);
+                    return;
+                }
+                if (tunEnabled) {
+                    tunStarted = true;
+                    Intent ti = new Intent(CoreService.this, TunService.class);
+                    ti.setAction(TunService.ACTION_START);
+                    ti.putExtra("port", xrayPort);
+                    ti.putExtra("bypass", bypass);
+                    ti.putExtra("appMode", appMode);
+                    startService(ti);
+                } else {
+                    LogBus.add("SOCKS 代理已就绪 127.0.0.1:" + xrayPort);
+                }
+            }
+        }, "xray-auto-restart");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void startForegroundWithNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm.getNotificationChannel(CHANNEL) == null) {
@@ -137,21 +310,17 @@ public class CoreService extends Service {
 
     // 非隧道节点: 不起 yamabiko, Xray 出站直接用节点协议。
     private synchronized void startXrayOnly() {
+        tunnelTransport = "";
         running = true;
-        PowerManager pm = getSystemService(PowerManager.class);
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                "tsuxray:core");
-        wakeLock.setReferenceCounted(false);
-        wakeLock.acquire();
+        ensureWakeLock();
         final int gen = generation;
+        final int epoch = stopEpoch;
         Thread t = new Thread(() -> {
             int xrayPort = startXray();
             if (gen != generation) return; // 已被新一轮重启取代
             if (xrayPort <= 0) {
-                LogBus.add("Xray 规则核心启动失败, 连接停止");
-                running = false;
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                stopSelf();
+                LogBus.add("Xray 规则核心启动失败");
+                scheduleXrayRestart(gen, epoch);
                 return;
             }
             if (tunEnabled && !stopRequested) {
@@ -184,17 +353,13 @@ public class CoreService extends Service {
 
     private synchronized void startCoreAttempt(File downloaded) {
         try {
-            if (wakeLock == null) {
-                PowerManager pm = getSystemService(PowerManager.class);
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                        "tsuxray:core");
-                wakeLock.setReferenceCounted(false);
-            }
-            if (!wakeLock.isHeld()) wakeLock.acquire();
+            ensureWakeLock();
 
             listeningSeen = false;
             tunStarted = false;
+            tunnelTransport = "";
             File cfg = new File(getFilesDir(), "config.toml");
+            configuredTransport = readConfiguredTransport(cfg);
             String[] cmd;
             if (downloaded != null) {
                 // filesDir binaries cannot exec directly (W^X); run via the
@@ -213,6 +378,7 @@ public class CoreService extends Service {
             pb.redirectErrorStream(true);
             pb.directory(getFilesDir());
             process = pb.start();
+            coreStartedAt = System.currentTimeMillis();
             running = true;
 
             final Process p = process;
@@ -239,19 +405,37 @@ public class CoreService extends Service {
                     while ((line = br.readLine()) != null) {
                         LogBus.add(line);
                         if (gen != generation) continue;
-                        if (line.contains("listening")) listeningSeen = true;
-                        if (tunEnabled && !tunStarted
-                                && line.contains("listening")) {
+                        if (line.contains("transport=auto -> UDP established")) {
+                            tunnelTransport = "udp";
+                        } else if (line.contains(
+                                "transport=auto -> UDP timed out, using TCP")) {
+                            tunnelTransport = "tcp-fallback";
+                        }
+                        if (line.contains("listening")) {
+                            listeningSeen = true;
+                            if (tunnelTransport.isEmpty()
+                                    && ("udp".equals(configuredTransport)
+                                    || "tcp".equals(configuredTransport))) {
+                                tunnelTransport = configuredTransport;
+                            }
+                        }
+                        if (!tunStarted && line.contains("listening")) {
                             tunStarted = true;
                             int xrayPort = startXray();
-                            Intent ti = new Intent(CoreService.this,
-                                    TunService.class);
-                            ti.setAction(TunService.ACTION_START);
-                            ti.putExtra("port",
-                                    xrayPort > 0 ? xrayPort : socksPort);
-                            ti.putExtra("bypass", bypass);
-                            ti.putExtra("appMode", appMode);
-                            startService(ti);
+                            if (xrayPort <= 0) {
+                                // Xray 起不来不建 TUN 直连, 退避重试 Xray,
+                                // 避免无规则直连或黑洞。
+                                LogBus.add("Xray 启动失败, 隧道保持, 重试 Xray");
+                                scheduleXrayRestart(gen, stopEpoch);
+                            } else if (tunEnabled) {
+                                Intent ti = new Intent(CoreService.this,
+                                        TunService.class);
+                                ti.setAction(TunService.ACTION_START);
+                                ti.putExtra("port", xrayPort);
+                                ti.putExtra("bypass", bypass);
+                                ti.putExtra("appMode", appMode);
+                                startService(ti);
+                            }
                         }
                     }
                 } catch (Exception ignored) {
@@ -264,17 +448,22 @@ public class CoreService extends Service {
                         return; // 旧进程退出, 新一轮已接管, 不做清理
                     }
                     process = null;
+                    tunnelTransport = "";
                     stopTunService();
                     stopXray();
-                    if (wasDownloaded && !listeningSeen && !stopRequested) {
+                    if (stopRequested || !desiredRunning()) {
+                        running = false;
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                        stopSelf();
+                        return;
+                    }
+                    if (wasDownloaded && !listeningSeen) {
                         LogBus.add("下载/导入版隧道核心启动失败, 回退内置核心");
                         startCoreAttempt(null);
                         return;
                     }
-                    running = false;
+                    scheduleCoreRestart(gen, stopEpoch);
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                stopSelf();
             }, "core-reader");
             reader.setDaemon(true);
             reader.start();
@@ -285,10 +474,25 @@ public class CoreService extends Service {
                 startCoreAttempt(null);
                 return;
             }
+            if (!stopRequested && desiredRunning()) {
+                scheduleCoreRestart(generation, stopEpoch);
+                return;
+            }
             running = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
+    }
+
+    private static String readConfiguredTransport(File cfg) {
+        try {
+            String text = new String(java.nio.file.Files.readAllBytes(
+                    cfg.toPath()), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "(?m)^\\s*transport\\s*=\\s*\"([^\"]+)\"").matcher(text);
+            if (m.find()) return m.group(1).trim().toLowerCase();
+        } catch (Exception ignored) {}
+        return "auto";
     }
 
     private int startXray() {
@@ -320,10 +524,10 @@ public class CoreService extends Service {
             LogBus.add("启动规则核心 Xray (内置), 入站端口 " + xrayPort);
             int port = tryStartXray(new String[]{bin, "run", "-c", cfg.getAbsolutePath()}, xrayPort);
             if (port > 0) return port;
-            LogBus.add("Xray 启动超时, TUN 将直连 SOCKS 无规则");
+            LogBus.add("Xray 启动超时");
             return -1;
         } catch (Exception e) {
-            LogBus.add("Xray 启动失败: " + e + ", TUN 将直连 SOCKS 无规则");
+            LogBus.add("Xray 启动失败: " + e);
             return -1;
         }
     }
@@ -337,6 +541,9 @@ public class CoreService extends Service {
             xrayProcess = pb.start();
             xrayReady = false;
             final Process xp = xrayProcess;
+            final int xgen = generation;
+            final int xepoch = xrayEpoch;
+            final int epoch = stopEpoch;
             Thread xr = new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(
                         new InputStreamReader(xp.getInputStream(), StandardCharsets.UTF_8))) {
@@ -344,12 +551,17 @@ public class CoreService extends Service {
                     while ((line = br.readLine()) != null) LogBus.add("[xray] " + line);
                 } catch (Exception ignored) {}
                 LogBus.add("Xray 规则核心已退出");
-                if (noYamabiko && xrayReady && xrayProcess == xp
-                        && running && !stopRequested) {
-                    running = false;
-                    stopTunService();
-                    stopForeground(STOP_FOREGROUND_REMOVE);
-                    stopSelf();
+                synchronized (CoreService.this) {
+                    // 主动停(stopXray 递增 xrayEpoch)/配置重启/手动停止
+                    // 都不触发; 只有就绪后异常退出才自动重启。
+                    // 启动期失败由调用方 scheduleXrayRestart 处理, 不重复。
+                    if (xrayReady && xrayProcess == xp && xepoch == xrayEpoch
+                            && xgen == generation && running && !stopRequested
+                            && desiredRunning()) {
+                        xrayProcess = null;
+                        xrayReady = false;
+                        scheduleXrayRestart(xgen, epoch);
+                    }
                 }
             }, "xray-reader");
             xr.setDaemon(true);
@@ -362,6 +574,7 @@ public class CoreService extends Service {
                 try (Socket sock = new Socket()) {
                     sock.connect(new InetSocketAddress("127.0.0.1", xrayPort), 200);
                     xrayReady = true;
+                    xrayStartedAt = System.currentTimeMillis();
                     LogBus.add("Xray 规则核心就绪");
                     return xrayPort;
                 } catch (Exception e) {
@@ -386,6 +599,8 @@ public class CoreService extends Service {
     }
 
     private void stopXray() {
+        xrayEpoch++;
+        xrayReady = false;
         if (xrayProcess != null) {
             xrayProcess.destroy();
             try {
@@ -407,6 +622,7 @@ public class CoreService extends Service {
     }
 
     private synchronized void stopCore() {
+        tunnelTransport = "";
         stopRequested = true;
         generation++;
         xrayReady = false;
