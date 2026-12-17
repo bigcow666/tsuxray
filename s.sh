@@ -140,7 +140,8 @@ download_bin() {
         | grep -m1 '"tag_name"' | cut -d'"' -f4)
     [ -n "$tag" ] || tag=v1.0.0-rc.2.5
     echo "下载官方 tsubasa $tag (linux-$arch)..."
-    url="https://github.com/AFK-in-RL/tsubasa/releases/download/$tag/tsubasa-$tag-linux-$arch.tar.gz"
+    local ver=${tag#v}
+    url="https://github.com/AFK-in-RL/tsubasa/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
     tmp=$(mktemp -d)
     if ! curl -fSL --max-time 120 -o "$tmp/t.tar.gz" "$url" || [ ! -s "$tmp/t.tar.gz" ]; then
         die "下载失败: $url"; rm -rf "$tmp"; return 1
