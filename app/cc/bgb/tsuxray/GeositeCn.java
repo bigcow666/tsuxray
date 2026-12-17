@@ -45,6 +45,27 @@ public final class GeositeCn {
     private static final String GEOSITE_NAME = "geosite.dat";
     // Loyalsoldier 的 CN 条目有六千多条; 远低于此说明文件截断/损坏。
     private static final int MIN_DOMAINS = 100;
+    // 外国黑名单 (与 Go 核心 foreignSuffixes 同口径): 更新版
+    // geosite:cn 会带 google/github 等外国域名 (中国镜像), 写进
+    // smart 表会让智能 DNS 问国内解析并学直连 (github 直连事故)。
+    // 生成时剔除; 旧文件含黑名单行时 ensure 强制重新生成。
+    private static final String[] FOREIGN = {
+            "google.com", "googleapis.com", "gstatic.com",
+            "googlevideo.com", "googleusercontent.com",
+            "googlesyndication.com", "doubleclick.net",
+            "youtube.com", "ytimg.com", "facebook.com", "fbcdn.net",
+            "instagram.com", "twitter.com", "telegram.org",
+            "github.com", "githubusercontent.com", "githubassets.com",
+            "github.io", "github.dev", "github.blog"};
+
+    static boolean isForeign(String name) {
+        for (String s = name; ; ) {
+            for (String f : FOREIGN) if (f.equals(s)) return true;
+            int dot = s.indexOf('.');
+            if (dot < 0) return false;
+            s = s.substring(dot + 1);
+        }
+    }
 
     private static final Object LOCK = new Object();
     private static boolean ensuring = false;
@@ -94,7 +115,8 @@ public final class GeositeCn {
             File dat = new File(ctx.getFilesDir(), GEOSITE_NAME);
             boolean fresh = out.isFile() && out.length() > 0
                     && (!dat.isFile()
-                            || out.lastModified() >= dat.lastModified());
+                            || out.lastModified() >= dat.lastModified())
+                    && !containsForeign(out);
             if (!fresh) regenerateLocked(ctx);
             return out;
         }
@@ -171,8 +193,26 @@ public final class GeositeCn {
      * 条数过少或解析出错时抛 IOException 且不动旧文件。
      * 调用方负责关闭 in。
      */
+    // 旧版生成的 smart 表可能含外国黑名单行 (github 等), 时间戳
+    // 看着新也不能用, 须重新生成剔除。
+    private static boolean containsForeign(File out) {
+        try {
+            String text = new String(Files.readAllBytes(out.toPath()),
+                    StandardCharsets.UTF_8);
+            for (String line : text.split("\n")) {
+                if (isForeign(line.trim().toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            return true; // 读不了就重新生成
+        }
+        return false;
+    }
+
     static Result generate(File dir, InputStream in) throws IOException {
         Result r = parse(in);
+        r.domains.removeIf(GeositeCn::isForeign);
         // 保底: 小米安装器/系统服务域名, geodata 更新丢条目也不丢
         for (String d : new String[]{"miui.com", "xiaomi.com",
                 "xiaomi.net", "mi.com"}) r.domains.add(d);

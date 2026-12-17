@@ -51,6 +51,9 @@ public class CoreService extends Service {
     public static volatile String tunnelTransport = "";
     // 切换状态供 MainActivity 收尾提示, 不靠固定延时猜。
     public static volatile boolean switchInProgress = false;
+    // 智能 DNS 解析失败已自动关闭, 待 MainActivity 弹窗提示并同步
+    // 开关 UI (后台时先关开关+重启连接, 回前台再提示)。
+    public static volatile boolean smartDnsAutoOffPending = false;
     public static volatile boolean switchSuccess = false;
     public static volatile long switchDoneAt = 0;
 
@@ -292,6 +295,10 @@ public class CoreService extends Service {
         Stack target = (switchInProgress && next != null && next.integrated)
                 ? next : active;
         if (target == null || !target.integrated) return;
+        if (line.contains("smart-dns-failed")) {
+            onSmartDnsFailed();
+            return;
+        }
         if (line.contains("transport=auto -> UDP established")) {
             target.transport = "udp";
             if (target == active) tunnelTransport = "udp";
@@ -299,6 +306,63 @@ public class CoreService extends Service {
                 "transport=auto -> UDP timed out, using TCP")) {
             target.transport = "tcp-fallback";
             if (target == active) tunnelTransport = "tcp-fallback";
+        }
+    }
+
+    // 智能 DNS 解析失败 (核心日志 smart-dns-failed: 国内解析连续
+    // 无应答): 自动关开关并提示, 不等用户自己发现连不上再关。
+    // prefs 先关 (下次写配置不再带智能表), 当前配置文件里智能表
+    // 行直接摘掉后杀 TUN 重建, 连接立即恢复普通分流; 旧连接由
+    // 核心孤儿 RST 逼应用重连, 不用重启其它 App。提示走通知 +
+    // MainActivity 回前台弹窗同步开关。
+    private void onSmartDnsFailed() {
+        SharedPreferences prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        if (!prefs.getBoolean("smartDns", false)) return;
+        prefs.edit().putBoolean("smartDns", false).apply();
+        smartDnsAutoOffPending = true;
+        LogBus.add("智能 DNS 解析失败, 已自动关闭智能 DNS 并重启连接 "
+                + "(设置→规则与分应用可手动再打开)");
+        updateNotificationText("智能 DNS 已自动关闭",
+                "解析失败, 已关智能 DNS 并重启连接");
+        Stack a = active;
+        Stack n = next;
+        if (a != null) stripSmartFromConfig(a.configFile);
+        if (n != null && n != a) stripSmartFromConfig(n.configFile);
+        if (a != null && a.integrated && running && !switchInProgress
+                && !stopRequested && desiredRunning()) {
+            rebuildTunNow(a, "智能 DNS 解析失败, 关闭后重启连接");
+        }
+    }
+
+    // 从集成配置文件摘掉智能表路径行 (direct-domains/smart-domains),
+    // 其余原样: CoreService 不重写整份配置 (那是 MainActivity 的活),
+    // 只摘这一行让重建的核心不加载智能表。
+    private void stripSmartFromConfig(String configFile) {
+        if (configFile == null) return;
+        try {
+            File f = new File(getFilesDir(), configFile);
+            if (!f.isFile()) return;
+            String text = new String(java.nio.file.Files.readAllBytes(
+                    f.toPath()), StandardCharsets.UTF_8);
+            StringBuilder out = new StringBuilder();
+            boolean changed = false;
+            for (String line : text.split("\n", -1)) {
+                String t = line.trim();
+                if (t.startsWith("direct-domains =")
+                        || t.startsWith("smart-domains =")) {
+                    changed = true;
+                    continue;
+                }
+                out.append(line).append("\n");
+            }
+            if (changed) {
+                try (FileOutputStream o = new FileOutputStream(f)) {
+                    o.write(out.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                LogBus.add("已从 " + configFile + " 摘掉智能 DNS 表路径");
+            }
+        } catch (Exception e) {
+            LogBus.add("摘智能 DNS 配置行失败 (" + configFile + "): " + e);
         }
     }
 
@@ -1635,7 +1699,7 @@ public class CoreService extends Service {
     // 建空文件兜底, 核心至少能起 (智能 DNS 无表, 看日志)。
     private void ensureSmartDomainsFile() {
         if (!getSharedPreferences("cfg", MODE_PRIVATE)
-                .getBoolean("smartDns", true)) {
+                .getBoolean("smartDns", false)) {
             return;
         }
         try {

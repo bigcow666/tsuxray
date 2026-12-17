@@ -213,6 +213,22 @@ public class MainActivity extends Activity {
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
     private static final String DEFAULT_DNS_DIRECT = "https://223.5.5.5/dns-query";
+    // GitHub 家族外国黑名单 (与 Go 核心 foreignSuffixes 同口径):
+    // 更新版 geosite:cn 带 github.com, 国内直连模式下 geosite:cn
+    // 直连规则/DNS 会把 GitHub 拖直连。Xray 侧在 geosite:cn 前
+    // 显式代理 + 代理 DNS 优先; 手动规则仍优先于它。
+    private static final String[] GITHUB_SUFFIXES = {
+            "github.com", "githubusercontent.com", "githubassets.com",
+            "github.io", "github.dev", "github.blog"};
+
+    private static String githubDomainJson() {
+        StringBuilder sb = new StringBuilder();
+        for (String s : GITHUB_SUFFIXES) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(JSONObject.quote("domain:" + s));
+        }
+        return sb.toString();
+    }
 
     private SharedPreferences prefs;
     private JSONArray nodes = new JSONArray();
@@ -353,6 +369,15 @@ public class MainActivity extends Activity {
         e.apply();
     }
 
+    // 智能 DNS 默认改关: 老用户 prefs 里已存 true (旧默认开),
+    // 一次性关掉; 标记置位后不再动, 用户之后手动打开不会被关走。
+    private void migrateSmartDnsDefaultOff() {
+        if (prefs.getBoolean("smartDnsOffMigrated", false)) return;
+        prefs.edit().putBoolean("smartDnsOffMigrated", true)
+                .putBoolean("smartDns", false).apply();
+        LogBus.add("智能 DNS 已默认关闭 (设置→规则与分应用可手动打开)");
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -370,6 +395,7 @@ public class MainActivity extends Activity {
                     System.currentTimeMillis()).apply();
         }
         migrateDnsDirectDefault();
+        migrateSmartDnsDefaultOff();
         applyThemeColors();
         migrateLegacyCore();
         loadNodes();
@@ -839,18 +865,28 @@ public class MainActivity extends Activity {
         dnsCard.addView(dnsProxyInput);
 
         LinearLayout ruleCard = card(page, "规则与分应用");
+        TextView priorityNote = text("分流优先级 (从高到低, 高的命中就不看低的):\n"
+                + "① 手动规则 (下面输入的 direct/proxy/block, 双核心生效)\n"
+                + "② 规则模式三档 (国内直连 / 全局代理 / 全局直连)\n"
+                + "③ 智能判断 (智能 DNS, 只在国内直连档兜底分类)\n"
+                + "三者不叠加: 手动规则写了就按手动走, 没写的才看三档, "
+                + "三档国内直连时没分清的才靠智能判断。全局代理/全局直连下智能判断不参与, "
+                + "但手动规则照样优先 (如全局代理下 direct 规则仍直连)。",
+                12, SUB, false);
+        priorityNote.setPadding(0, dp(2), 0, dp(6));
+        ruleCard.addView(priorityNote);
         tunSwitch = switchRow(ruleCard, "TUN 全局模式 (只影响 Xray 普通节点, tsubasa 节点始终 TUN 网关)",
                 prefs.getBoolean("tun", true));
-        ruleCard.addView(label("规则模式"));
+        ruleCard.addView(label("规则模式 (优先级 ②, 三档选一)"));
         ruleSpinner = spinner(RULE_MODES, prefs.getInt("ruleMode", 0));
         ruleCard.addView(ruleSpinner);
         ruleCard.addView(label("IPv6"));
         ipv6Spinner = spinner(IPV6_MODES, prefs.getInt("ipv6Mode", 0));
         ruleCard.addView(ipv6Spinner);
         smartDnsSwitch = switchRow(ruleCard,
-                "智能 DNS (tsubasa 国内直连模式: 国内域名国内解析、未知域名隧道探针分类; 手动规则优先)",
-                prefs.getBoolean("smartDns", true));
-        ruleCard.addView(label("手动分流规则 (每行一条, 双核心生效, 优先于规则模式/智能 DNS)"));
+                "智能判断 / 智能 DNS (默认关, 连接失败请关闭此项; 优先级 ③ 最低, 只在国内直连档兜底: 国内域名国内解析、未知域名隧道探针分类)",
+                prefs.getBoolean("smartDns", false));
+        ruleCard.addView(label("手动分流规则 (优先级 ① 最高, 每行一条, 双核心生效)"));
         manualRulesInput = input(prefs.getString("manualRules", ""),
                 "direct example.com\nproxy google.com\nblock ads.example.com\ndirect 203.0.113.0/24");
         manualRulesInput.setSingleLine(false);
@@ -2357,6 +2393,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        checkSmartDnsAutoOff();
         activityResumed = true;
         rebuildLogView();
         refreshHome();
@@ -2382,7 +2419,22 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    // 智能 DNS 解析失败被 CoreService 自动关闭后: 同步开关 UI 并
+    // 弹窗提示。prefs 已关、连接已由 CoreService 重启, 这里只同步
+    // 界面, setChecked 触发的 saveSettings 因 prefs 已是关不会再
+    // 触发第二次重启。
+    private void checkSmartDnsAutoOff() {
+        if (!CoreService.smartDnsAutoOffPending) return;
+        CoreService.smartDnsAutoOffPending = false;
+        if (smartDnsSwitch != null && smartDnsSwitch.isChecked()) {
+            smartDnsSwitch.setChecked(false);
+        }
+        toast("智能 DNS 解析失败, 已自动关闭并重启连接");
+        LogBus.add("提示: 智能 DNS 解析失败已自动关闭, 开关已同步为关");
+    }
+
     private void tickLoop() {
+        checkSmartDnsAutoOff();
         pollStatus();
         statusHandler.postDelayed(tickRunnable, 1000);
     }
@@ -2800,7 +2852,7 @@ public class MainActivity extends Activity {
                     + prefs.getInt("ipv6Mode", 0) + "|"
                     + prefs.getInt("heartbeatMode", 0) + "|"
                     + fecTargetText() + "|"
-                    + prefs.getBoolean("smartDns", true) + "|"
+                    + prefs.getBoolean("smartDns", false) + "|"
                     + prefs.getString("manualRules", "") + "|"
                     + prefs.getInt("appMode", 0);
         }
@@ -2946,7 +2998,7 @@ public class MainActivity extends Activity {
                         == prefs.getInt("appMode", 0))
                 && (smartDnsSwitch == null
                     || smartDnsSwitch.isChecked()
-                        == prefs.getBoolean("smartDns", true))
+                        == prefs.getBoolean("smartDns", false))
                 && (fecTargetInput == null
                     || normalizeFecTarget(
                             fecTargetInput.getText().toString())
@@ -2973,7 +3025,7 @@ public class MainActivity extends Activity {
                         ? prefs.getInt("appMode", 0)
                         : appModeSpinner2.getSelectedItemPosition())
                 .putBoolean("smartDns", smartDnsSwitch == null
-                        ? prefs.getBoolean("smartDns", true)
+                        ? prefs.getBoolean("smartDns", false)
                         : smartDnsSwitch.isChecked())
                 // 手动规则不随其它设置自动保存, 只点保存按钮落盘,
                 // 免得编辑/粘贴中途被开关/失焦触发的保存带走。
@@ -3212,7 +3264,7 @@ public class MainActivity extends Activity {
                 LogBus.add("手动分流规则 " + parseManualRules(
                         prefs.getString("manualRules", "")).size()
                         + " 条 (优先于模式), 智能 DNS "
-                        + (prefs.getBoolean("smartDns", true) ? "开" : "关"));
+                        + (prefs.getBoolean("smartDns", false) ? "开" : "关"));
             } catch (Exception ignored) {}
             LogBus.add("IPv6: 集成配置 route.ipv6="
                     + (ipv6Mode == 2 ? "direct (允许, 绕隧道直连)"
@@ -3517,7 +3569,7 @@ i.putExtra("integrated", tsu);
             }
             sb.append("]\n");
         }
-        if (prefs.getBoolean("smartDns", true)) {
+        if (prefs.getBoolean("smartDns", false)) {
             sb.append("direct-domains = \"") // 旧键名兼容下载版旧核心 (它认识但忽略, 智能不生效也能起)
                     .append(tomlEscape(new File(getFilesDir(),
                             GeositeCn.OUTPUT_NAME).getAbsolutePath()))
@@ -3595,6 +3647,13 @@ i.putExtra("integrated", tsu);
         }
         rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}");
         if (mode == 0) {
+            // GitHub 黑名单先于 geosite:cn (更新版 cn 表带 github):
+            // 手动规则已在上面, 手动 direct github 仍优先。
+            rules.append(",{\"type\":\"field\",\"domain\":[")
+                    .append(githubDomainJson())
+                    .append("],\"outboundTag\":\"")
+                    .append(rewrite || ipv6Mode == 1 ? "v4rewrite" : "proxy")
+                    .append("\"}");
             rules.append(",{\"type\":\"field\",\"domain\":[\"geosite:cn\"],\"outboundTag\":\"direct\"}");
             rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:cn\"],\"outboundTag\":\"direct\"}");
         }
@@ -3660,7 +3719,24 @@ i.putExtra("integrated", tsu);
                     ? manualDirectDomains : manualProxyDomains;
             dst.append(",").append(JSONObject.quote("domain:" + r.value));
         }
+        // GitHub 黑名单 DNS 优先走代理, 排在 geosite:cn 直连 DNS
+        // 前 (更新版 cn 表带 github, 否则先命中直连 DNS); 用户手动
+        // direct 覆盖 github 时不抢。expectIPs 不设: 镜像答案也收,
+        // 路由层已保证走代理。
+        boolean manualDirectGithub = false;
+        for (ManualRule r : manualRules()) {
+            if (r.isIp || !"direct".equals(r.action)) continue;
+            for (String s : GITHUB_SUFFIXES) {
+                if (s.equals(r.value) || s.endsWith("." + r.value)) {
+                    manualDirectGithub = true;
+                }
+            }
+        }
         StringBuilder dnsServers = new StringBuilder();
+        if (!manualDirectGithub) {
+            dnsServers.append(dnsServerJson(dnsProxy,
+                    githubDomainJson(), null, "dns-proxy")).append(',');
+        }
         dnsServers.append(dnsServerJson(dnsDirect,
                 "\"geosite:cn\"" + manualDirectDomains, "\"geoip:cn\"", "dns-direct"));
         dnsServers.append(",").append(dnsServerJson(dnsProxy,
