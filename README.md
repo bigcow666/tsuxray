@@ -22,9 +22,59 @@
 - App 更新提示，跳浏览器下载 APK
 - 切节点并行预启动新栈，只杀 TUN 子进程重建，断流短
 
-## 服务端
+## 服务端安装
 
-服务端跑 tsubasa-tun 网关模式，UDP 与 TCP 同端口都开（TCP 为兜底），例如 20000。FEC、obfs 两端必须对齐；Copa 要开服务端也要加 `-cc`。paths 是客户端参数，服务端不用改。
+一台能开 TUN 的 VPS 就行，容器机大概率不行。安全组放行 UDP + TCP 20000（UDP 为主，TCP 为兜底）。
+
+先去官方下 release（当前 v1.0.0-rc.2.5）：https://github.com/AFK-in-RL/tsubasa/releases
+
+解压把 `tsubasa-tun` 放到 `/usr/local/bin/`，密码改成自己的，App 里填同一个。然后按系统二选一：
+
+### systemd（Debian/Ubuntu 等）
+
+```bash
+cat > /etc/systemd/system/tsubasa.service <<'EOF'
+[Unit]
+Description=tsubasa
+After=network.target
+[Service]
+Environment=TSUBASA_PASSWORD=改成你的密码
+ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :20000 -tcp-listen :20000 -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl enable --now tsubasa
+```
+
+### Alpine（OpenRC）
+
+```bash
+apk add --no-cache iproute2 iptables
+cat > /etc/init.d/tsubasa <<'EOF'
+#!/sbin/openrc-run
+command="/usr/local/bin/tsubasa-tun"
+command_args="-mode server -listen :20000 -tcp-listen :20000 -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams"
+command_background=true
+pidfile="/run/tsubasa.pid"
+output_log="/var/log/tsubasa.log"
+error_log="/var/log/tsubasa.log"
+export TSUBASA_PASSWORD="改成你的密码"
+EOF
+chmod +x /etc/init.d/tsubasa
+rc-update add tsubasa default && rc-service tsubasa start
+```
+
+128MB 小内存也能跑，常驻约 25MB，启动时 Argon2 临时占约 64MB，加个 256MB swap 兜底更稳。内核 BBR 建议开上，TCP 回退时用得上。
+
+## App 使用
+
+1. 从 [releases](https://github.com/bigcow666/tsuxray/releases) 装 APK（arm64，自签名侧载，系统报开发者未验证正常）
+2. 节点页添加 tsubasa 节点：服务器 `IP:20000`（域名也行，灰云 DNS），密码和服务端一致，FEC、混淆保持开，传输 auto
+3. 主页点启动，日志里出现 `UDP established` 就是通了
+4. 链接导入导出也支持：`tsubasa://服务器:端口?password=密码&fec=1&obfs=1&transport=auto#备注`
+
+注意事项：FEC、obfs 两端必须对齐，关一边直接连不上；Copa 默认关，要开服务端也得加 `-cc`；paths 是客户端参数，服务端不用改，服务端只有一个端口。
 
 ## 构建
 
