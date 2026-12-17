@@ -10,6 +10,8 @@ LOG=/var/log/tsubasa.log
 SWAPFILE=/swapfile-tsubasa
 PORT=20000
 PASSWORD=""
+MIGRATED=""
+SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
 
@@ -37,7 +39,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""
+    PORT=20000; PASSWORD=""; MIGRATED=""
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -46,11 +48,34 @@ load_conf() {
 
 save_conf() {
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%s\n' "$PORT" "$PASSWORD" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\n' "$PORT" "$PASSWORD" > "$CONF"
+    [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
 
 installed() { [ -x "$BIN" ] && [ -f "$CONF" ]; }
+
+# 旧版手动安装：无新配置，但旧服务文件里有密码/端口。解析到密码才算可迁移。
+# extract_legacy [文件...] -> LEGACY_PASSWORD / LEGACY_PORT，成功返回 0
+extract_legacy() {
+    LEGACY_PASSWORD=""; LEGACY_PORT=""
+    local files=("$@") f pw port
+    [ "${#files[@]}" -gt 0 ] || files=(/etc/init.d/tsubasa /etc/systemd/system/tsubasa.service)
+    for f in "${files[@]}"; do
+        [ -f "$f" ] || continue
+        pw=$(sed -n 's/.*TSUBASA_PASSWORD="\([^"]*\)".*/\1/p' "$f" | head -n1)
+        [ -n "$pw" ] || pw=$(sed -n "s/.*TSUBASA_PASSWORD='\([^']*\)'.*/\1/p" "$f" | head -n1)
+        [ -n "$pw" ] || pw=$(sed -n 's/.*TSUBASA_PASSWORD=\([^[:space:]"]*\).*/\1/p' "$f" | head -n1)
+        [ -n "$pw" ] || continue
+        port=$(grep -oE '(^|[[:space:]])-listen[= ][^[:space:]"]+' "$f" | head -n1 | grep -oE '[0-9]+$')
+        LEGACY_PASSWORD="$pw"
+        LEGACY_PORT="${port:-20000}"
+        return 0
+    done
+    return 1
+}
+
+legacy_installed() { [ ! -f "$CONF" ] && extract_legacy; }
 
 public_ip() {
     local ip=""
@@ -163,6 +188,8 @@ enable_bbr() {
 write_service() {
     load_conf
     local args="-mode server -listen :$PORT -tcp-listen :$PORT -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams"
+    # 旧版密码可能含特殊字符，进双引号前转义
+    local pw_esc=${PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
     local memlimit=""
     [ "$(mem_mb)" -lt 256 ] && memlimit=1
     if is_systemd; then
@@ -171,7 +198,7 @@ write_service() {
             echo "Description=tsubasa"
             echo "After=network.target"
             echo "[Service]"
-            echo "Environment=TSUBASA_PASSWORD=$PASSWORD"
+            echo "Environment=\"TSUBASA_PASSWORD=$pw_esc\""
             [ -n "$memlimit" ] && echo "Environment=GOMEMLIMIT=90MiB" && echo "Environment=GOGC=50"
             echo "ExecStart=$BIN $args"
             echo "Restart=always"
@@ -194,7 +221,7 @@ write_service() {
             echo 'pidfile="/run/tsubasa.pid"'
             echo "output_log=\"$LOG\""
             echo "error_log=\"$LOG\""
-            echo "export TSUBASA_PASSWORD=\"$PASSWORD\""
+            echo "export TSUBASA_PASSWORD=\"$pw_esc\""
             [ -n "$memlimit" ] && echo 'export GOMEMLIMIT=90MiB GOGC=50'
         } > /etc/init.d/tsubasa
         chmod 700 /etc/init.d/tsubasa
@@ -218,6 +245,10 @@ do_install() {
     local old_port="$PORT"
     if installed; then
         echo "已安装，将更新二进制，沿用旧端口 $old_port 和旧密码"
+    elif extract_legacy; then
+        PORT="$LEGACY_PORT"; PASSWORD="$LEGACY_PASSWORD"; MIGRATED=1
+        save_conf
+        echo "检测到旧版安装，沿用旧端口 $PORT 和旧密码，配置已迁移到 $CONF"
     else
         ask "端口" "20000"; PORT="$REPLY"
         case "$PORT" in ''|*[!0-9]*) die "端口无效"; return;; esac
@@ -244,6 +275,10 @@ do_install() {
 # ---------- 其他菜单 ----------
 
 do_status() {
+    if ! installed && legacy_installed; then
+        echo "已安装（旧版，端口 $LEGACY_PORT），选 [1] 迁移配置，密码端口不变"
+        return
+    fi
     if ! installed; then echo "未安装"; return; fi
     load_conf
     echo "端口: $PORT"
@@ -327,14 +362,34 @@ do_uninstall() {
 }
 
 install_shortcut() {
-    # 把自己装成 /usr/local/bin/tsu，下次直接敲 tsu 打开菜单
+    # 自更新拉不到时的兜底：把当前脚本装成 /usr/local/bin/tsu
     if [ -f "$0" ] && [ "$0" != "/usr/local/bin/tsu" ]; then
         cp "$0" /usr/local/bin/tsu 2>/dev/null && chmod +x /usr/local/bin/tsu
-    elif [ ! -f "$0" ]; then
-        # curl 管道运行：从仓库拉一份装成快捷命令
-        curl -fsSL --max-time 15 https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh \
-            -o /usr/local/bin/tsu 2>/dev/null && chmod +x /usr/local/bin/tsu
     fi
+}
+
+self_update() {
+    # 打开菜单前拉最新版：有新版替换 tsu 快捷命令并 exec 新版；失败不影响菜单
+    [ -n "${TSU_SELF_UPDATED:-}" ] && return
+    command -v curl >/dev/null 2>&1 || { install_shortcut; return; }
+    local tmp; tmp=$(mktemp) || { install_shortcut; return; }
+    if ! curl -fsSL --connect-timeout 3 --max-time 5 "$SCRIPT_URL" -o "$tmp" 2>/dev/null \
+        || [ "$(head -n1 "$tmp")" != '#!/usr/bin/env bash' ] \
+        || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; install_shortcut; return
+    fi
+    if [ -f "$0" ] && cmp -s "$0" "$tmp"; then
+        # 当前已是最新，只同步快捷命令
+        cmp -s "$tmp" /usr/local/bin/tsu 2>/dev/null || install -m 755 "$tmp" /usr/local/bin/tsu 2>/dev/null
+        rm -f "$tmp"; return
+    fi
+    # 有新版（或 curl 管道首次运行，当前内容未知）：装为 tsu 并 exec 新版
+    if install -m 755 "$tmp" /usr/local/bin/tsu 2>/dev/null; then
+        rm -f "$tmp"
+        echo "脚本已自更新到最新版"
+        TSU_SELF_UPDATED=1 exec /usr/local/bin/tsu "$@"
+    fi
+    rm -f "$tmp"; install_shortcut
 }
 
 menu() {
@@ -342,7 +397,11 @@ menu() {
         echo
         echo "===== tsubasa 协议服务端 管理菜单 ====="
         echo "https://github.com/bigcow666/tsuxray"
-        if installed; then load_conf; echo "状态: 已安装，端口 $PORT"; else echo "状态: 未安装"; fi
+        if installed; then
+            load_conf
+            if [ -n "$MIGRATED" ]; then echo "状态: 已安装（旧版迁移），端口 $PORT"; else echo "状态: 已安装，端口 $PORT"; fi
+        elif legacy_installed; then echo "状态: 已安装（旧版迁移待确认，选 [1] 沿用旧密码端口）"
+        else echo "状态: 未安装"; fi
         echo " 1. 安装/更新"
         echo " 2. 查看状态与导入链接"
         echo " 3. 换密码"
@@ -366,6 +425,8 @@ menu() {
     done
 }
 
-need_root
-install_shortcut
-menu
+if [ "${TSU_SOURCE_ONLY:-}" != "1" ]; then
+    need_root
+    self_update "$@"
+    menu
+fi
