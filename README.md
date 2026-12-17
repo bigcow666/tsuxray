@@ -10,11 +10,9 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 
 ## 安卓客户端下载（本仓库）
 
-# [⬇️ TsuXray v0.1.9.3 Release 下载](https://github.com/bigcow666/tsuxray/releases/tag/v0.1.9.3)
-
-## 界面预览
-
 <p align="center"><a href="docs/preview.webp"><img src="docs/preview.webp" width="720" alt="TsuXray 界面预览（主页 / 节点 / 设置）"></a></p>
+
+# [⬇️ 下载最新版](https://github.com/bigcow666/tsuxray/releases/latest)
 
 - 官方隧道核心 tsubasa（服务端装这个）：https://github.com/AFK-in-RL/tsubasa
 - 官方桌面客户端 yamabiko（Windows / Linux，不是安卓）：https://github.com/AFK-in-RL/yamabiko
