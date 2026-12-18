@@ -3385,7 +3385,53 @@ public class MainActivity extends Activity {
             toggleButton.postDelayed(this::refreshHome, 500);
             return;
         }
+        clearRuntimeCaches();
         prepareAndStart(false);
+    }
+
+    // 手动开启连接前自动清旧缓存: 只清程序自己生成/学到的东西,
+    // 节点、手动规则、设置一律保留。智能 DNS 学习表与旧连接在
+    // 核心进程内存里, 新核心启动即空 (旧连接由核心重启 RST);
+    // 这里清落盘部分: cache 目录、smart-domains.txt (核心启动
+    // 前 ensure 按 geosite 重新生成)、旧配置文件、tun.pid、
+    // runtime 运行时残留 (端口/token 等, runtimeDesired 保留
+    // 给开机恢复)。自动重启不走这里, 只手动开启清。
+    private void clearRuntimeCaches() {
+        int cleared = 0;
+        try {
+            cleared += deleteRecursive(getCacheDir());
+            String[] stale = {"smart-domains.txt", "config.toml",
+                    "config-next.toml", "xray.json", "xray-next.json",
+                    "forwarder.json", "hev.yml", "tun.pid"};
+            for (String name : stale) {
+                File f = new File(getFilesDir(), name);
+                if (f.isFile() && f.delete()) cleared++;
+            }
+            android.content.SharedPreferences.Editor ed = prefs.edit();
+            for (String key : prefs.getAll().keySet()) {
+                if (key.startsWith("runtime")
+                        && !"runtimeDesired".equals(key)) {
+                    ed.remove(key);
+                    cleared++;
+                }
+            }
+            ed.apply();
+        } catch (Exception ignored) {}
+        LogBus.add("手动开启: 已自动清旧缓存 " + cleared
+                + " 项 (智能学习表/旧连接随新核心清空, 节点/规则/设置保留)");
+    }
+
+    private int deleteRecursive(File f) {
+        if (f == null || !f.exists()) return 0;
+        int n = 0;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) n += deleteRecursive(k);
+            }
+        }
+        if (f.delete()) n++;
+        return n;
     }
 
     // 启动与自动重启共用: 校验、写配置、VPN 授权检查、拉起/重启服务。
