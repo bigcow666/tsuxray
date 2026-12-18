@@ -342,9 +342,15 @@ public class MainActivity extends Activity {
     // 待启动栈规格: 切换时新栈用备用端口/备用配置文件并行预启动,
     // 旧栈配置不被覆盖, 预启动失败可保留旧连接。
     private int specSet = 0;
-    private int specCoreSocksPort = 1080;
-    private int specXrayPort = 1081;
-    private int specControlPort = 0; // 每次启动随机选空闲回环端口, 不写死 (分身多实例防撞)
+    // 内部端口每次启动随机选空闲回环端口 (ControlPort 探测绑定),
+    // 不写死: 分身空间/多实例共享网络命名空间, 固定口第二实例必撞。
+    // 只有用户 SOCKS 口可填不变; 普通节点 TUN 关初次启动 Xray 直接
+    // 占用户口 (对外 SOCKS), 其余内部口 (Xray 入站/v6 改写/control/
+    // 切换备用) 全随机。
+    private int specCoreSocksPort = 0;
+    private int specXrayPort = 0;
+    private int specV6Port = 0;
+    private int specControlPort = 0;
     private boolean activityResumed = false;
     private final Runnable autoRestartRunnable = this::doAutoRestart;
     private final Runnable tickRunnable = this::tickLoop;
@@ -3382,14 +3388,6 @@ public class MainActivity extends Activity {
         prepareAndStart(false);
     }
 
-    private static int altPort(int want, java.util.Set<Integer> used) {
-        int port = want;
-        while (port > 65535 || used.contains(port)) {
-            port = port > 65535 ? 10240 + (port % 1000) : port + 1;
-        }
-        return port;
-    }
-
     // 启动与自动重启共用: 校验、写配置、VPN 授权检查、拉起/重启服务。
     // VPN 已授权时 VpnService.prepare 返回 null, 不重复弹窗。
     private boolean prepareAndStart(boolean restart) {
@@ -3435,38 +3433,35 @@ public class MainActivity extends Activity {
         enforceGojniCapability("连接前", true);
         // keep legacy keys in sync for any fallback paths
         prefs.edit().putString("server", server).putString("password", password).apply();
-        // 栈规格: 初次启动用组 0 (yamabiko 直接占用户端口);
-        // 运行中切换用另一组配置文件 + 备用端口并行预启动,
-        // 旧栈端口/配置不动, 失败保留旧连接。备用端口避开用户端口
-        // 与活动栈端口, 切换后用户端口由转发器占住。
+        // 栈规格: 初次启动用组 0; 运行中切换用另一组配置文件 +
+        // 备用端口并行预启动, 旧栈端口/配置不动, 失败保留旧连接,
+        // 切换后用户端口由转发器占住。内部端口 (core socks/Xray
+        // 入站/v6 改写/control) 全走 ControlPort 随机选当前空闲
+        // 回环端口 (探测绑定确认, 分身多实例防撞), 避开用户 SOCKS
+        // 口、活动栈端口与本栈已选端口; 不再固定 1081/1083, 也不再
+        // +100/+200 推算备用口。唯一例外: 普通节点 TUN 关初次启动
+        // Xray 入站即对外用户 SOCKS 口本身, 保持用户填的值不变。
         boolean tsubasaNode = "tsubasa".equals(type);
-        int xrayBase = (!tsubasaNode && !tunSwitch.isChecked())
-                ? portNum : (portNum == 1081 ? 1082 : 1081);
-        if (restart && CoreService.running) {
-            specSet = 1 - prefs.getInt("activePortSet", 0);
-            int offset = specSet == 1 ? 100 : 200;
-            java.util.Set<Integer> used = new java.util.HashSet<>();
-            used.add(portNum);
+        boolean switching = restart && CoreService.running;
+        specSet = switching ? 1 - prefs.getInt("activePortSet", 0) : 0;
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        used.add(portNum);
+        if (switching) {
             used.add(prefs.getInt("runtimeCoreSocksPort", -1));
             used.add(prefs.getInt("runtimeXrayPort", -1));
+            used.add(prefs.getInt("runtimeV6Port", -1));
             used.add(prefs.getInt("runtimeControlPort", -1));
-            specCoreSocksPort = altPort(portNum + offset, used);
-            used.add(specCoreSocksPort);
-            specXrayPort = altPort(xrayBase + offset, used);
-            used.add(specXrayPort);
-            // control 不再写死 9301/9401/9501: 分身空间第二实例
-            // 共享网络命名空间, 写死必撞。每次启动随机选当前
-            // 空闲回环端口 (探测绑定), 避开活动栈与本栈端口。
-            specControlPort = ControlPort.pickFree(used);
-        } else {
-            specSet = 0;
-            specCoreSocksPort = portNum;
-            specXrayPort = xrayBase;
-            java.util.Set<Integer> used = new java.util.HashSet<>();
-            used.add(portNum);
-            used.add(specXrayPort);
-            specControlPort = ControlPort.pickFree(used);
         }
+        specCoreSocksPort = ControlPort.pickFree(used);
+        used.add(specCoreSocksPort);
+        boolean xrayIsUserPort = !tsubasaNode && !tunSwitch.isChecked()
+                && !switching;
+        specXrayPort = xrayIsUserPort ? portNum
+                : ControlPort.pickFree(used);
+        used.add(specXrayPort);
+        specV6Port = ControlPort.pickFree(used);
+        used.add(specV6Port);
+        specControlPort = ControlPort.pickFree(used);
         // 双模式判定: tsubasa 恒集成核心 TUN 直喂 (TUN 开关只
         // 影响普通节点); 普通节点 = Xray+hev (TUN 关纯 SOCKS)。
         boolean integrated = tsubasaNode;
@@ -3479,6 +3474,7 @@ public class MainActivity extends Activity {
             }
             if (!integrated) {
                 writeXrayConfig(specCoreSocksPort, n, specXrayPort,
+                        specV6Port,
                         specSet == 0 ? "xray.json" : "xray-next.json");
             }
         } catch (Exception e) {
@@ -3514,6 +3510,9 @@ public class MainActivity extends Activity {
         } else {
             LogBus.add(ipv6LogLine(prefs.getInt("ipv6Mode", 0),
                     "tsubasa".equals(type)));
+            LogBus.add("普通节点内部端口随机: Xray 入站 " + specXrayPort
+                    + ", IPv6 改写 " + specV6Port
+                    + " (用户 SOCKS " + portNum + " 不变)");
         }
         if ("tsubasa".equals(type)) {
             LogBus.add("隧道多路径 paths=4 (UDP 生效, TCP 回退时不生效;"
@@ -3556,6 +3555,7 @@ i.putExtra("integrated", tsu);
         i.putExtra("specSet", specSet);
         i.putExtra("coreSocksPort", specCoreSocksPort);
         i.putExtra("xrayPort", specXrayPort);
+        i.putExtra("v6Port", specV6Port);
         i.putExtra("controlPort", specControlPort);
         i.putExtra("configFile",
                 specSet == 0 ? "config.toml" : "config-next.toml");
@@ -3978,7 +3978,8 @@ i.putExtra("integrated", tsu);
     }
 
     private void writeXrayConfig(int socksPort, JSONObject node,
-                                 int xrayPort, String file) throws Exception {
+                                 int xrayPort, int v6Port,
+                                 String file) throws Exception {
         boolean tsubasa = "tsubasa".equals(nodeType(node));
         int mode = ruleSpinner.getSelectedItemPosition();
         String dnsDirect = dnsDirectInput.getText().toString().trim();
@@ -3993,10 +3994,8 @@ i.putExtra("integrated", tsu);
         // 主入站 routeOnly:true 同时看域名与原始 IP, 只把 IPv6 来源送
         // 第二入站改写; 路由 IPIfNonMatch 不预解析域名 (IPOnDemand 会
         // 让每个域名连接先等 DNS, 是测速退化来源之一)。
-        int v6Port = xrayPort + 2;
-        while (v6Port == socksPort || v6Port == xrayPort
-                || v6Port == socksPortPref()
-                || v6Port == prefs.getInt("runtimeXrayPort", -1)) v6Port++;
+        // v6Port 由 prepareAndStart 随机选空闲回环端口传入 (避开
+        // 用户口/control/活动栈), 不再 xrayPort+2 推算固定口。
         String logLevel = LOG_LEVELS[Math.min(2, Math.max(0,
                 logSpinner == null ? prefs.getInt("logLevel", 0)
                         : logSpinner.getSelectedItemPosition()))];

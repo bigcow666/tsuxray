@@ -142,7 +142,9 @@ public class TunService extends VpnService {
                         .getBytes(StandardCharsets.UTF_8));
             }
         } catch (Exception ignored) {}
-        int port = intent != null ? intent.getIntExtra("port", 1080) : 1080;
+        // hev 指向的 Xray 入站是随机内部口, 必须由 CoreService 传入;
+        // 缺失时明确失败, 不回退固定口指向错误实例。
+        int port = intent != null ? intent.getIntExtra("port", -1) : -1;
         String bypass = intent != null ? intent.getStringExtra("bypass") : "";
         int appMode = intent != null ? intent.getIntExtra("appMode", 0) : 0;
         boolean integrated = intent != null
@@ -162,6 +164,10 @@ public class TunService extends VpnService {
         if (integrated) {
             startTunIntegrated(configFile == null ? "config.toml" : configFile,
                     bypass == null ? "" : bypass, appMode);
+        } else if (port <= 0) {
+            log("TUN 启动失败: 未收到 Xray 入站端口");
+            event("failed", "");
+            stopSelf();
         } else {
             startTun(port, bypass == null ? "" : bypass, appMode);
         }

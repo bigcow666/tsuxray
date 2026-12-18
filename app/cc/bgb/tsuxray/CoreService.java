@@ -64,7 +64,9 @@ public class CoreService extends Service {
         int set;                 // 0/1, 配置文件组切换
         int userPort;            // 用户配置的 SOCKS 端口 (转发器绑定)
         int coreSocksPort;       // yamabiko socks-listen (备用端口)
-        int xrayPort;            // Xray 主入站 (hev 指向)
+        int xrayPort;            // Xray 主入站 (hev 指向, 随机内部口;
+                                 // 普通 TUN 关初次启动 = 用户 SOCKS 口)
+        int v6Port;              // Xray IPv6 改写第二入站 (随机内部口)
         int controlPort;         // yamabiko control
         String configFile;       // config.toml / config-next.toml
         String xrayFile;         // xray.json / xray-next.json
@@ -735,7 +737,8 @@ public class CoreService extends Service {
         s.set = intent.getIntExtra("specSet", 0);
         s.userPort = intent.getIntExtra("port", 1080);
         s.coreSocksPort = intent.getIntExtra("coreSocksPort", s.userPort);
-        s.xrayPort = intent.getIntExtra("xrayPort", 1081);
+        s.xrayPort = intent.getIntExtra("xrayPort", -1);
+        s.v6Port = intent.getIntExtra("v6Port", -1);
         s.controlPort = intent.getIntExtra("controlPort", -1);
         s.configFile = intent.getStringExtra("configFile");
         if (s.configFile == null) s.configFile = "config.toml";
@@ -770,6 +773,7 @@ public class CoreService extends Service {
                 .putInt("activePortSet", s.set)
                 .putInt("runtimeCoreSocksPort", s.coreSocksPort)
                 .putInt("runtimeXrayPort", s.xrayPort)
+                .putInt("runtimeV6Port", s.v6Port)
                 .putInt("runtimeControlPort", s.controlPort)
                 .putString("runtimeConfigFile", s.configFile)
                 .putString("runtimeXrayFile", s.xrayFile)
@@ -783,7 +787,8 @@ public class CoreService extends Service {
         s.set = prefs.getInt("activePortSet", 0);
         s.userPort = prefs.getInt("runtimePort", 1080);
         s.coreSocksPort = prefs.getInt("runtimeCoreSocksPort", s.userPort);
-        s.xrayPort = prefs.getInt("runtimeXrayPort", 1081);
+        s.xrayPort = prefs.getInt("runtimeXrayPort", -1);
+        s.v6Port = prefs.getInt("runtimeV6Port", -1);
         s.controlPort = prefs.getInt("runtimeControlPort", -1);
         s.configFile = prefs.getString("runtimeConfigFile", "config.toml");
         s.xrayFile = prefs.getString("runtimeXrayFile", "xray.json");
@@ -934,6 +939,10 @@ public class CoreService extends Service {
                 (!ns.noYamabiko && !old.integrated
                         && ns.coreSocksPort == old.coreSocksPort)
                 || (!old.integrated && ns.xrayPort == old.xrayPort)
+                || (!old.integrated && ns.v6Port > 0
+                        && (ns.v6Port == old.v6Port
+                                || ns.v6Port == old.xrayPort
+                                || ns.xrayPort == old.v6Port))
                 || (!ns.noYamabiko && ns.controlPort == old.controlPort));
         if (portConflict) {
             LogBus.add("新栈端口与旧栈冲突, 取消切换保留旧栈");
@@ -953,7 +962,8 @@ public class CoreService extends Service {
         long t0 = System.currentTimeMillis();
         LogBus.add("新栈并行预启动 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
                 + " 继续承载, 新核心端口 socks=" + ns.coreSocksPort
-                + " xray=" + ns.xrayPort + " control=" + ns.controlPort + ")");
+                + " xray=" + ns.xrayPort + " v6=" + ns.v6Port
+                + " control=" + ns.controlPort + ")");
         next = ns;
         startStack(ns, true);
         boolean ready = false;
@@ -1612,6 +1622,7 @@ public class CoreService extends Service {
 
     private int startXray(Stack s) {
         ensureWakeLock();
+        ensureXrayPortsFree(s);
         try {
             ensureGeodata();
         } catch (Exception e) {
@@ -1624,7 +1635,8 @@ public class CoreService extends Service {
         if (!"builtin".equals(sel) && downloaded.exists()
                 && downloaded.length() > 1024 * 1024) {
             LogBus.add("启动规则核心 Xray " + sel + " (gen=" + s.gen
-                    + ", 下载/导入版, linker64), 入站端口 " + s.xrayPort);
+                    + ", 下载/导入版, linker64), 入站端口 " + s.xrayPort
+                    + ", IPv6 改写端口 " + s.v6Port);
             int port = tryStartXray(s, new String[]{"/system/bin/linker64",
                     downloaded.getAbsolutePath(), "run", "-c",
                     cfg.getAbsolutePath()});
@@ -1635,7 +1647,8 @@ public class CoreService extends Service {
         try {
             String bin = getApplicationInfo().nativeLibraryDir + "/libxray.so";
             LogBus.add("启动规则核心 Xray (gen=" + s.gen
-                    + ", 内置), 入站端口 " + s.xrayPort);
+                    + ", 内置), 入站端口 " + s.xrayPort
+                    + ", IPv6 改写端口 " + s.v6Port);
             int port = tryStartXray(s,
                     new String[]{bin, "run", "-c", cfg.getAbsolutePath()});
             if (port > 0) return port;
@@ -1868,6 +1881,117 @@ public class CoreService extends Service {
         }
     }
 
+    // Xray 内部端口启动前复查 (同 control 口径): MainActivity 选
+    // 端口到 Xray 绑定之间有竞态, 开机/进程恢复的落盘端口也可能
+    // 已被分身另一实例占用。内部口 (TUN 时的 Xray 入站、IPv6 改写
+    // 口、切换备用入站) 被占/无效就随机重选空闲回环端口, 同步改
+    // xray 配置文件对应 port 并 (活动栈) 落盘 runtime*。Xray 入站
+    // 即用户 SOCKS 口时 (普通 TUN 关初次启动) 是对外口, 不挪。
+    // 旧版落盘无 runtimeV6Port 时先从配置文件解析现行 v6 口。
+    private void ensureXrayPortsFree(Stack s) {
+        if (s.integrated) return;
+        if (s.xrayProcess != null && s.xrayProcess.isAlive()) return;
+        File f = new File(getFilesDir(), s.xrayFile);
+        String text = null;
+        try {
+            if (f.isFile()) {
+                text = new String(java.nio.file.Files.readAllBytes(
+                        f.toPath()), StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) {}
+        boolean hasV6 = text != null && text.contains("\"v6-in\"");
+        if (s.v6Port <= 0 && hasV6) {
+            s.v6Port = parseCfgPort(text, "v6-in");
+        }
+        boolean xrayInternal = s.tunEnabled || s.xrayPort != s.userPort;
+        boolean xrayBad = xrayInternal && (s.xrayPort <= 0
+                || !ControlPort.isFree(s.xrayPort));
+        boolean v6Bad = hasV6 && (s.v6Port <= 0
+                || s.v6Port == s.userPort || s.v6Port == s.xrayPort
+                || !ControlPort.isFree(s.v6Port));
+        if (!xrayBad && !v6Bad) return;
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        used.add(s.userPort);
+        used.add(s.coreSocksPort);
+        used.add(s.controlPort);
+        if (!xrayBad) used.add(s.xrayPort);
+        if (!v6Bad) used.add(s.v6Port);
+        for (Stack o : new Stack[]{active, next}) {
+            if (o != null && o != s) {
+                used.add(o.coreSocksPort);
+                used.add(o.xrayPort);
+                used.add(o.v6Port);
+                used.add(o.controlPort);
+            }
+        }
+        if (forwarderTarget > 0) used.add(forwarderTarget);
+        int newXray = xrayBad ? ControlPort.pickFree(used) : s.xrayPort;
+        used.add(newXray);
+        int newV6 = v6Bad ? ControlPort.pickFree(used) : s.v6Port;
+        // 先改配置文件, 改成功才提交新端口, 防栈内端口与配置不一致
+        // (hev/健康检查按栈内端口走, Xray 按配置文件绑)。
+        if (text != null) {
+            String out = text;
+            if (xrayBad) {
+                out = out.replaceAll(
+                        "(\"tag\":\"socks-in\",\"listen\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
+                        "$1" + newXray);
+            }
+            if (v6Bad) {
+                out = out.replaceAll(
+                        "(\"tag\":\"v6-in\",\"listen\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
+                        "$1" + newV6);
+                out = out.replaceAll(
+                        "(\"tag\":\"v6loop\",\"protocol\":\"socks\",\"settings\":\\{\"servers\":\\[\\{\"address\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
+                        "$1" + newV6);
+            }
+            boolean ok = (!xrayBad || parseCfgPort(out, "socks-in") == newXray)
+                    && (!v6Bad || (parseCfgPort(out, "v6-in") == newV6
+                            && parseCfgPort(out, "v6loop") == newV6));
+            if (!ok) {
+                LogBus.add("警告: Xray 内部端口重选后改配置未命中, 保留原端口 xray="
+                        + s.xrayPort + " v6=" + s.v6Port);
+                return;
+            }
+            try (FileOutputStream o = new FileOutputStream(f)) {
+                o.write(out.getBytes(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                LogBus.add("改 Xray 端口配置失败: " + e + ", 保留原端口");
+                return;
+            }
+        } else if (xrayBad || v6Bad) {
+            // 无配置文件 Xray 本就起不来, 不提交无配置对应的新端口。
+            return;
+        }
+        if (xrayBad) {
+            LogBus.add("Xray 入站端口 " + s.xrayPort
+                    + " 被占用/无效, 已重选空闲端口 " + newXray
+                    + " (分身多实例防撞)");
+            s.xrayPort = newXray;
+        }
+        if (v6Bad) {
+            LogBus.add("IPv6 改写端口 " + s.v6Port
+                    + " 被占用/无效, 已重选空闲端口 " + newV6
+                    + " (分身多实例防撞)");
+            s.v6Port = newV6;
+        }
+        if (s == active && !stopRequested) {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putInt("runtimeXrayPort", s.xrayPort)
+                    .putInt("runtimeV6Port", s.v6Port).apply();
+        }
+    }
+
+    private static int parseCfgPort(String text, String tag) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "\"tag\":\"" + tag + "\"[^}]*?\"port\":(\\d+)")
+                    .matcher(text);
+            if (m.find()) return Integer.parseInt(m.group(1));
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
     // control 端口启动前复查: MainActivity 选端口到核心绑定之间
     // 有竞态, 开机恢复的持久化端口也可能已被分身另一实例占用。
     // 被占就随机重选空闲回环端口, 改配置文件 control 行并落盘
@@ -1880,6 +2004,7 @@ public class CoreService extends Service {
         used.add(s.userPort);
         used.add(s.coreSocksPort);
         used.add(s.xrayPort);
+        used.add(s.v6Port);
         if (active != null && active != s) used.add(active.controlPort);
         int old = s.controlPort;
         s.controlPort = ControlPort.pickFree(used);

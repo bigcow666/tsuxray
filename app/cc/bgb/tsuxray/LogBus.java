@@ -3,6 +3,8 @@ package cc.bgb.tsuxray;
 import android.app.Application;
 import android.content.Context;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 
 import java.io.BufferedWriter;
 import java.io.File;
@@ -38,6 +40,22 @@ public final class LogBus {
     private static final int NORMAL_PER_SECOND = 3;
     private static final int PRIORITY_PER_SECOND = 5;
     private static final long SUMMARY_EVERY_MS = 10000;
+    // 落盘批量: 普通行攒满 FLUSH_LINES 行或 FLUSH_EVERY_MS 毫秒才
+    // writer.flush(), 不再每行同步刷盘; 异常/错误行立即 flush。
+    // 内存与界面 emit 不受影响, 日志界面仍逐行实时; 进程被杀最多
+    // 丢最后一批 (<=1 秒) 普通日志, 异常行不丢。
+    private static final int FLUSH_LINES = 32;
+    private static final long FLUSH_EVERY_MS = 1000;
+    private static int pendingFlush = 0;
+    private static boolean flushScheduled = false;
+    private static final Handler FLUSH_HANDLER =
+            new Handler(Looper.getMainLooper());
+    private static final Runnable FLUSH_RUNNABLE = () -> {
+        synchronized (LogBus.class) {
+            flushScheduled = false;
+            flushWriterLocked();
+        }
+    };
 
     private static final List<String> LINES = new ArrayList<>();
     private static Listener listener;
@@ -139,6 +157,7 @@ public final class LogBus {
     // 在锁内做, 512KB 量级偶尔一次, 不卡日志路径。
     private static void rotateLocked() {
         try {
+            pendingFlush = 0;
             if (writer != null) writer.close();
             List<String> tail = readTail(logFile);
             long bytes = 0;
@@ -206,7 +225,23 @@ public final class LogBus {
         return 0;
     }
 
+    private static void flushWriterLocked() {
+        if (writer == null || pendingFlush == 0) return;
+        try {
+            writer.flush();
+        } catch (Exception ignored) {
+            writer = null;
+        }
+        pendingFlush = 0;
+        if (fileBytes > MAX_FILE_BYTES) rotateLocked();
+    }
+
     private static void appendLocked(List<String> emit, String stamped) {
+        appendLocked(emit, stamped, false);
+    }
+
+    private static void appendLocked(List<String> emit, String stamped,
+                                     boolean urgent) {
         LINES.add(stamped);
         while (LINES.size() > MAX_LINES) LINES.remove(0);
         emit.add(stamped);
@@ -214,9 +249,14 @@ public final class LogBus {
             try {
                 writer.write(stamped);
                 writer.write('\n');
-                writer.flush(); // 进程随时可能被杀, 不攒缓冲
                 fileBytes += stamped.getBytes(StandardCharsets.UTF_8).length + 1;
-                if (fileBytes > MAX_FILE_BYTES) rotateLocked();
+                pendingFlush++;
+                if (urgent || pendingFlush >= FLUSH_LINES) {
+                    flushWriterLocked();
+                } else if (!flushScheduled) {
+                    flushScheduled = true;
+                    FLUSH_HANDLER.postDelayed(FLUSH_RUNNABLE, FLUSH_EVERY_MS);
+                }
             } catch (Exception ignored) {
                 writer = null;
             }
@@ -272,7 +312,14 @@ public final class LogBus {
             } else {
                 allow = true;
             }
-            if (allow) appendLocked(emit, stamp(line));
+            if (allow) {
+                boolean urgent = kind == 2
+                        || line.contains("panic") || line.contains("Exception")
+                        || line.contains("失败") || line.contains("异常")
+                        || line.contains("错误") || line.contains("拒绝")
+                        || line.contains("断开") || line.contains("error");
+                appendLocked(emit, stamp(line), urgent);
+            }
             l = listener;
         }
         if (l != null) {
@@ -291,6 +338,9 @@ public final class LogBus {
         heldPriority = 0;
         heldNoise = 0;
         lastSummary = 0;
+        pendingFlush = 0;
+        flushScheduled = false;
+        FLUSH_HANDLER.removeCallbacks(FLUSH_RUNNABLE);
         if (logFile != null) {
             try {
                 if (writer != null) writer.close();
