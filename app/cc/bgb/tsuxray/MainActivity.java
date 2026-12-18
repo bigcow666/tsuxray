@@ -344,7 +344,7 @@ public class MainActivity extends Activity {
     private int specSet = 0;
     private int specCoreSocksPort = 1080;
     private int specXrayPort = 1081;
-    private int specControlPort = 9301;
+    private int specControlPort = 0; // 每次启动随机选空闲回环端口, 不写死 (分身多实例防撞)
     private boolean activityResumed = false;
     private final Runnable autoRestartRunnable = this::doAutoRestart;
     private final Runnable tickRunnable = this::tickLoop;
@@ -2532,7 +2532,7 @@ public class MainActivity extends Activity {
             speedView.setText(speed);
         }
         // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计再轮询。
-        int curPort = prefs.getInt("runtimeControlPort", 9301);
+        int curPort = prefs.getInt("runtimeControlPort", -1);
         if (CoreService.switchDoneAt != lastSwitchDoneAt
                 || (lastStatsPort != -1 && curPort != lastStatsPort)) {
             lastSwitchDoneAt = CoreService.switchDoneAt;
@@ -2571,7 +2571,7 @@ public class MainActivity extends Activity {
             long diagDelivered = 0, diagRecovered = 0;
             String pathsJson = "";
             try {
-                int controlPort = prefs.getInt("runtimeControlPort", 9301);
+                int controlPort = prefs.getInt("runtimeControlPort", -1);
                 HttpURLConnection c = controlConn(controlPort, "/status");
                 c.setConnectTimeout(600);
                 c.setReadTimeout(600);
@@ -3454,12 +3454,18 @@ public class MainActivity extends Activity {
             used.add(specCoreSocksPort);
             specXrayPort = altPort(xrayBase + offset, used);
             used.add(specXrayPort);
-            specControlPort = altPort(9301 + offset, used);
+            // control 不再写死 9301/9401/9501: 分身空间第二实例
+            // 共享网络命名空间, 写死必撞。每次启动随机选当前
+            // 空闲回环端口 (探测绑定), 避开活动栈与本栈端口。
+            specControlPort = ControlPort.pickFree(used);
         } else {
             specSet = 0;
             specCoreSocksPort = portNum;
             specXrayPort = xrayBase;
-            specControlPort = 9301;
+            java.util.Set<Integer> used = new java.util.HashSet<>();
+            used.add(portNum);
+            used.add(specXrayPort);
+            specControlPort = ControlPort.pickFree(used);
         }
         // 双模式判定: tsubasa 恒集成核心 TUN 直喂 (TUN 开关只
         // 影响普通节点); 普通节点 = Xray+hev (TUN 关纯 SOCKS)。
@@ -3793,8 +3799,8 @@ i.putExtra("integrated", tsu);
     }
 
     // yamabiko/集成核心共用配置。集成模式 (tsubasa 恒集成): 去掉
-    // socks-listen (TUN fd 直喂, 无 SOCKS 监听), control 初次启动
-    // 9301 (切换时用备用端口避开旧栈, 主页按 runtimeControlPort
+    // socks-listen (TUN fd 直喂, 无 SOCKS 监听), control 每次启动
+    // 随机空闲回环端口 (分身多实例防撞, 主页按 runtimeControlPort
     // 轮询), 加 android.mode 规则映射、手动规则与智能 DNS 表路径,
     // tun-mtu=1380 与 TunService establish MTU 对齐。其余节点
     // 参数 (paths=4/fec/obfs/cc/transport) 两模式一致。
@@ -5421,7 +5427,7 @@ i.putExtra("integrated", tsu);
             return sess;
         }
         try {
-            int controlPort = prefs.getInt("runtimeControlPort", 9301);
+            int controlPort = prefs.getInt("runtimeControlPort", -1);
             HttpURLConnection c = controlConn(controlPort,
                     "/update-socks/start");
             c.setRequestMethod("POST");
@@ -5455,7 +5461,7 @@ i.putExtra("integrated", tsu);
 
     private void releaseUpdateSocks() {
         try {
-            int controlPort = prefs.getInt("runtimeControlPort", 9301);
+            int controlPort = prefs.getInt("runtimeControlPort", -1);
             HttpURLConnection c = controlConn(controlPort,
                     "/update-socks/stop");
             c.setRequestMethod("POST");

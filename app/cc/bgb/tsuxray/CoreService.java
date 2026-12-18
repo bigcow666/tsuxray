@@ -736,7 +736,7 @@ public class CoreService extends Service {
         s.userPort = intent.getIntExtra("port", 1080);
         s.coreSocksPort = intent.getIntExtra("coreSocksPort", s.userPort);
         s.xrayPort = intent.getIntExtra("xrayPort", 1081);
-        s.controlPort = intent.getIntExtra("controlPort", 9301);
+        s.controlPort = intent.getIntExtra("controlPort", -1);
         s.configFile = intent.getStringExtra("configFile");
         if (s.configFile == null) s.configFile = "config.toml";
         s.xrayFile = intent.getStringExtra("xrayFile");
@@ -784,7 +784,7 @@ public class CoreService extends Service {
         s.userPort = prefs.getInt("runtimePort", 1080);
         s.coreSocksPort = prefs.getInt("runtimeCoreSocksPort", s.userPort);
         s.xrayPort = prefs.getInt("runtimeXrayPort", 1081);
-        s.controlPort = prefs.getInt("runtimeControlPort", 9301);
+        s.controlPort = prefs.getInt("runtimeControlPort", -1);
         s.configFile = prefs.getString("runtimeConfigFile", "config.toml");
         s.xrayFile = prefs.getString("runtimeXrayFile", "xray.json");
         s.noYamabiko = prefs.getBoolean("runtimeNoYamabiko", false);
@@ -1121,6 +1121,7 @@ public class CoreService extends Service {
             return;
         }
         // 集成核心启动含 Argon2 + auto UDP 超时回退, 等 25 秒。
+        ensureControlPortFree(ns);
         boolean ok = startTunAndWait(ns, 25000);
         if (!ok && tunFailedGojniMismatch
                 && !stopRequested && epoch == stopEpoch) {
@@ -1238,6 +1239,7 @@ public class CoreService extends Service {
                     + ", gomobile TUN 直喂, 配置 " + s.configFile
                     + ", control=127.0.0.1:" + s.controlPort + ")");
             running = true;
+            ensureControlPortFree(s);
             startTun(s);
             return;
         }
@@ -1864,6 +1866,44 @@ public class CoreService extends Service {
         } catch (Exception e) {
             LogBus.add("smart-domains.txt 确保失败: " + e);
         }
+    }
+
+    // control 端口启动前复查: MainActivity 选端口到核心绑定之间
+    // 有竞态, 开机恢复的持久化端口也可能已被分身另一实例占用。
+    // 被占就随机重选空闲回环端口, 改配置文件 control 行并落盘
+    // runtimeControlPort (主页轮询/update-socks 全按它走)。
+    // token 不变。只在集成栈拉起前调用 (旧 TUN 已停/未起)。
+    private void ensureControlPortFree(Stack s) {
+        if (!s.integrated) return;
+        if (s.controlPort > 0 && ControlPort.isFree(s.controlPort)) return;
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        used.add(s.userPort);
+        used.add(s.coreSocksPort);
+        used.add(s.xrayPort);
+        if (active != null && active != s) used.add(active.controlPort);
+        int old = s.controlPort;
+        s.controlPort = ControlPort.pickFree(used);
+        try {
+            File f = new File(getFilesDir(), s.configFile);
+            if (f.isFile()) {
+                String text = new String(java.nio.file.Files.readAllBytes(
+                        f.toPath()), StandardCharsets.UTF_8);
+                String out = text.replaceAll(
+                        "(?m)^control = \"127\\.0\\.0\\.1:\\d+\"$",
+                        "control = \"127.0.0.1:" + s.controlPort + "\"");
+                if (!out.equals(text)) {
+                    try (FileOutputStream o = new FileOutputStream(f)) {
+                        o.write(out.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            LogBus.add("改 control 端口配置失败: " + e);
+        }
+        getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                .putInt("runtimeControlPort", s.controlPort).apply();
+        LogBus.add("control 端口 " + old + " 被占用/无效, 已重选空闲端口 "
+                + s.controlPort + " (分身多实例防撞)");
     }
 
     private void startTun(Stack s) {
