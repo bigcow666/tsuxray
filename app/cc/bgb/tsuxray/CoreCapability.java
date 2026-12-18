@@ -139,15 +139,24 @@ final class CoreCapability {
         return deleted;
     }
 
-    // GitHub 已知旧 release 过滤: 双标记能力 2026-12-18 才有,
-    // tag 日期早于此的 android-YYYYMMDD-* 必无双标记, 列表
-    // 直接不显示不可选; 日期不明/更新的放行展示, 下载后仍
-    // 按双标记验, 不合格删文件不进连接 (纵深)。
+    // GitHub 已知旧 release 过滤: 双标记能力 2026-12-18 下午
+    // 才有, 但同日上午定时构建的 89c9a6e 也是旧核心无双标记,
+    // 只按日期 <20261218 拦不住它。故精确黑名单已知旧 tag
+    // (89c9a6e 及更早已知 f6acd03) + 日期早于 20261218 全拦;
+    // 同日新版 d93d9f7 与未来新版不误杀, 放行展示, 下载后
+    // 仍按双标记验, 不合格删文件不进连接 (纵深)。
+    private static final java.util.Set<String> KNOWN_OLD_TAGS =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "android-20261218-89c9a6e",
+                    "android-20261217-f6acd03"));
+
     static boolean isKnownOldReleaseTag(String tag) {
         if (tag == null) return false;
+        String t = tag.trim();
+        if (KNOWN_OLD_TAGS.contains(t)) return true;
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("^android-([0-9]{8})(?:-|$)")
-                .matcher(tag.trim());
+                .matcher(t);
         if (!m.find()) return false;
         return m.group(1).compareTo("20261218") < 0;
     }
