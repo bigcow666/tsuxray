@@ -12,7 +12,7 @@ PORT=20000
 PASSWORD=""
 MIGRATED=""
 STREAMS=1
-SCRIPT_VERSION=6
+SCRIPT_VERSION=7
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -138,16 +138,20 @@ download_bin() {
         aarch64|arm64) arch=arm64;;
         *) die "不支持的架构 $(uname -m)"; return 1;;
     esac
-    tag=$(curl -fsSL --max-time 10 https://api.github.com/repos/AFK-in-RL/tsubasa/releases/latest 2>/dev/null \
-        | grep -m1 '"tag_name"' | cut -d'"' -f4)
-    [ -n "$tag" ] || tag=v1.0.0-rc.2.5
-    echo "下载官方 tsubasa $tag (linux-$arch)..."
-    local ver=${tag#v}
-    url="https://github.com/AFK-in-RL/tsubasa/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
+    # 固定版本, 拉本仓库镜像, 不追上游最新 (保稳定)
+    tag=tsubasa-v1.0.0-rc.2.5
+    local ver=1.0.0-rc.2.5 sha
+    case "$arch" in
+        amd64) sha=749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76;;
+        arm64) sha=6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e;;
+    esac
+    echo "下载 tsubasa $ver (linux-$arch, 本仓库固定版)..."
+    url="https://github.com/bigcow666/tsuxray/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
     tmp=$(mktemp -d)
     if ! curl -fSL --max-time 120 -o "$tmp/t.tar.gz" "$url" || [ ! -s "$tmp/t.tar.gz" ]; then
         die "下载失败: $url"; rm -rf "$tmp"; return 1
     fi
+    echo "$sha  $tmp/t.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { die "SHA256 校验失败"; rm -rf "$tmp"; return 1; }
     tar -xzf "$tmp/t.tar.gz" -C "$tmp" || { die "解压失败"; rm -rf "$tmp"; return 1; }
     local found
     found=$(find "$tmp" -name tsubasa-tun -type f | head -n1)
