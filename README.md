@@ -46,48 +46,9 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 
 菜单式管理：安装/更新、查看状态与导入链接、换密码、换端口、重启、日志、卸载。安装时随机生成强密码（更新沿用旧密码/端口），装完直接打印 `tsubasa://` 导入链接，复制到 App 导入即可。systemd / Alpine 自动识别，服务带自动重启保活（systemd `Restart=always`，Alpine supervise-daemon 托管），并自动把自己装成快捷命令 `ts`，以后敲 `ts` 打开菜单。小内存机器自动加 swap 兜底、开 BBR。
 
-### 手动安装
+官方 tsubasa 入口：https://github.com/AFK-in-RL/tsubasa/releases
 
-先去官方下 release（当前 v1.0.0-rc.2.5）：https://github.com/AFK-in-RL/tsubasa/releases
-
-解压把 `tsubasa-tun` 放到 `/usr/local/bin/`，密码改成自己的，App 里填同一个。然后按系统二选一：
-
-#### systemd（Debian/Ubuntu 等）
-
-```bash
-cat > /etc/systemd/system/tsubasa.service <<'EOF'
-[Unit]
-Description=tsubasa
-After=network.target
-[Service]
-Environment=TSUBASA_PASSWORD=改成你的密码
-ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :20000 -tcp-listen :20000 -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload && systemctl enable --now tsubasa
-```
-
-#### Alpine（OpenRC）
-
-```bash
-apk add --no-cache iproute2 iptables
-cat > /etc/init.d/tsubasa <<'EOF'
-#!/sbin/openrc-run
-command="/usr/local/bin/tsubasa-tun"
-command_args="-mode server -listen :20000 -tcp-listen :20000 -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams"
-command_background=true
-pidfile="/run/tsubasa.pid"
-output_log="/var/log/tsubasa.log"
-error_log="/var/log/tsubasa.log"
-export TSUBASA_PASSWORD="改成你的密码"
-EOF
-chmod +x /etc/init.d/tsubasa
-rc-update add tsubasa default && rc-service tsubasa start
-```
-
-128MB 小内存也能跑，常驻约 25MB，启动时 Argon2 临时占约 64MB，加个 256MB swap 兜底更稳。内核 BBR 建议开上，TCP 回退时用得上。
+一键脚本拉取的是本仓库 fork 固定的旧版本，实际效果不代表 tsubasa 的最新表现，版本也不保证为最新。
 
 ## App 使用
 
