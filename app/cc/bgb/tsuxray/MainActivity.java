@@ -79,6 +79,7 @@ import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -242,6 +243,7 @@ public class MainActivity extends Activity {
     // home
     private TextView homeState, homeNode, homeNodeType, homeRule, homeTransport;
     private TextView speedView, lossView, recoveredView, rttView, rttLabel, homeDelayNote, homeLossNote;
+    private TextView lossLabel, recoveredLabel;
     private LinearLayout pathsCard, pathsRows;
     private TextView pathsActiveLabel;
     private String lastPathsJson = "";
@@ -263,7 +265,7 @@ public class MainActivity extends Activity {
     private LinearLayout xrayCoreList, yamaCoreList;
     private TextView xrayCoreStatus, yamaCoreStatus;
     private EditText xrayCustomUrl, yamaCustomUrl, gojniCustomUrl;
-    private final List<String[]> xrayReleases = new ArrayList<>(); // tag, assetUrl
+    private final List<String[]> xrayReleases = new ArrayList<>(); // tag, assetUrl, digest
     private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl, digest
     // TUN 集成核心 (.so) 与 SOCKS 核心分开存: 同一 release 两个资产独立选版。
     private final List<String[]> gojniReleases = new ArrayList<>(); // tag, assetUrl, digest
@@ -274,6 +276,7 @@ public class MainActivity extends Activity {
     private Switch tunSwitch;
     private Switch smartDnsSwitch;
     private Switch bootSwitch;
+    private Switch wakeLockSwitch;
     private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner;
     private TextView appEntrySummary, versionView, updateView, geodataView;
     private Button geodataBtn;
@@ -299,25 +302,35 @@ public class MainActivity extends Activity {
     private long lastControlPollAt = 0;
     private volatile String cachedLoss = "--";
     private volatile String cachedRecovered = "--";
-    private volatile String cachedLossNote = "上行丢包 -- · 残余丢包 --";
+    private volatile String cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
     private volatile String cachedPathsJson = "";
     private volatile String cachedRtt = "--";
     // 统计代次: 切节点/重启/停止时递增, 旧轮询线程结果作废,
-    // 防旧会话样本混进新会话窗口 (丢包 50%/补回 0 的来源之一)。
+    // 防旧会话统计覆盖新会话显示。
     private volatile int statsEpoch = 0;
     private int lastStatsPort = -1;
     private long lastSwitchDoneAt = 0;
-    // 残余丢包采样窗: 最近约 60 秒的 control 轮询样本 (3 秒一次)。
+    // 主页丢包渐进窗口: 连接后窗口 5 秒起步, 随连接时长
+    // 逐渐扩到 60 秒封顶, 之后 60 秒滑动窗。下行/已补回/残余/
+    // 上行/上行TCP 同一窗口; 每轨上/下仍 Go 瞬时衰减值不进窗口。
+    // 下行三项优先走一本账 dl_* 累计计数差分 (expected=
+    // direct+recovered+missing), 窗口 Δexpected 不足退累计直算
+    // (小样本真实比例); 无 dl 字段的下载版旧核心回退 FEC 旧口径,
+    // 窗口样本不足退官方衰减/累计直显。
+    private static final class LossStats {
+        double down = Double.NaN, recovered = Double.NaN;
+        double residual = Double.NaN, uplink = Double.NaN, tcp = Double.NaN;
+        long windowSec = 5;
+    }
     private static final class LossSample {
-        final long at, delivered, recovered;
-        final double lossPct;
-        final boolean hasLoss;
-        LossSample(long at, long delivered, long recovered, double lossPct, boolean hasLoss) {
-            this.at = at; this.delivered = delivered; this.recovered = recovered;
-            this.lossPct = lossPct; this.hasLoss = hasLoss;
-        }
+        long t, delivered, recovered, streamBase, sentTotal;
+        // 一本账累计计数 (新核心); hasDl=false 为旧核心样本。
+        long dlExpected, dlDirect, dlRecovered, dlMissing;
+        double lossPct, streamLossPct, uplink;
+        boolean hasLoss, hasStreamLoss, hasDl;
     }
     private final List<LossSample> lossSamples = new ArrayList<>();
+    private long lossWindowStartAt = 0;
     private String lastStatusDiagKey = "";
     private long lastStatusDiagAt = 0;
     private long lastStatusDiagAnyAt = 0;
@@ -398,6 +411,9 @@ public class MainActivity extends Activity {
         migrateSmartDnsDefaultOff();
         applyThemeColors();
         migrateLegacyCore();
+        // 下载核心能力门控 (更新 App 后旧选择自动失效也靠这里):
+        // 选中的下载核心不具备新能力就切回内置并提示, 旧入口文件删除。
+        enforceGojniCapability("App 启动", true);
         loadNodes();
         loadChecked();
 
@@ -641,8 +657,14 @@ public class MainActivity extends Activity {
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
         speedView = statCell(stats, "速度", "--", null);
-        lossView = statCell(stats, "下行丢包", "--", null);
-        recoveredView = statCell(stats, "已补回", "--", null);
+        // 分开显示: 下行/已补回大格并排, 残余/上行/上行TCP
+        // 小字单列, 不合并线损。
+        TextView[] lossLabelOut = new TextView[1];
+        lossView = statCell(stats, "下行丢包", "--", lossLabelOut);
+        lossLabel = lossLabelOut[0];
+        TextView[] recoveredLabelOut = new TextView[1];
+        recoveredView = statCell(stats, "已补回", "--", recoveredLabelOut);
+        recoveredLabel = recoveredLabelOut[0];
         TextView[] rttLabelOut = new TextView[1];
         rttView = statCell(stats, "延迟", "--", rttLabelOut);
         rttLabel = rttLabelOut[0];
@@ -652,7 +674,7 @@ public class MainActivity extends Activity {
         stats.setLayoutParams(stlp);
         page.addView(stats);
 
-        homeLossNote = text("上行丢包 -- · 残余丢包 --", 11, SUB, false);
+        homeLossNote = text("上行丢包 -- · 残余 -- · 上行TCP丢包 --", 11, SUB, false);
         homeLossNote.setGravity(Gravity.CENTER);
         homeLossNote.setPadding(dp(4), 0, dp(4), dp(6));
         page.addView(homeLossNote);
@@ -680,6 +702,9 @@ public class MainActivity extends Activity {
         pathsActiveLabel = text("", 11, SUB, false);
         pathsHead.addView(pathsActiveLabel);
         pathsCard.addView(pathsHead);
+        TextView pathsNote = text("上/下为线路丢包 (未补偿, 瞬时)", 10, SUB, false);
+        pathsNote.setPadding(0, dp(1), 0, dp(2));
+        pathsCard.addView(pathsNote);
         pathsRows = new LinearLayout(this);
         pathsRows.setOrientation(LinearLayout.VERTICAL);
         pathsCard.addView(pathsRows);
@@ -713,7 +738,7 @@ public class MainActivity extends Activity {
         v.setTypeface(Typeface.MONOSPACE);
         v.setSingleLine(true);
         cell.addView(v);
-        TextView l = text(label, 10, SUB, false);
+        TextView l = text(label, label.length() > 6 ? 9 : 10, SUB, false);
         l.setSingleLine(true);
         l.setGravity(Gravity.CENTER);
         l.setPadding(0, dp(2), 0, 0);
@@ -953,6 +978,9 @@ public class MainActivity extends Activity {
         Button battery = smallButton("忽略电池优化");
         battery.setOnClickListener(v -> requestIgnoreBattery());
         coreCard.addView(battery);
+        wakeLockSwitch = switchRow(coreCard,
+                "常驻 WakeLock (熄屏保活防冻结, 费电; 默认关)",
+                prefs.getBoolean("residentWakeLock", false));
         bootSwitch = switchRow(coreCard, "开机自启 (默认关, 需上次运行中关机)",
                 prefs.getBoolean("bootStart", false));
         TextView bootNote = text("开机自启还需在系统里给 TsuXray 开自启动/后台无限制;"
@@ -1766,6 +1794,11 @@ public class MainActivity extends Activity {
         TextView ccNote = text("实验功能 · 服务端须同步开启 -cc", 12, SUB, false);
         ccNote.setPadding(0, 0, 0, dp(4));
         tunnelForm.addView(ccNote);
+        Switch nodeStreamsSwitch = switchRow(tunnelForm,
+                "Streams (TCP 绕 FEC)", old == null || nodeStreams(old));
+        TextView streamsNote = text("需服务端对应: 开(默认, 同官方) TCP 走 streams 重传不进 FEC, 服务端须 -streams; 关 datagrams 包模式, TCP 包进 FEC 一起补偿, 服务端须 -gateway。服务端用脚本菜单 [8] 切换", 12, SUB, false);
+        streamsNote.setPadding(0, 0, 0, dp(4));
+        tunnelForm.addView(streamsNote);
         tunnelForm.addView(label("传输方式"));
         Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
                 transportIndex(initTransport));
@@ -2000,6 +2033,7 @@ public class MainActivity extends Activity {
                         n.put("fec", nodeFecSwitch.isChecked());
                         n.put("obfs", nodeObfsSwitch.isChecked());
                         n.put("cc", nodeCcSwitch.isChecked());
+                        n.put("streams", nodeStreamsSwitch.isChecked());
                         n.put("transport", TRANSPORTS[
                                 nodeTransportSpinner.getSelectedItemPosition()]);
                         if (old != null && srv.equals(old.optString("server", ""))
@@ -2151,7 +2185,7 @@ public class MainActivity extends Activity {
             bar.addView(rest);
             row.addView(bar);
             long rttMs = pa.optLong("rtt_ms", 0);
-            TextView rtt = text(rttMs > 0 ? rttMs + " ms" : "--",
+            TextView rtt = text(rttMs >= 10 ? rttMs + " ms" : "--",
                     11, TXT, false);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
@@ -2159,14 +2193,17 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(rtt);
             // 方向标注: 上=本轨上行丢包 (loss), 下=本轨下行丢包
-            // (recv_loss, Go 新增字段, 老核心缺失显示 --)。
+            // (recv_loss, Go 新增字段, 老核心缺失显示 --)。两者均为
+            // Go 瞬时衰减值 (τ≈15s) 原样显示。
             String upLoss = pa.has("loss")
                     ? String.format(java.util.Locale.US, "%.1f%%",
-                            pa.optDouble("loss", 0) * 100)
+                            Math.max(0, Math.min(100,
+                                    pa.optDouble("loss", 0) * 100)))
                     : "--";
             String downLoss = pa.has("recv_loss")
                     ? String.format(java.util.Locale.US, "%.1f%%",
-                            pa.optDouble("recv_loss", 0) * 100)
+                            Math.max(0, Math.min(100,
+                                    pa.optDouble("recv_loss", 0) * 100)))
                     : "--";
             TextView loss = text("上" + upLoss + " 下" + downLoss,
                     11, SUB, false);
@@ -2181,10 +2218,23 @@ public class MainActivity extends Activity {
         pathsCard.setVisibility(View.VISIBLE);
     }
 
+    // 分开显示: 下行/已补回大格 + 残余/上行TCP 小字单列。
+    private void updateLossLabels() {
+        if (lossLabel != null) {
+            lossLabel.setText("下行丢包");
+            lossLabel.setTextSize(9);
+        }
+        if (recoveredLabel != null) {
+            recoveredLabel.setText("已补回");
+            recoveredLabel.setTextSize(9);
+        }
+    }
+
     private void refreshHome() {
         // 主页不可见时不刷控件: 每秒 tick 的 setText 会触发整窗
         // relayout, 打断设置页输入。回主页 showTab 时刷新。
         if (homeState == null || curTab != 0) return;
+        updateLossLabels();
         boolean running = CoreService.running;
         homeState.setText(running ? "● 已连接" : "○ 未连接");
         homeState.setTextColor(running ? GOOD : SUB);
@@ -2221,7 +2271,7 @@ public class MainActivity extends Activity {
             if (lossView != null) lossView.setText("--");
             if (recoveredView != null) recoveredView.setText("--");
             if (homeLossNote != null)
-                homeLossNote.setText("上行丢包 -- · 残余丢包 --");
+                homeLossNote.setText("上行丢包 -- · 残余 -- · 上行TCP丢包 --");
             cachedPathsJson = "";
             renderPaths("");
         }
@@ -2463,11 +2513,10 @@ public class MainActivity extends Activity {
             lastControlPollAt = 0;
             cachedLoss = "--";
             cachedRecovered = "--";
-            cachedLossNote = "上行丢包 -- · 残余丢包 --";
+            cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
             cachedPathsJson = "";
             renderPaths("");
             cachedRtt = "--";
-            clearLossWindow();
             if (curTab == 0) {
                 speedView.setText(speed);
                 lossView.setText("--");
@@ -2482,9 +2531,7 @@ public class MainActivity extends Activity {
             if (rttLabel != null) rttLabel.setText("延迟");
             speedView.setText(speed);
         }
-        // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计
-        // 再轮询, 防新旧计数差分混算 (新 delivered 快速超过旧
-        // 样本时计数回退检测抓不到, 窗口会串会话)。
+        // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计再轮询。
         int curPort = prefs.getInt("runtimeControlPort", 9301);
         if (CoreService.switchDoneAt != lastSwitchDoneAt
                 || (lastStatsPort != -1 && curPort != lastStatsPort)) {
@@ -2494,7 +2541,7 @@ public class MainActivity extends Activity {
         lastStatsPort = curPort;
         if (restartInProgress || CoreService.switchInProgress) {
             // 切换中旧 control 已死/新 control 未起: 显示 --,
-            // 不轮询旧会话、不把旧样本塞回窗口。
+            // 不轮询旧会话。
             if (curTab == 0) {
                 lossView.setText("--");
                 recoveredView.setText("--");
@@ -2520,13 +2567,12 @@ public class MainActivity extends Activity {
         lastControlPollAt = now;
         final int epoch = statsEpoch;
         new Thread(() -> {
-            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", rtt = "--";
+            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", tcpText = "--", rtt = "--";
+            long diagDelivered = 0, diagRecovered = 0;
             String pathsJson = "";
             try {
                 int controlPort = prefs.getInt("runtimeControlPort", 9301);
-                HttpURLConnection c = (HttpURLConnection) new URL(
-                        "http://127.0.0.1:" + controlPort + "/status")
-                        .openConnection();
+                HttpURLConnection c = controlConn(controlPort, "/status");
                 c.setConnectTimeout(600);
                 c.setReadTimeout(600);
                 int httpCode = c.getResponseCode();
@@ -2548,80 +2594,105 @@ public class MainActivity extends Activity {
                             "延迟诊断: control /status 无 stats, 原始响应="
                                     + truncate(sb.toString(), 500));
                 }
+                long delivered = 0, recoveredCount = 0, streamBase = 0;
+                // 一本账累计计数 (新核心): expected=direct+
+                // recovered+missing 恒等, 四字段齐全才认新口径,
+                // 缺任一按下载版旧核心回退 FEC 旧口径。
+                boolean hasDl = false;
+                long dlExpected = 0, dlDirect = 0;
+                long dlRecovered = 0, dlMissing = 0;
+                boolean enoughSamples = false, hasLoss = false;
+                double lossPct = 0, streamLossPct = 0;
+                boolean hasStreamLoss = false;
                 if (stats != null) {
-                    long delivered = Math.max(0, stats.optLong("delivered", 0));
-                    // 合并口径: TCP 走 streams 绕过 FEC, FEC 数据报
-                    // 样本太少 (真机 fec_delivered=8) 单独算恒 --。
-                    // 已补回 = (fec_recovered + stream_rebuilt)
-                    // / delivered, 残余 L 用 wire loss_pct 同步合并。
-                    long fecRecovered = stats.has("fec_recovered")
-                            ? Math.max(0, stats.optLong("fec_recovered", 0))
-                            : Math.max(0, stats.optLong("recovered", 0));
-                    long streamRebuilt = Math.max(0,
-                            stats.optLong("stream_rebuilt", 0));
-                    long mergedRecovered = fecRecovered + streamRebuilt;
-                    // 新会话初期: delivered 涨得快但 wire 丢包估计
-                    // 还没样本, loss_pct 是 FEC/stream 回退值 (可达
-                    // 50%), 补回计数还没起来恒 0。loss_known 为假
-                    // 时三项都显示 --, 不拿回退值冒充实测。
-                    boolean lossKnown = stats.has("loss_known")
-                            ? stats.optBoolean("loss_known", false)
-                            : delivered >= 200;
-                    boolean enoughSamples = delivered >= 50 && lossKnown;
-                    // 下行丢包只用 stats.loss_pct (下行原始丢包), 不再被 paths 上行覆盖。
-                    boolean hasLoss = stats.has("loss_pct") && lossKnown;
-                    double lossPct = stats.has("loss_pct")
-                            ? stats.optDouble("loss_pct", 0) : 0;
-                    if (hasLoss && enoughSamples) {
-                        loss = String.format(java.util.Locale.US, "%.1f%%", lossPct);
+                    streamBase = Math.max(0, stats.optLong("delivered", 0));
+                    if (stats.has("stream_loss_pct")) {
+                        hasStreamLoss = true;
+                        streamLossPct = Math.max(0, Math.min(100,
+                                stats.optDouble("stream_loss_pct", 0)));
                     }
-                    String residualRaw = updateResidualWindow(
-                            System.currentTimeMillis(),
-                            delivered, mergedRecovered, lossPct, hasLoss);
-                    residualText = enoughSamples ? residualRaw : "--";
-                    // 已补回用窗口差分 (近 60 秒 Δrecovered/Δdelivered),
-                    // 不用累计: 累计分母含切换后早期未补偿流量,
-                    // 补回会被长期稀释成 0。窗口样本不足才累计兜底,
-                    // 且 delivered<200 不显示 (初期恒 0 无意义)。
-                    if (enoughSamples) {
-                        recoveredText = windowRecoveredText(
-                                delivered, mergedRecovered);
+                    if (stats.has("dl_expected") && stats.has("dl_direct")
+                            && stats.has("dl_recovered")
+                            && stats.has("dl_missing")) {
+                        hasDl = true;
+                        dlExpected = Math.max(0,
+                                stats.optLong("dl_expected", 0));
+                        dlDirect = Math.max(0,
+                                stats.optLong("dl_direct", 0));
+                        dlRecovered = Math.max(0,
+                                stats.optLong("dl_recovered", 0));
+                        dlMissing = Math.max(0,
+                                stats.optLong("dl_missing", 0));
+                        // expected=0 时三项 -- (dlDisplayRates 回
+                        // null), 上行/上行TCP 仍照实单列。
+                        enoughSamples = true;
                     }
+                    if (stats.has("fec_delivered") && stats.has("fec_loss_pct")) {
+                        // FEC 分列字段只供无 dl 的旧核心回退口径
+                        // (有 dl 时三项走一本账, 不看这里):
+                        // delivered=fec_delivered, recovered=fec_recovered,
+                        // 下行丢包=fec_loss_pct (FEC 源符号线损, 修复前)。
+                        delivered = Math.max(0, stats.optLong("fec_delivered", 0));
+                        recoveredCount = Math.max(0,
+                                stats.optLong("fec_recovered", 0));
+                        lossPct = Math.max(0, Math.min(100,
+                                stats.optDouble("fec_loss_pct", 0)));
+                        hasLoss = true;
+                        enoughSamples = enoughSamples || delivered > 0
+                                || recoveredCount > 0 || lossPct > 0;
+                    } else {
+                        // 无 FEC 分列字段: 有 dl 时三项照走一本账;
+                        // 无 dl 的旧核心不合并线损冒充三项, 显示
+                        // -- (上行TCP 若有 stream_loss_pct 仍单列)。
+                        delivered = 0;
+                        recoveredCount = 0;
+                        enoughSamples = true; // 上行TCP/上行仍可单列显示
+                        hasLoss = false;
+                        lossPct = 0;
+                    }
+                    // <10ms 是冻结假样本 (含 rtt_ms=0): 丢弃, 退 min, 都没有显示 --。
                     double r = stats.optDouble("rtt_ms", 0);
-                    if (r <= 0) r = stats.optDouble("min_rtt_ms", 0);
-                    if (r > 0) {
+                    if (r < 10) r = stats.optDouble("min_rtt_ms", 0);
+                    if (r >= 10) {
                         rtt = String.format(java.util.Locale.US, "%.0f ms", r);
                     }
                 }
                 JSONArray paths = root.optJSONArray("paths");
                 if (paths != null && paths.length() > 0) {
-                    pathsJson = paths.toString();
-                }
-                if (paths != null && paths.length() > 0) {
                     long bestRtt = -1;
-                    // 上行丢包: 活跃轨按 sent 加权平均 (paths.loss 是
-                    // 本端发出、对方报告的上行丢包), 不取最小值报喜;
-                    // 无活跃轨或活跃轨 sent 合计 0 显示 --。
-                    double weightedLoss = 0;
-                    long sentSum = 0;
                     for (int i = 0; i < paths.length(); i++) {
                         JSONObject pa = paths.optJSONObject(i);
                         if (pa == null || pa.optBoolean("dead", false)) continue;
-                        if (pa.optBoolean("active", false) && pa.has("loss")) {
-                            long sent = Math.max(0, pa.optLong("sent", 0));
-                            weightedLoss += pa.optDouble("loss", 0) * sent;
-                            sentSum += sent;
-                        }
                         if (pa.has("received") && pa.optLong("received", 0) == 0) continue;
                         long r = pa.optLong("rtt_ms", -1);
-                        if (r > 0 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
+                        if (r >= 10 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
                     }
-                    if (sentSum > 0) {
-                        double upPct = weightedLoss / sentSum * 100;
-                        uplinkText = upPct > 0 && upPct < 0.05 ? "<0.1%"
-                                : String.format(java.util.Locale.US, "%.1f%%", upPct);
+                    if (bestRtt >= 10) rtt = bestRtt + " ms";
+                }
+                // 主页丢包渐进窗口 (5 秒起步扩到 60 秒封顶)。
+                long diagWindowSec = 5;
+                if (stats != null) {
+                    // 窗口差分门槛 10 (dl 看 Δexpected, FEC 旧
+                    // 口径看 Δdelivered); 不足退累计/衰减直显。
+                    long minDelta = 10;
+                    LossStats w = computeLossStats(delivered, recoveredCount,
+                            lossPct, hasLoss, streamLossPct, hasStreamLoss,
+                            streamBase, paths, minDelta, hasDl,
+                            dlExpected, dlDirect, dlRecovered, dlMissing);
+                    diagWindowSec = w.windowSec;
+                    diagDelivered = delivered; diagRecovered = recoveredCount;
+                    if (enoughSamples) {
+                        // 小值 >0 且 <0.05% 显示 <0.1%, 不取整成假 0。
+                        loss = pctText(w.down);
+                        recoveredText = pctText(w.recovered);
+                        residualText = pctText(w.residual);
+                        tcpText = pctText(w.tcp);
+                        uplinkText = pctText(w.uplink);
                     }
-                    if (bestRtt > 0) rtt = bestRtt + " ms";
+                    // 每轨上/下丢包保留 Go 瞬时衰减值原样渲染/缓存。
+                    if (paths != null) pathsJson = paths.toString();
+                } else if (paths != null && paths.length() > 0) {
+                    pathsJson = paths.toString();
                 }
                 controlRttValid = !"--".equals(rtt);
                 if (stats != null) {
@@ -2629,10 +2700,27 @@ public class MainActivity extends Activity {
                             "延迟诊断: control stats=" + truncate(stats.toString(), 500)
                                     + ", paths=" + (paths == null ? 0 : paths.length())
                             + " " + truncate(pathsJson, 400)
-                                    + ", 解析延迟=" + rtt + ", 解析下行丢包=" + loss
+                                    + ", 解析延迟=" + rtt
+                                    + ", 解析下行丢包=" + loss
                                     + ", 解析已补回=" + recoveredText
+                                    + ", 解析残余=" + residualText
+                                    + (hasDl
+                                            ? "(一本账dl_expected=" + dlExpected
+                                                    + ",dl_direct=" + dlDirect
+                                                    + ",dl_recovered="
+                                                    + dlRecovered
+                                                    + ",dl_missing=" + dlMissing
+                                                    + ",渐进窗口"
+                                                    + diagWindowSec + "秒)"
+                                            : "(旧核心无一本账字段, 回退FEC"
+                                                    + "旧口径, 累计delivered="
+                                                    + diagDelivered
+                                                    + ",recovered="
+                                                    + diagRecovered
+                                                    + ",渐进窗口"
+                                                    + diagWindowSec + "秒)")
                                     + ", 解析上行丢包=" + uplinkText
-                                    + ", 解析残余丢包=" + residualText
+                                    + ", 解析上行TCP丢包=" + tcpText
                                     + (controlRttValid ? ""
                                             : " (集成模式无 SOCKS 探针, 延迟等 control)"));
                 }
@@ -2648,7 +2736,8 @@ public class MainActivity extends Activity {
             final String lossF = loss;
             final String recoveredF = recoveredText;
             final String lossNoteF = "上行丢包 " + uplinkText
-                    + " · 残余丢包 " + residualText;
+                    + " · 残余 " + residualText
+                    + " · 上行TCP丢包 " + tcpText;
             final String rttF = rtt;
             cachedLoss = lossF;
             cachedRecovered = recoveredF;
@@ -2658,6 +2747,7 @@ public class MainActivity extends Activity {
             final String pathsJsonF = pathsJson;
             runOnUiThread(() -> {
                 if (curTab != 0) return;
+                updateLossLabels();
                 lossView.setText(lossF);
                 recoveredView.setText(recoveredF);
                 if (homeLossNote != null) homeLossNote.setText(lossNoteF);
@@ -2667,19 +2757,17 @@ public class MainActivity extends Activity {
         }, "status-poll").start();
     }
 
-    private void clearLossWindow() {
-        synchronized (lossSamples) { lossSamples.clear(); }
-    }
-
     // 切节点/重启/停止: 统计全清零显示 --, 旧轮询结果作废。
-    // 只清采样窗不够: 缓存的旧丢包/补回会一直显示到下次轮询,
-    // 切换期间轮询旧 control 还会把旧会话样本重新塞回窗口。
+    // 缓存的旧丢包/补回会一直显示到下次轮询, 须一并清掉。
     private void resetStatsDisplay() {
         statsEpoch++;
-        clearLossWindow();
+        synchronized (lossSamples) {
+            lossSamples.clear();
+            lossWindowStartAt = 0;
+        }
         cachedLoss = "--";
         cachedRecovered = "--";
-        cachedLossNote = "上行丢包 -- · 残余丢包 --";
+        cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
         cachedPathsJson = "";
         cachedRtt = "--";
         lastControlPollAt = 0;
@@ -2689,97 +2777,229 @@ public class MainActivity extends Activity {
         renderPaths("");
     }
 
-    // 残余丢包换算 (纯逻辑, 供自检): L=窗口平均下行原始丢包 (小数),
-    // M=窗口内 Δrecovered/Δdelivered。残余=(L-M)/(1-M) 夹 0..1;
-    // 样本不足或 loss_pct 全 0 但 recovered 有增量 (数据矛盾) 返回 null 显示 --。
-    static Double residualFraction(double avgLoss, long deltaDelivered,
-                                   long deltaRecovered, boolean lossAllZero) {
-        if (deltaDelivered < 20) return null;
-        if (lossAllZero && deltaRecovered > 0) return null;
-        double m = deltaRecovered / (double) deltaDelivered;
-        if (m >= 1) return null;
-        double r = (avgLoss - m) / (1 - m);
-        if (r < 0) r = 0;
-        if (r > 1) r = 1;
-        return r;
+    static String pctText(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return "--";
+        if (v > 0 && v < 0.05) return "<0.1%";
+        return String.format(java.util.Locale.US, "%.1f%%", Math.max(0, v));
     }
 
-    // 累计兜底 (闲置/轻流量窗口 Δdelivered<20 时用): M=累计 recovered/delivered,
-    // L=窗口平均 loss_pct。delivered<50 样本太少仍 -- (与主页显示
-    // 门槛一致); loss_pct 全 0 但 recovered>0 数据矛盾仍 --。
-    static Double residualCumulativeFraction(double avgLoss, long delivered,
-                                             long recovered, boolean lossAllZero) {
-        if (delivered < 50) return null;
-        if (lossAllZero && recovered > 0) return null;
+    // 一本账三率 (百分比): 已补回=recovered/expected,
+    // 残余=missing/expected, 下行丢包=已补回+残余 (恒等式以
+    // 两分项之和为准)。missing 会因迟到包填洞回退, 窗口
+    // Δmissing 可为负: 钳 0 后再算下行, 三率恒等不破;
+    // Δrecovered 同理钳 0。不封顶 100 (填洞期 Δrecovered 可
+    // 超 Δexpected, 照实显示)。expected<=0 回 null 显示 --。
+    static double[] dlRates(long expected, long recovered, long missing) {
+        if (expected <= 0) return null;
+        double rec = Math.max(0, recovered) * 100.0 / expected;
+        double res = Math.max(0, missing) * 100.0 / expected;
+        return new double[]{rec + res, rec, res};
+    }
+
+    // 一本账显示选数: 窗口 Δexpected 够门槛用窗口差分, 不足
+    // (刚连接/流量稀疏/小样本) 用累计直算真实比例, 不假 0
+    // 不 --; 累计 expected=0 才回 null 显示 --。无 dl 字段
+    // (下载版旧核心) 回 null, 调用方回退 FEC 旧口径。
+    static double[] dlDisplayRates(boolean hasDl, boolean hasWindow,
+                                   long winExpected, long winRecovered,
+                                   long winMissing, long cumExpected,
+                                   long cumRecovered, long cumMissing,
+                                   long minDelta) {
+        if (!hasDl) return null;
+        if (hasWindow && winExpected > 0 && winExpected >= minDelta) {
+            return dlRates(winExpected, winRecovered, winMissing);
+        }
+        return dlRates(cumExpected, cumRecovered, cumMissing);
+    }
+
+    // 一本账计数倒退判定 (清窗): expected/direct/recovered
+    // 任一倒退或 dl 字段有无翻转 = 新会话/换核心, 清窗重来。
+    // missing 倒退是迟到填洞的正常回退, 不清窗 (差分时钳 0)。
+    static boolean dlCounterRollback(boolean prevHasDl, long prevExpected,
+                                     long prevDirect, long prevRecovered,
+                                     boolean curHasDl, long curExpected,
+                                     long curDirect, long curRecovered) {
+        if (prevHasDl != curHasDl) return true;
+        return curHasDl && (curExpected < prevExpected
+                || curDirect < prevDirect
+                || curRecovered < prevRecovered);
+    }
+
+    // FEC 旧口径已补回/残余换算 (无 dl 字段的下载版旧核心
+    // 回退用): L=下行丢包% (官方滚动衰减, 分母 sent),
+    // M=recovered/delivered (累计计数)。已补回占 sent 比例
+    // M(1-L)/(1-M), 残余=L-已补回。
+    // 不封顶: 已补回超下行 (官方两套计数不一致) 直接显示原值,
+    // 残余负时显示 0 (此时下行≠已补回+残余, 不制造相等)。
+    static double[] recoveredResidual(double lossPct, long delivered,
+                                      long recovered) {
+        if (delivered <= 0 || recovered < 0
+                || Double.isNaN(lossPct) || Double.isInfinite(lossPct)) {
+            return null;
+        }
+        double l = Math.max(0, Math.min(0.999, lossPct / 100.0));
         double m = recovered / (double) delivered;
         if (m >= 1) return null;
-        double r = (avgLoss - m) / (1 - m);
-        if (r < 0) r = 0;
-        if (r > 1) r = 1;
-        return r;
+        double rec = m * (1 - l) / (1 - m) * 100;
+        return new double[]{rec, Math.max(0, lossPct - rec)};
     }
 
-    // 加入一个轮询样本并算窗口残余; 计数器回退 (核心重启) 时清窗重来。
-    private String updateResidualWindow(long now, long delivered, long recovered,
-                                        double lossPct, boolean hasLoss) {
+    // 主页丢包渐进窗口: 窗口长度 = 连接时长夹在 [5,60] 秒
+    // (5 秒起步, 10 秒时窗 10 秒, 60 秒后封顶滑动)。
+    // 有 dl 一本账: 下行/已补回/残余 = 窗口首尾 Δrecovered/
+    // Δmissing 对 Δexpected 差分 (Δmissing 负钳 0, 下行=
+    // 已补回+残余), Δexpected 不足退累计直算。无 dl (旧核心):
+    // 下行=窗口内 lossPct (FEC) 按 Δdelivered 加权, 已补回/残余
+    // 由窗口 Δrecovered/Δdelivered 换算。上行/上行TCP 窗口内
+    // 按 Δsent/ΔstreamBase 加权。每轨上/下不走这里, 仍瞬时渲染。
+    private LossStats computeLossStats(long delivered, long recovered,
+                                       double lossPct, boolean hasLoss,
+                                       double streamLossPct,
+                                       boolean hasStreamLoss,
+                                       long streamBase, JSONArray paths,
+                                       long minDelta, boolean hasDl,
+                                       long dlExpected, long dlDirect,
+                                       long dlRecovered, long dlMissing) {
+        LossStats w = new LossStats();
+        // 上行瞬时值 (活跃轨 loss 按累计 sent 加权); sent 总量
+        // 含全部轨道作窗口差分权重, 活跃集变化不造成权重跳变。
+        double upWeighted = 0, upWeight = 0, upSum = 0;
+        int upCnt = 0;
+        long sentTotal = 0;
+        if (paths != null) {
+            for (int i = 0; i < paths.length(); i++) {
+                JSONObject pa = paths.optJSONObject(i);
+                if (pa == null) continue;
+                long sent = Math.max(0, pa.optLong("sent", 0));
+                sentTotal += sent;
+                if (!pa.optBoolean("active", false) || !pa.has("loss")) {
+                    continue;
+                }
+                double up = Math.max(0, Math.min(100,
+                        pa.optDouble("loss", 0) * 100));
+                upSum += up; upCnt++;
+                if (sent > 0) { upWeighted += up * sent; upWeight += sent; }
+            }
+        }
+        double uplinkNow = upWeight > 0 ? upWeighted / upWeight
+                : (upCnt > 0 ? upSum / upCnt : Double.NaN);
+
+        long now = System.currentTimeMillis();
+        LossSample cur = new LossSample();
+        cur.t = now; cur.delivered = delivered; cur.recovered = recovered;
+        cur.lossPct = lossPct; cur.hasLoss = hasLoss;
+        cur.streamLossPct = streamLossPct; cur.hasStreamLoss = hasStreamLoss;
+        cur.streamBase = streamBase; cur.sentTotal = sentTotal;
+        cur.uplink = uplinkNow;
+        cur.hasDl = hasDl; cur.dlExpected = dlExpected;
+        cur.dlDirect = dlDirect; cur.dlRecovered = dlRecovered;
+        cur.dlMissing = dlMissing;
+
+        List<LossSample> win;
         synchronized (lossSamples) {
+            // 计数倒退 = 新会话未走 reset, 清窗重来 (dl 的
+            // missing 倒退是填洞不算, 见 dlCounterRollback)。
             if (!lossSamples.isEmpty()) {
                 LossSample last = lossSamples.get(lossSamples.size() - 1);
-                if (delivered < last.delivered || recovered < last.recovered) {
+                if (delivered < last.delivered
+                        || recovered < last.recovered
+                        || streamBase < last.streamBase
+                        || dlCounterRollback(last.hasDl, last.dlExpected,
+                                last.dlDirect, last.dlRecovered, hasDl,
+                                dlExpected, dlDirect, dlRecovered)) {
                     lossSamples.clear();
+                    lossWindowStartAt = 0;
                 }
             }
-            lossSamples.add(new LossSample(now, delivered, recovered, lossPct, hasLoss));
-            while (lossSamples.size() > 1
-                    && lossSamples.get(0).at < now - 60000) {
-                lossSamples.remove(0);
+            if (lossWindowStartAt == 0) lossWindowStartAt = now;
+            lossSamples.add(cur);
+            long elapsedSec = (now - lossWindowStartAt) / 1000;
+            w.windowSec = Math.max(5, Math.min(60, elapsedSec));
+            long cutoff = now - w.windowSec * 1000;
+            Iterator<LossSample> it = lossSamples.iterator();
+            while (it.hasNext()) {
+                if (it.next().t < cutoff) it.remove(); else break;
             }
-            double sumLoss = 0;
-            int nLoss = 0;
-            boolean allZero = true;
-            for (LossSample sm : lossSamples) {
-                if (!sm.hasLoss) continue;
-                sumLoss += sm.lossPct;
-                nLoss++;
-                if (sm.lossPct != 0) allZero = false;
-            }
-            if (nLoss == 0) return "--";
-            double avgLoss = sumLoss / nLoss / 100.0;
-            Double r = null;
-            if (lossSamples.size() >= 2) {
-                LossSample first = lossSamples.get(0);
-                r = residualFraction(avgLoss,
-                        delivered - first.delivered,
-                        recovered - first.recovered, allZero);
-            }
-            // 窗口样本不足 (闲置/轻流量) 时用累计值兜底, 不再永远 --。
-            if (r == null) {
-                r = residualCumulativeFraction(avgLoss, delivered, recovered, allZero);
-            }
-            if (r == null) return "--";
-            return String.format(java.util.Locale.US, "%.1f%%", r * 100);
+            win = new ArrayList<>(lossSamples);
         }
-    }
 
-    // 窗口补回比例: 采样窗首尾差分; 窗口 Δdelivered<50 时
-    // 累计兜底 (delivered>=200 才有意义)。
-    private String windowRecoveredText(long delivered, long recovered) {
-        synchronized (lossSamples) {
-            if (lossSamples.size() >= 2) {
-                LossSample first = lossSamples.get(0);
-                long dd = delivered - first.delivered;
-                long dr = recovered - first.recovered;
-                if (dd >= 50 && dr >= 0) {
-                    return String.format(java.util.Locale.US, "%.1f%%",
-                            dr * 100.0 / dd);
+        // 下行三项: 有 dl 走一本账窗口差分/累计直算, 无 dl
+        // 回退下面 FEC 旧口径窗口/衰减直显。
+        if (hasDl) {
+            boolean hasWindow = win.size() >= 2 && win.get(0).hasDl;
+            LossSample first = win.get(0);
+            double[] dl = dlDisplayRates(true, hasWindow,
+                    dlExpected - first.dlExpected,
+                    dlRecovered - first.dlRecovered,
+                    dlMissing - first.dlMissing,
+                    dlExpected, dlRecovered, dlMissing, minDelta);
+            if (dl != null) {
+                w.down = dl[0];
+                w.recovered = dl[1];
+                w.residual = dl[2];
+            }
+            // dl==null 即累计 expected=0: 三项留 NaN 显示 --。
+        }
+        // FEC 旧口径窗口差分 (首尾样本)。
+        boolean windowOk = false;
+        if (!hasDl && win.size() >= 2 && hasLoss) {
+            LossSample first = win.get(0);
+            long dDelivered = delivered - first.delivered;
+            long dRecovered = recovered - first.recovered;
+            if (dDelivered >= minDelta && dRecovered >= 0) {
+                double downW = 0, weight = 0;
+                for (int i = 1; i < win.size(); i++) {
+                    long d = win.get(i).delivered - win.get(i - 1).delivered;
+                    if (d > 0 && win.get(i).hasLoss) {
+                        downW += win.get(i).lossPct * d;
+                        weight += d;
+                    }
+                }
+                if (weight >= minDelta) {
+                    double down = downW / weight;
+                    double[] rr = recoveredResidual(down, dDelivered,
+                            dRecovered);
+                    if (rr != null) {
+                        w.down = down;
+                        w.recovered = rr[0];
+                        w.residual = rr[1];
+                        windowOk = true;
+                    }
                 }
             }
         }
-        if (delivered >= 200) {
-            return String.format(java.util.Locale.US, "%.1f%%",
-                    recovered * 100.0 / delivered);
+        if (!hasDl && !windowOk && hasLoss
+                && (delivered > 0 || recovered > 0 || lossPct > 0)) {
+            // 样本不足: 官方衰减/累计直显, 打开立刻有数。
+            w.down = lossPct;
+            double[] rr = recoveredResidual(lossPct, delivered, recovered);
+            if (rr != null) {
+                w.recovered = rr[0];
+                w.residual = rr[1];
+            } else if (delivered > 0) {
+                w.recovered = recovered * 100.0 / delivered;
+                w.residual = Math.max(0, lossPct - w.recovered);
+            }
         }
-        return "--";
+        // 上行TCP/上行窗口加权, 无增量退瞬时值。
+        double tcpW = 0, tcpWeight = 0, upW = 0, upWinWeight = 0;
+        for (int i = 1; i < win.size(); i++) {
+            long dStream = win.get(i).streamBase - win.get(i - 1).streamBase;
+            if (dStream > 0 && win.get(i).hasStreamLoss) {
+                tcpW += win.get(i).streamLossPct * dStream;
+                tcpWeight += dStream;
+            }
+            long dSent = win.get(i).sentTotal - win.get(i - 1).sentTotal;
+            if (dSent > 0 && !Double.isNaN(win.get(i).uplink)) {
+                upW += win.get(i).uplink * dSent;
+                upWinWeight += dSent;
+            }
+        }
+        if (tcpWeight > 0) w.tcp = tcpW / tcpWeight;
+        else if (hasStreamLoss && streamBase > 0) w.tcp = streamLossPct;
+        if (upWinWeight > 0) w.uplink = upW / upWinWeight;
+        else if (!Double.isNaN(uplinkNow)) w.uplink = uplinkNow;
+        return w;
     }
 
     // 延迟诊断限流: 同类最多每 60 秒一条; 类别变化 (ok/zero/error
@@ -2886,6 +3106,19 @@ public class MainActivity extends Activity {
             // 只存开关, 不触发核心自动重启。
             bootSwitch.setOnCheckedChangeListener((b, checked) ->
                     prefs.edit().putBoolean("bootStart", checked).apply());
+        }
+        if (wakeLockSwitch != null) {
+            // 只存开关, 不触发核心自动重启: CoreService 监听该
+            // prefs 键, 已连接时立即持有/释放不用重连, 未连接
+            // 下次连接生效。
+            wakeLockSwitch.setOnCheckedChangeListener((b, checked) -> {
+                prefs.edit().putBoolean("residentWakeLock", checked)
+                        .apply();
+                LogBus.add("常驻 WakeLock 开关: " + (checked ? "开" : "关")
+                        + (CoreService.running
+                                ? " (已连接, 立即生效)"
+                                : " (未连接, 下次连接生效)"));
+            });
         }
         // DNS/端口在输入框失焦时保存并自动重启, 避免逐字输入反复重启。
         View.OnFocusChangeListener focusListener = (v, hasFocus) -> {
@@ -3197,6 +3430,9 @@ public class MainActivity extends Activity {
             toast("SOCKS 端口不对");
             return false;
         }
+        // 连接前门控: prefs 里残留的过旧下载核心在写配置前切回
+        // 内置, 本次连接直接用内置, 不先撞一次旧核心再回退。
+        enforceGojniCapability("连接前", true);
         // keep legacy keys in sync for any fallback paths
         prefs.edit().putString("server", server).putString("password", password).apply();
         // 栈规格: 初次启动用组 0 (yamabiko 直接占用户端口);
@@ -3279,6 +3515,9 @@ public class MainActivity extends Activity {
             LogBus.add(nodeCc(n)
                     ? "Copa 拥塞控制 cc 开 (实验功能, 服务端须同步 -cc)"
                     : "Copa 拥塞控制 cc 关");
+            LogBus.add(nodeStreams(n)
+                    ? "Streams 开: TCP 绕 FEC 走 streams 重传 (服务端须 -streams)"
+                    : "Streams 关: datagrams 包模式, TCP 包进 FEC 一起补偿 (服务端须 -gateway)");
             LogBus.add("FEC target=" + fecTargetText() + " (残余丢包预算)"
                     + (nodeObfs(n) ? ", obfs prefix=tls (伪装 TLS 记录头)"
                             : ", obfs 关"));
@@ -3504,6 +3743,55 @@ i.putExtra("integrated", tsu);
         }
     }
 
+    // control 鉴权 token: SecureRandom 16 字节 = 32 hex, 存 prefs
+    // runtimeControlToken (runtime* 前缀, 备份不带、恢复不覆盖)。
+    // 已有合法 token 一律复用不轮换: 切换世代时新旧栈共用同一
+    // token, 轮询旧 control 不会因 prefs 先换新而 401; BootReceiver/
+    // sticky 恢复直接复用落盘 config.toml, token 必须与 prefs 里
+    // 的一致, 每次准备规格轮换会让恢复路径的旧配置对不上。
+    // 只在缺失/损坏时生成并 commit 落盘 (apply 异步落盘, 进程被杀
+    // 可能丢, 恢复时 config 里有 token 而 prefs 没有就恒 401)。
+    private String ensureControlToken() {
+        String t = prefs.getString("runtimeControlToken", "");
+        if (t != null && t.matches("[0-9a-f]{32}")) return t;
+        byte[] b = new byte[16];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte x : b) sb.append(String.format("%02x", x));
+        t = sb.toString();
+        prefs.edit().putString("runtimeControlToken", t).commit();
+        return t;
+    }
+
+    // 所有 control 请求唯一入口 (全仓只有 /status 与
+    // /update-socks/start|stop 三处, 无 /quit /logs 调用方):
+    // 带 Authorization: Bearer <token>。只读已有 token 不生成:
+    // 恢复路径核心用的是落盘旧配置, 现生成新 token 也对不上;
+    // 无 token 时不带头 (旧核心/旧配置无鉴权, 照常通)。
+    private HttpURLConnection controlConn(int controlPort, String path)
+            throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                "http://127.0.0.1:" + controlPort + path).openConnection();
+        String t = prefs.getString("runtimeControlToken", "");
+        if (t != null && t.matches("[0-9a-f]{32}")) {
+            c.setRequestProperty("Authorization", "Bearer " + t);
+        }
+        return c;
+    }
+
+    // writeConfig 的 control-token 行: 内置与具备新能力的下载
+    // 核心都写 (认识该键并校验 Bearer); 过旧下载核心已被门控
+    // 切走, 这里再兜底不写, 防不认识的键起不来, 日志明说。
+    private String controlTokenLine() {
+        if (CoreCapability.shouldWriteControlToken(
+                coresDir(), gojniSelected())) {
+            return "control-token = \"" + ensureControlToken() + "\"\n";
+        }
+        LogBus.add("过旧下载核心: 配置不写 control-token, "
+                + "control 接口无鉴权 (门控应已切回内置, 请看日志)");
+        return "";
+    }
+
     // yamabiko/集成核心共用配置。集成模式 (tsubasa 恒集成): 去掉
     // socks-listen (TUN fd 直喂, 无 SOCKS 监听), control 初次启动
     // 9301 (切换时用备用端口避开旧栈, 主页按 runtimeControlPort
@@ -3514,6 +3802,7 @@ i.putExtra("integrated", tsu);
                              int port, int controlPort, String file,
                              boolean integrated)
             throws Exception {
+        enforceGojniCapability("写配置前", false);
         int ruleMode = Math.min(2, Math.max(0, prefs.getInt("ruleMode", 0)));
         String androidMode = new String[]{"split", "global", "direct"}[ruleMode];
         String cfg = "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
@@ -3527,6 +3816,7 @@ i.putExtra("integrated", tsu);
                 // udp 校验通过; TCP 回退/显式 tcp 时 paths 不生效无害。
                 + "paths = 4\n"
                 + "control = \"127.0.0.1:" + controlPort + "\"\n"
+                + controlTokenLine()
                 + "tcp-insecure = true\n"
                 + sniLine(server)
                 // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
@@ -3539,7 +3829,7 @@ i.putExtra("integrated", tsu);
                 // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
                 + "\n[cc]\nenabled = " + nodeCc(node)
                 + "\ncompete = false\n"
-                + "\n[streams]\ntcp = true\n"
+                + "\n[streams]\ntcp = " + nodeStreams(node) + "\n"
                 // IPv6 三档映射: 允许=direct (绕隧道直连), 自动/
                 // 禁止=block (隧道内拒绝逼回 IPv4); 改档保留重启。
                 + (integrated
@@ -3842,6 +4132,12 @@ i.putExtra("integrated", tsu);
     // Copa 拥塞控制 (cc): 官方实验功能默认关, 要服务端同步 -cc 两端都开。
     private static boolean nodeCc(JSONObject n) {
         return n != null && n.optBoolean("cc", false);
+    }
+
+    // Streams: 开=TCP 走 streams 绕 FEC (默认, 同官方); 关=datagrams
+    // 包模式 TCP 包进 FEC。旧节点无字段默认开。
+    private static boolean nodeStreams(JSONObject n) {
+        return n == null || n.optBoolean("streams", true);
     }
 
     private static String nodeTransport(JSONObject n) {
@@ -4497,6 +4793,8 @@ i.putExtra("integrated", tsu);
                 // cc 缺省关 (旧链接无此参数兼容)。
                 boolean cc = "1".equals(p.optString("cc", "0"))
                         || "true".equalsIgnoreCase(p.optString("cc", "0"));
+                boolean streams = !"0".equals(p.optString("streams", "1"))
+                        && !"false".equalsIgnoreCase(p.optString("streams", "1"));
                 String transport = p.optString("transport", "auto")
                         .toLowerCase();
                 if (!transport.equals("udp") && !transport.equals("tcp")) {
@@ -4506,12 +4804,14 @@ i.putExtra("integrated", tsu);
                 p.remove("fec");
                 p.remove("obfs");
                 p.remove("cc");
+                p.remove("streams");
                 p.remove("transport");
                 JSONObject n = makeNode("tsubasa", remark, hp[0], hp[1],
                         password, p);
                 n.put("fec", fec);
                 n.put("obfs", obfs);
                 n.put("cc", cc);
+                n.put("streams", streams);
                 n.put("transport", transport);
                 return n;
             }
@@ -4686,11 +4986,14 @@ i.putExtra("integrated", tsu);
             }
         }
         if (ok > 0) {
-            nodeSel = nodes.length() - 1;
+            // 导入不劫持选中: 保持原选中节点, 不自动重启切过去;
+            // 仅下标越界 (原本无节点/选中失效) 时钳制到合法范围。
+            if (nodeSel < 0 || nodeSel >= nodes.length()) {
+                nodeSel = Math.max(0, nodes.length() - 1);
+            }
             saveNodes();
             rebuildNodeList();
             refreshHome();
-            scheduleAutoRestart("导入并选中新节点");
         }
         StringBuilder msg = new StringBuilder();
         msg.append("导入成功 ").append(ok).append(" 个");
@@ -4791,9 +5094,10 @@ i.putExtra("integrated", tsu);
                         .append("&fec=").append(nodeFec(n) ? "1" : "0")
                         .append("&obfs=").append(nodeObfs(n) ? "1" : "0")
                         .append("&cc=").append(nodeCc(n) ? "1" : "0")
+                        .append("&streams=").append(nodeStreams(n) ? "1" : "0")
                         .append("&transport=").append(nodeTransport(n));
                 String extra = queryText(p, "password", "fec", "obfs",
-                        "cc", "transport");
+                        "cc", "streams", "transport");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
             }
@@ -4962,6 +5266,36 @@ i.putExtra("integrated", tsu);
         return v == null || v.isEmpty() ? "builtin" : v;
     }
 
+    // 下载核心能力门控: 选中的下载核心不具备新能力 (缺
+    // dl_expected/control-token, 见 CoreCapability) 就强制切回
+    // 内置: prefs 落盘 builtin (commit, 开机恢复/CoreService
+    // 读到的也是新值), 日志+toast 只说已自动切换至内置核心,
+    // 旧入口文件直接删除。
+    // 返回门控后的有效选中。已是 builtin/具备能力时无副作用,
+    // 各生效点 (启动/连接前/写配置前/列表/设置刷新) 可反复调。
+    private String enforceGojniCapability(String where, boolean notify) {
+        String sel = gojniSelected();
+        String eff = CoreCapability.effectiveSelection(coresDir(), sel);
+        // 旧下载核心入口文件直接删除 (含未选中的), 不再保留
+        // 标失效; 具备双标记的新下载核心不受影响。
+        java.util.List<String> deleted =
+                CoreCapability.deleteOutdated(coresDir());
+        for (String name : deleted) {
+            prefs.edit().remove("gojniHash-" + name).apply();
+        }
+        if (eff.equals(sel)) return sel;
+        prefs.edit().putString("gojniSelected", "builtin").commit();
+        LogBus.add("已自动切换至内置核心 [" + where + "]");
+        if (notify) toast("已自动切换至内置核心");
+        return "builtin";
+    }
+
+    // 某已下载 gojni 核心是否具备新能力 (列表标注用)。
+    private boolean gojniCapable(String name) {
+        return CoreCapability.hasNewCapability(
+                new File(coresDir(), "gojni-" + name));
+    }
+
     private static String coreKindLabel(String kind) {
         if ("xray".equals(kind)) return "Xray";
         if ("gojni".equals(kind)) return "TUN 集成";
@@ -4970,6 +5304,7 @@ i.putExtra("integrated", tsu);
 
     private void refreshVersions() {
         if (versionView == null || settingsEditing()) return;
+        enforceGojniCapability("设置页刷新", false);
         String xs = xraySelected();
         String gs = gojniSelected();
         String tunLine;
@@ -5022,6 +5357,12 @@ i.putExtra("integrated", tsu);
         long bestAt = -1;
         for (String name : localCoreNames(kind)) {
             if (name.equals(selected)) continue;
+            // 过旧 gojni 已失效, 设置页不推它"已下载未切换"。
+            if ("gojni".equals(kind)
+                    && CoreCapability.isDownloadedOutdated(
+                            coresDir(), name)) {
+                continue;
+            }
             if ("xray".equals(kind) && name.equals(VER_XRAY_BUILTIN)) continue;
             long at = new File(coresDir(), kind + "-" + name).lastModified();
             if (at > bestAt) { bestAt = at; best = name; }
@@ -5081,9 +5422,8 @@ i.putExtra("integrated", tsu);
         }
         try {
             int controlPort = prefs.getInt("runtimeControlPort", 9301);
-            HttpURLConnection c = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + controlPort + "/update-socks/start")
-                    .openConnection();
+            HttpURLConnection c = controlConn(controlPort,
+                    "/update-socks/start");
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000);
             c.setReadTimeout(3000);
@@ -5116,9 +5456,8 @@ i.putExtra("integrated", tsu);
     private void releaseUpdateSocks() {
         try {
             int controlPort = prefs.getInt("runtimeControlPort", 9301);
-            HttpURLConnection c = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + controlPort + "/update-socks/stop")
-                    .openConnection();
+            HttpURLConnection c = controlConn(controlPort,
+                    "/update-socks/stop");
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000);
             c.setReadTimeout(3000);
@@ -5146,20 +5485,15 @@ i.putExtra("integrated", tsu);
         }
         boolean github = url.startsWith("https://github.com/")
                 || url.startsWith("https://api.github.com/");
-        // api.github.com 列表请求小、直连常被墙且本 App 被排除在
-        // TUN 外走不了隧道: 镜像优先, 直连兜底, 不串行干等直连
-        // 超时 (表现为拉列表没反应)。下载大文件仍直连优先。
+        // 线路顺序统一: 隧道 (临时 SOCKS) > 直连 > 镜像。镜像是
+        // 第三方, 只作最后兜底 (其来源的 digest 未独立验证, 下载
+        // 完成日志/状态会标注)。直连被墙时靠 connectTimeoutFor
+        // 给 GitHub 直连短连接超时快速落镜像, 不串行干等。
         // mirror.ghproxy.com 已失效, 不再浪费一轮超时。
-        if (github && url.startsWith("https://api.github.com/")) {
+        routes.add(new Route("直连", url, null));
+        if (github) {
             routes.add(new Route("镜像gh-proxy",
                     "https://gh-proxy.com/" + url, null));
-            routes.add(new Route("直连", url, null));
-        } else {
-            routes.add(new Route("直连", url, null));
-            if (github) {
-                routes.add(new Route("镜像gh-proxy",
-                        "https://gh-proxy.com/" + url, null));
-            }
         }
         return routes;
     }
@@ -5196,6 +5530,17 @@ i.putExtra("integrated", tsu);
         return c;
     }
 
+    // GitHub 直连被墙时连接常挂到超时才失败: 直连线路连接超时
+    // 压到 3 秒快速落镜像; 隧道/镜像/自定义站保持原超时。
+    private static int connectTimeoutFor(Route r, String url, int defMs) {
+        if ("直连".equals(r.name)
+                && (url.startsWith("https://github.com/")
+                        || url.startsWith("https://api.github.com/"))) {
+            return Math.min(defMs, 3000);
+        }
+        return defMs;
+    }
+
     private String httpGet(String url, int sessionPort) throws Exception {
         return httpGet(url, null, sessionPort);
     }
@@ -5209,12 +5554,18 @@ i.putExtra("integrated", tsu);
         for (Route r : routesFor(url, sessionPort)) {
             try {
                 if (onRoute != null) onRoute.accept(r.name);
-                HttpURLConnection c = openRoute(r, 5000, 8000, true);
+                HttpURLConnection c = openRoute(r,
+                        connectTimeoutFor(r, url, 5000), 8000, true);
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(
                         c.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
+                    // 保留换行: 明文多行订阅靠换行逐条切分, 拼掉换行
+                    // 会把多条链接粘成一条; base64 订阅解码不受影响,
+                    // JSON 解析也不受影响。
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line).append('\n');
+                    }
                 }
                 if (sb.length() == 0) throw new Exception("空响应");
                 return sb.toString();
@@ -5500,9 +5851,11 @@ i.putExtra("integrated", tsu);
         dlCustom.setOnClickListener(v -> {
             String url = xrayCustomUrl.getText().toString().trim();
             if (url.isEmpty()) { toast("先填 URL"); return; }
-            prefs.edit().putString("customXrayUrl", url).apply();
-            downloadCore(url, "xray", nameFromUrl(url, "custom"), true, false,
-                    xrayCoreStatus);
+            confirmHttpCustomUrl(url, () -> {
+                prefs.edit().putString("customXrayUrl", url).apply();
+                downloadCore(url, "xray", nameFromUrl(url, "custom"),
+                        true, false, xrayCoreStatus);
+            });
         });
         outer.addView(dlCustom);
         Button importBtn = smallButton("从本地文件导入");
@@ -5533,9 +5886,11 @@ i.putExtra("integrated", tsu);
         dlGojni.setOnClickListener(v -> {
             String url = gojniCustomUrl.getText().toString().trim();
             if (url.isEmpty()) { toast("先填 URL"); return; }
-            prefs.edit().putString("customGojniUrl", url).apply();
-            downloadCore(url, "gojni", nameFromUrl(url, "custom"), true, false,
-                    yamaCoreStatus);
+            confirmHttpCustomUrl(url, () -> {
+                prefs.edit().putString("customGojniUrl", url).apply();
+                downloadCore(url, "gojni", nameFromUrl(url, "custom"),
+                        true, false, yamaCoreStatus);
+            });
         });
         outer.addView(dlGojni);
         Button importGojni = smallButton("从本地文件导入 TUN 集成核心 (.so)");
@@ -5630,7 +5985,8 @@ i.putExtra("integrated", tsu);
                             selectCore("xray", tag);
                         } else {
                             downloadCore(rel[1], "xray", tag, true, true,
-                                    xrayCoreStatus);
+                                    xrayCoreStatus,
+                                    rel.length > 2 ? rel[2] : null);
                         }
                     },
                     downloaded ? () -> confirmDeleteCore("xray", tag) : null);
@@ -5655,6 +6011,8 @@ i.putExtra("integrated", tsu);
         yamaCoreList.removeAllViews();
         coreSectionHeader(yamaCoreList,
                 "TUN 集成核心 (.so)");
+        // 进列表先门控: 残留过旧选中切回内置, 内置行正确标当前。
+        enforceGojniCapability("核心列表", false);
         String gsel = gojniSelected();
         coreRow(yamaCoreList, "内置 (" + VER_TSUBASA + ")",
                 "builtin".equals(gsel) ? "当前使用" : "内置",
@@ -5663,13 +6021,20 @@ i.putExtra("integrated", tsu);
         Set<String> gshown = new HashSet<>();
         for (String[] rel : gojniReleases) {
             String tag = rel[0];
+            // 已知旧 release 不显示不可选不进连接。
+            if (CoreCapability.isKnownOldReleaseTag(tag)) continue;
             gshown.add(tag);
             boolean downloaded = new File(coresDir(),
                     "gojni-" + tag).exists();
             boolean current = tag.equals(gsel);
+            // 已下载的才判定新旧 (过旧已被 enforce 删除);
+            // 未下载且非已知旧版的下载后经 selectCore 验双标记,
+            // 不合格删文件不进连接。
+            boolean capable = !downloaded || gojniCapable(tag);
             coreRow(yamaCoreList, tag,
-                    current ? "当前使用" : (downloaded ? "已下载 · 点此切换" : "⬇ 点此下载"),
-                    current,
+                    CoreCapability.gojniRowState(
+                            current, downloaded, capable),
+                    current && capable,
                     () -> {
                         if (new File(coresDir(), "gojni-" + tag).exists()) {
                             selectCore("gojni", tag);
@@ -5685,8 +6050,11 @@ i.putExtra("integrated", tsu);
         for (String name : localCoreNames("gojni")) {
             if (gshown.contains(name)) continue;
             boolean current = name.equals(gsel);
+            boolean capable = gojniCapable(name);
             coreRow(yamaCoreList, name,
-                    current ? "当前使用" : "已下载 · 点此切换", current,
+                    CoreCapability.gojniRowState(
+                            current, true, capable),
+                    current && capable,
                     () -> selectCore("gojni", name),
                     () -> confirmDeleteCore("gojni", name));
         }
@@ -5711,7 +6079,28 @@ i.putExtra("integrated", tsu);
         return false;
     }
 
-    private void selectCore(String kind, String name) {
+    // 返回是否接受该选择。gojni 过旧核心拒绝: 切回内置并删
+    // 旧入口文件, toast+日志只说已自动切换至内置核心;
+    // 下载/导入后自动选也走这里, 调用方
+    // 按返回值改状态文案, 不许报"已切换使用"假成功。
+    private boolean selectCore(String kind, String name) {
+        if ("gojni".equals(kind) && !"builtin".equals(name)
+                && !gojniCapable(name)) {
+            String prev = gojniSelected();
+            prefs.edit().putString("gojniSelected", "builtin").commit();
+            CoreCapability.deleteOutdated(coresDir());
+            prefs.edit().remove("gojniHash-" + name).apply();
+            LogBus.add("已自动切换至内置核心");
+            toast("已自动切换至内置核心");
+            refreshVersions();
+            rebuildYamabikoCoreList();
+            // 原先在用的不是内置 (含正用这个过旧核心) 时, 切回
+            // 内置是真变更, 运行中集成模式要重启才生效。
+            if (!"builtin".equals(prev) && coreUsedInCurrentMode(kind)) {
+                scheduleAutoRestart("过旧核心失效, 切回内置");
+            }
+            return false;
+        }
         boolean changed = !name.equals(
                 prefs.getString(kind + "Selected", "builtin"));
         prefs.edit().putString(kind + "Selected", name).apply();
@@ -5730,6 +6119,7 @@ i.putExtra("integrated", tsu);
             LogBus.add("当前模式不使用" + coreKindLabel(kind)
                     + "核心, 已保存选择不重启连接");
         }
+        return true;
     }
 
     private void confirmDeleteCore(String kind, String name) {
@@ -5776,6 +6166,7 @@ i.putExtra("integrated", tsu);
                     String url = "https://github.com/XTLS/Xray-core"
                             + "/releases/download/" + tag
                             + "/Xray-android-arm64-v8a.zip";
+                    String digest = "";
                     JSONArray assets = o.optJSONArray("assets");
                     if (assets != null) {
                         for (int j = 0; j < assets.length(); j++) {
@@ -5783,11 +6174,14 @@ i.putExtra("integrated", tsu);
                             if (a != null && "Xray-android-arm64-v8a.zip"
                                     .equals(a.optString("name", ""))) {
                                 url = a.optString("browser_download_url", url);
+                                // GitHub API asset digest (sha256:...),
+                                // 下载后强制校验; 旧资产可能没有。
+                                digest = a.optString("digest", "");
                                 break;
                             }
                         }
                     }
-                    rels.add(new String[]{tag, url});
+                    rels.add(new String[]{tag, url, digest});
                 }
                 if (rels.isEmpty()) throw new Exception("版本列表为空");
                 runOnUiThread(() -> {
@@ -5849,7 +6243,10 @@ i.putExtra("integrated", tsu);
                     if (url != null && !url.isEmpty()) {
                         rels.add(new String[]{tag, url, digest});
                     }
-                    if (tunUrl != null && !tunUrl.isEmpty()) {
+                    if (tunUrl != null && !tunUrl.isEmpty()
+                            && !CoreCapability.isKnownOldReleaseTag(tag)) {
+                        // 已知旧版 (双标记能力前) 不进列表,
+                        // 不可选不可连; 更新的下载后仍验双标记。
                         gojniRels.add(new String[]{tag, tunUrl, tunDigest});
                     }
                 }
@@ -5926,9 +6323,11 @@ i.putExtra("integrated", tsu);
                 LogBus.add("核心已导入: " + kind + "-" + name
                         + " sha256=" + hashPrefix(hash));
                 runOnUiThread(() -> {
-                    selectCore(kind, name);
-                    status.setText("已导入并切换使用: " + name
-                            + ", 自动重启生效");
+                    boolean accepted = selectCore(kind, name);
+                    status.setText(accepted
+                            ? "已导入并切换使用: " + name
+                                    + ", 自动重启生效"
+                            : "已自动切换至内置核心");
                 });
             } catch (Throwable e) {
                 new File(coresDir(), kind + ".import.tmp").delete();
@@ -5964,7 +6363,8 @@ i.putExtra("integrated", tsu);
         StringBuilder errors = new StringBuilder();
         for (Route r : routesFor(url, sessionPort)) {
             try {
-                HttpURLConnection c = openRoute(r, 10000, 60000, false);
+                HttpURLConnection c = openRoute(r,
+                        connectTimeoutFor(r, url, 10000), 60000, false);
                 try (InputStream in = new BufferedInputStream(
                         c.getInputStream());
                      FileOutputStream out = new FileOutputStream(tmp)) {
@@ -5982,6 +6382,23 @@ i.putExtra("integrated", tsu);
         throw new Exception(errors.toString());
     }
 
+    // 自定义 URL 是明文 http: 无 TLS 且无 digest 可验, 二次确认
+    // 警告后再下载; https 直接放行。
+    private void confirmHttpCustomUrl(String url, Runnable go) {
+        if (!url.toLowerCase(Locale.US).startsWith("http://")) {
+            go.run();
+            return;
+        }
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("明文 HTTP 下载核心")
+                .setMessage("该自定义 URL 是 http 明文, 下载内容可被"
+                        + "中间人篡改, 且没有 digest 可校验。\n\n"
+                        + url + "\n\n确定继续下载并使用?")
+                .setPositiveButton("仍要下载", (d, w) -> go.run())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void downloadCore(String url, String kind, String name,
                               boolean selectAfter, boolean fixedName,
                               TextView status) {
@@ -5995,7 +6412,16 @@ i.putExtra("integrated", tsu);
                               boolean selectAfter, boolean fixedName,
                               TextView status, String expectedDigest) {
         final String destName = fixedName ? name : uniqueCoreName(kind, name);
-        status.setText("下载" + coreKindLabel(kind) + "核心 " + destName + " 中…");
+        final boolean hasDigest = expectedDigest != null
+                && !expectedDigest.trim().isEmpty();
+        if (!hasDigest) {
+            // 无 digest (旧资产/自定义 URL) 警告放行不堵回退:
+            // 只记录实际 hash, 完整性未经验证, 日志+状态明说。
+            LogBus.add("警告: " + coreKindLabel(kind) + "核心 " + destName
+                    + " 无 digest 可校验, 完整性未验证 (警告放行)");
+        }
+        status.setText("下载" + coreKindLabel(kind) + "核心 " + destName + " 中…"
+                + (hasDigest ? "" : " (无 digest, 未验证)"));
         new Thread(() -> {
             File tmp = new File(coresDir(), kind + ".dl.tmp");
             try (UpdateSession sess = acquireUpdateSocks()) {
@@ -6005,19 +6431,32 @@ i.putExtra("integrated", tsu);
                 }, sess.port);
                 String hash = recordCoreHash(kind, destName);
                 runOnUiThread(() -> {
-                    if (selectAfter) selectCore(kind, destName);
+                    boolean accepted = true;
+                    if (selectAfter) accepted = selectCore(kind, destName);
                     else {
                         refreshVersions();
                         rebuildXrayCoreList();
                         rebuildYamabikoCoreList();
                     }
+                    // 镜像是第三方: 即使 digest 对上了, digest 本身
+                    // 也可能经镜像取得, 标注未独立验证; 无 digest
+                    // 同样标注未验证。
+                    String verifyNote = !hasDigest
+                            ? "无 digest 未验证"
+                            : (via.contains("镜像")
+                                    ? "镜像来源 digest 未独立验证"
+                                    : "digest 已校验");
                     status.setText(coreKindLabel(kind) + "核心 " + destName
-                            + (selectAfter
+                            + (!accepted
+                                    ? " 已自动切换至内置核心"
+                                    : selectAfter
                                     ? " 已下载并切换使用 (" + via
                                             + "), 自动重启生效"
-                                    : " 已下载 (" + via + ")"));
+                                    : " 已下载 (" + via + ")")
+                            + " · " + verifyNote);
                     LogBus.add("核心已下载: " + kind + "-" + destName
-                            + " via " + via + " sha256=" + hashPrefix(hash));
+                            + " via " + via + " sha256=" + hashPrefix(hash)
+                            + " (" + verifyNote + ")");
                 });
             } catch (Throwable e) {
                 tmp.delete();
@@ -6744,9 +7183,8 @@ i.putExtra("integrated", tsu);
             if (root.optInt("version", 0) > 1) {
                 throw new Exception("备份版本太新, 先更新 App");
             }
-            if (root.optJSONObject("prefs") == null) {
-                throw new Exception("备份内容为空");
-            }
+            // 语义校验全量先行: 损坏备份在弹窗前就被拒, 旧配置完好。
+            validateBackup(root);
         } catch (Exception e) {
             toast("恢复失败: " + e.getMessage());
             setBackupStatus("恢复失败: " + e.getMessage());
@@ -6771,45 +7209,352 @@ i.putExtra("integrated", tsu);
                 .show();
     }
 
-    private void applyBackup(JSONObject root) {
+    // 已知键的期望类型 (s/i/b/l/f/set); 未知键返回 0 只做信封
+    // 类型校验 (向前兼容新版本备份的未知设置)。
+    private static char backupExpectedType(String k) {
+        switch (k) {
+            case "nodes": case "server": case "password": case "port":
+            case "subUrl": case "bypass": case "dnsDirect":
+            case "dnsProxy": case "fecTarget": case "manualRules":
+            case "customXrayUrl": case "customGojniUrl":
+            case "webdavUrl": case "webdavUser": case "xrayDlVersion":
+                return 's';
+            case "nodeSel": case "ruleMode": case "appMode":
+            case "ipv6Mode": case "heartbeatMode": case "themeMode":
+            case "logLevel":
+                return 'i';
+            case "tun": case "bootStart": case "smartDns":
+            case "residentWakeLock": case "dnsDirectDohMigrated":
+            case "logLevelInfoMigrated": case "smartDnsOffMigrated":
+                return 'b';
+            default:
+                return 0;
+        }
+    }
+
+    private static long backupIntegral(String k, Object v) throws Exception {
+        if (!(v instanceof Number)) {
+            throw new Exception("备份损坏: " + k + " 不是数字");
+        }
+        double d = ((Number) v).doubleValue();
+        if (Double.isNaN(d) || Double.isInfinite(d)
+                || d != Math.floor(d)) {
+            throw new Exception("备份损坏: " + k + " 不是整数");
+        }
+        return ((Number) v).longValue();
+    }
+
+    // 恢复前语义校验 (删键之前全量完成): prefs 非空、每项信封
+    // 类型与值类型一致、已知键类型/范围正确、nodes 结构合法。
+    // 任一不过抛错, 调用方不得动现有配置。返回可恢复项数。
+    private static int validateBackup(JSONObject root) throws Exception {
+        JSONObject vals = root.optJSONObject("prefs");
+        if (vals == null || vals.length() == 0) {
+            throw new Exception("备份内容为空 (prefs 为空), 拒绝恢复");
+        }
+        if (vals.length() > 500) {
+            throw new Exception("备份损坏: 配置项过多 (" + vals.length() + ")");
+        }
+        int count = 0;
+        int nodeCount = -1;
+        int nodeSelVal = -1;
+        Iterator<String> it = vals.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (k == null || k.isEmpty() || k.length() > 128) {
+                throw new Exception("备份损坏: 配置键名不合法");
+            }
+            if (backupKeyExcluded(k)) continue;
+            JSONObject item = vals.optJSONObject(k);
+            if (item == null || !item.has("t") || !item.has("v")
+                    || item.isNull("v")) {
+                throw new Exception("备份损坏: " + k + " 缺类型/值");
+            }
+            Object tObj = item.opt("t");
+            if (!(tObj instanceof String)
+                    || !("s".equals(tObj) || "i".equals(tObj)
+                            || "b".equals(tObj) || "l".equals(tObj)
+                            || "f".equals(tObj) || "set".equals(tObj))) {
+                throw new Exception("备份损坏: " + k + " 类型标记不合法");
+            }
+            String t = (String) tObj;
+            char expect = backupExpectedType(k);
+            if (expect != 0 && !t.equals(String.valueOf(expect))) {
+                throw new Exception("备份损坏: " + k + " 类型应为 "
+                        + expect + " 实际 " + t);
+            }
+            Object v = item.opt("v");
+            switch (t) {
+                case "s": {
+                    if (!(v instanceof String)) {
+                        throw new Exception("备份损坏: " + k + " 不是字符串");
+                    }
+                    String sv = (String) v;
+                    if (sv.length() > 2 * 1024 * 1024) {
+                        throw new Exception("备份损坏: " + k + " 过长");
+                    }
+                    if ("nodes".equals(k)) {
+                        nodeCount = validateBackupNodes(sv);
+                    } else if ("port".equals(k)) {
+                        int port;
+                        try {
+                            port = Integer.parseInt(sv.trim());
+                        } catch (Exception e) {
+                            throw new Exception("备份损坏: port 不是数字");
+                        }
+                        if (port < 1 || port > 65535) {
+                            throw new Exception("备份损坏: port 超范围");
+                        }
+                    } else if ("fecTarget".equals(k)
+                            && !sv.trim().isEmpty()) {
+                        // 与 normalizeFecTarget 同口径 (0, 0.1]。
+                        try {
+                            java.math.BigDecimal d =
+                                    new java.math.BigDecimal(sv.trim());
+                            if (d.signum() <= 0 || d.compareTo(
+                                    new java.math.BigDecimal("0.1")) > 0) {
+                                throw new Exception("备份损坏: "
+                                        + "fecTarget 超范围");
+                            }
+                        } catch (NumberFormatException e) {
+                            throw new Exception("备份损坏: "
+                                    + "fecTarget 不是数字");
+                        }
+                    } else if (("subUrl".equals(k)
+                            || "customXrayUrl".equals(k)
+                            || "customGojniUrl".equals(k)
+                            || "webdavUrl".equals(k))
+                            && !sv.trim().isEmpty()
+                            && !sv.trim().startsWith("http://")
+                            && !sv.trim().startsWith("https://")) {
+                        throw new Exception("备份损坏: " + k
+                                + " 不是 http(s) 地址");
+                    }
+                    break;
+                }
+                case "i": {
+                    long iv = backupIntegral(k, v);
+                    if (iv < Integer.MIN_VALUE || iv > Integer.MAX_VALUE) {
+                        throw new Exception("备份损坏: " + k + " 超 int 范围");
+                    }
+                    if ("nodeSel".equals(k)) {
+                        if (iv < 0 || iv > 100000) {
+                            throw new Exception("备份损坏: nodeSel 超范围");
+                        }
+                        nodeSelVal = (int) iv;
+                    } else if (expect == 'i' && (iv < 0 || iv > 2)) {
+                        // ruleMode/appMode/ipv6Mode/heartbeatMode/
+                        // themeMode/logLevel 均为三档 0..2。
+                        throw new Exception("备份损坏: " + k
+                                + " 超范围 (应 0..2)");
+                    }
+                    break;
+                }
+                case "b":
+                    if (!(v instanceof Boolean)) {
+                        throw new Exception("备份损坏: " + k + " 不是布尔");
+                    }
+                    break;
+                case "l":
+                    backupIntegral(k, v);
+                    break;
+                case "f": {
+                    if (!(v instanceof Number)) {
+                        throw new Exception("备份损坏: " + k + " 不是数字");
+                    }
+                    double d = ((Number) v).doubleValue();
+                    if (Double.isNaN(d) || Double.isInfinite(d)) {
+                        throw new Exception("备份损坏: " + k + " 不是有限数");
+                    }
+                    break;
+                }
+                case "set": {
+                    if (!(v instanceof JSONArray)) {
+                        throw new Exception("备份损坏: " + k + " 不是数组");
+                    }
+                    JSONArray arr = (JSONArray) v;
+                    for (int i = 0; i < arr.length(); i++) {
+                        if (!(arr.opt(i) instanceof String)) {
+                            throw new Exception("备份损坏: " + k
+                                    + " 含非字符串元素");
+                        }
+                    }
+                    break;
+                }
+                default:
+                    throw new Exception("备份损坏: " + k + " 未知类型 " + t);
+            }
+            count++;
+        }
+        if (count == 0) {
+            throw new Exception("备份无可恢复项, 拒绝恢复");
+        }
+        if (nodeSelVal >= 0 && nodeCount >= 0
+                && nodeSelVal >= Math.max(1, nodeCount)) {
+            throw new Exception("备份损坏: nodeSel 超出节点数");
+        }
+        return count;
+    }
+
+    // nodes 结构: 须为 JSONArray, 每节点为对象; server 必填非空
+    // 字符串, type 若有须为已知类型 (旧节点无 type 按 tsubasa),
+    // password/remark 若有须字符串, params 若有须对象且值标量,
+    // fec/obfs/cc/streams 若有须布尔, transport 若有须 auto/udp/tcp,
+    // delayMs/delayAt 若有须数字。返回节点数。
+    private static int validateBackupNodes(String sv) throws Exception {
+        JSONArray arr;
         try {
+            arr = new JSONArray(sv);
+        } catch (Exception e) {
+            throw new Exception("备份损坏: nodes 不是 JSON 数组");
+        }
+        if (arr.length() > 10000) {
+            throw new Exception("备份损坏: 节点过多 (" + arr.length() + ")");
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject n = arr.optJSONObject(i);
+            if (n == null) {
+                throw new Exception("备份损坏: 第 " + (i + 1)
+                        + " 个节点不是对象");
+            }
+            Object server = n.opt("server");
+            if (!(server instanceof String)
+                    || ((String) server).trim().isEmpty()) {
+                throw new Exception("备份损坏: 第 " + (i + 1)
+                        + " 个节点 server 缺失/类型不对");
+            }
+            if (n.has("type")) {
+                Object type = n.opt("type");
+                if (!(type instanceof String)
+                        || indexOf(NODE_TYPES, (String) type) < 0) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 type 不合法");
+                }
+            }
+            for (String fk : new String[]{"password", "remark"}) {
+                if (n.has(fk) && !(n.opt(fk) instanceof String)) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 " + fk + " 不是字符串");
+                }
+            }
+            if (n.has("params")) {
+                JSONObject params = n.optJSONObject("params");
+                if (params == null) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 params 不是对象");
+                }
+                Iterator<String> pk = params.keys();
+                while (pk.hasNext()) {
+                    Object pv = params.opt(pk.next());
+                    if (!(pv instanceof String) && !(pv instanceof Number)
+                            && !(pv instanceof Boolean)) {
+                        throw new Exception("备份损坏: 第 " + (i + 1)
+                                + " 个节点 params 含非标量值");
+                    }
+                }
+            }
+            for (String fk : new String[]{"fec", "obfs", "cc", "streams"}) {
+                if (n.has(fk) && !(n.opt(fk) instanceof Boolean)) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 " + fk + " 不是布尔");
+                }
+            }
+            if (n.has("transport")) {
+                Object tr = n.opt("transport");
+                if (!(tr instanceof String)
+                        || indexOf(TRANSPORTS, (String) tr) < 0) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 transport 不合法");
+                }
+            }
+            for (String fk : new String[]{"delayMs", "delayAt"}) {
+                if (n.has(fk) && !(n.opt(fk) instanceof Number)) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 " + fk + " 不是数字");
+                }
+            }
+        }
+        return arr.length();
+    }
+
+    // 当前可备份键快照 (恢复写入失败回滚用), Set 深拷贝。
+    private Map<String, Object> snapshotBackupKeys() {
+        Map<String, Object> snap = new HashMap<>();
+        for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+            if (backupKeyExcluded(e.getKey()) || e.getValue() == null) {
+                continue;
+            }
+            Object v = e.getValue();
+            if (v instanceof Set) v = new HashSet<>((Set<?>) v);
+            snap.put(e.getKey(), v);
+        }
+        return snap;
+    }
+
+    private boolean restoreSnapshot(Map<String, Object> snap) {
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String k : prefs.getAll().keySet()) {
+            if (!backupKeyExcluded(k)) ed.remove(k);
+        }
+        for (Map.Entry<String, Object> e : snap.entrySet()) {
+            Object v = e.getValue();
+            if (v instanceof String) ed.putString(e.getKey(), (String) v);
+            else if (v instanceof Integer) {
+                ed.putInt(e.getKey(), (Integer) v);
+            } else if (v instanceof Boolean) {
+                ed.putBoolean(e.getKey(), (Boolean) v);
+            } else if (v instanceof Long) ed.putLong(e.getKey(), (Long) v);
+            else if (v instanceof Float) ed.putFloat(e.getKey(), (Float) v);
+            else if (v instanceof Set) {
+                Set<String> set = new HashSet<>();
+                for (Object o : (Set<?>) v) set.add(String.valueOf(o));
+                ed.putStringSet(e.getKey(), set);
+            }
+        }
+        return ed.commit();
+    }
+
+    private void applyBackup(JSONObject root) {
+        Map<String, Object> snapshot = null;
+        try {
+            // 校验在删键之前全量完成 (confirmRestore 已校验过,
+            // 这里再校验一次防绕过), 损坏备份旧配置完好。
+            int count = validateBackup(root);
             JSONObject vals = root.getJSONObject("prefs");
+            snapshot = snapshotBackupKeys();
             SharedPreferences.Editor ed = prefs.edit();
             // 先删现有可备份键 (备份里没有的也清掉, 真恢复),
             // 瞬态键不动, 运行中核心不受影响。
             for (String k : prefs.getAll().keySet()) {
                 if (!backupKeyExcluded(k)) ed.remove(k);
             }
-            int count = 0;
             Iterator<String> it = vals.keys();
             while (it.hasNext()) {
                 String k = it.next();
                 if (backupKeyExcluded(k)) continue;
-                JSONObject item = vals.optJSONObject(k);
-                if (item == null) continue;
-                switch (item.optString("t")) {
-                    case "s": ed.putString(k, item.optString("v")); break;
-                    case "i": ed.putInt(k, item.optInt("v")); break;
-                    case "b": ed.putBoolean(k, item.optBoolean("v")); break;
-                    case "l": ed.putLong(k, item.optLong("v")); break;
+                JSONObject item = vals.getJSONObject(k);
+                switch (item.getString("t")) {
+                    case "s": ed.putString(k, item.getString("v")); break;
+                    case "i": ed.putInt(k, item.getInt("v")); break;
+                    case "b": ed.putBoolean(k, item.getBoolean("v")); break;
+                    case "l": ed.putLong(k, item.getLong("v")); break;
                     case "f":
-                        ed.putFloat(k, (float) item.optDouble("v")); break;
+                        ed.putFloat(k, (float) item.getDouble("v")); break;
                     case "set": {
                         Set<String> set = new HashSet<>();
-                        JSONArray arr = item.optJSONArray("v");
-                        if (arr != null) {
-                            for (int i = 0; i < arr.length(); i++) {
-                                set.add(arr.optString(i));
-                            }
+                        JSONArray arr = item.getJSONArray("v");
+                        for (int i = 0; i < arr.length(); i++) {
+                            set.add(arr.getString(i));
                         }
                         ed.putStringSet(k, set);
                         break;
                     }
-                    default: continue;
+                    default:
+                        throw new Exception("备份损坏: 未知类型");
                 }
-                count++;
             }
             if (!ed.commit()) throw new Exception("写入配置失败");
+            snapshot = null; // 已落盘, 后续异常不再回滚
             boolean running = CoreService.running;
             LogBus.add("备份已恢复 (" + count + " 项配置)"
                     + (running ? ", 运行中请断开重连生效" : ""));
@@ -6817,6 +7562,14 @@ i.putExtra("integrated", tsu);
             // 设置页控件还是旧值, 不重建会被自动保存覆盖回去。
             recreate();
         } catch (Exception e) {
+            // 写入阶段失败/异常: 回滚恢复前快照, 不留半恢复状态。
+            if (snapshot != null) {
+                boolean rolled = false;
+                try { rolled = restoreSnapshot(snapshot); }
+                catch (Exception ignored) {}
+                LogBus.add("备份恢复失败已回滚快照: " + e.getMessage()
+                        + (rolled ? "" : " (回滚写入也失败, 请检查配置)"));
+            }
             toast("恢复失败: " + e.getMessage());
             setBackupStatus("恢复失败: " + e.getMessage());
         }

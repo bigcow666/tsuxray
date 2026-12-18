@@ -303,6 +303,21 @@ public class TunService extends VpnService {
                 : getSharedPreferences("cfg", MODE_PRIVATE)
                         .getString("gojniSelected", "builtin");
         if (sel == null || sel.isEmpty()) sel = "builtin";
+        // 能力门控纵深防御: intent/prefs 传来过旧下载核心也
+        // 强制内置, 绝不 System.load 它。只改本进程选择不写
+        // prefs (跨进程 prefs 写不可靠, 落盘由 CoreService/
+        // MainActivity 做)。若本进程已加载那个过旧核心, 下面
+        // loaded != sel 会上报 mismatch 让 CoreService 杀
+        // :tun 以内置重建, native 库换不掉只能换进程。
+        if (!"builtin".equals(sel) && !CoreCapability.hasNewCapability(
+                new File(getFilesDir(), "cores/gojni-" + sel))) {
+            CoreCapability.deleteOutdated(
+                    new File(getFilesDir(), "cores"));
+            log("已自动切换至内置核心");
+            sel = "builtin";
+            intentGojniSelected = "builtin";
+            intentGojniHash = "";
+        }
         String loaded = loadedGojniName;
         if (loaded != null) {
             if (loaded.equals(sel)) {

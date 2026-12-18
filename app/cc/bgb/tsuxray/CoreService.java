@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -88,8 +89,15 @@ public class CoreService extends Service {
         volatile boolean gojniForceBuiltin;
         volatile String transport = "";
         volatile String configuredTransport = "auto";
-        volatile long coreStartedAt = 0;
-        volatile long xrayStartedAt = 0;
+        // 重启上限稳定清零的计时一律醒时 (SystemClock.uptimeMillis,
+        // 不含深睡; elapsedRealtime 含休眠不能用), 墙钟跳变/长休眠
+        // 不再冒充稳定运行。coreStartUptime = 本次拉起时刻 (启动
+        // 超时判死用); *StableSinceUptime = 数据面成功时刻 (集成
+        // started 事件/隧道 established/栈 ready/Xray 探活成功),
+        // 0 = 本次还没成功过, 不清零失败计数。
+        volatile long coreStartUptime = 0;
+        volatile long coreStableSinceUptime = 0;
+        volatile long xrayStableSinceUptime = 0;
         int coreFailures = 0;
         int xrayFailures = 0;
         volatile CountDownLatch readyLatch = new CountDownLatch(1);
@@ -100,6 +108,21 @@ public class CoreService extends Service {
     private volatile Process forwarder;
     private volatile int forwarderTarget = 0;
     private PowerManager.WakeLock wakeLock;
+    // WakeLock 持有/释放全走这把锁: 设置开关运行中切换 (prefs 监听)、
+    // 启动/切换/重启的 ensure、断开的释放互斥, 防停止后迟到的
+    // ensure 把常驻锁又持有上没人释放。
+    private final Object wakeLockMutex = new Object();
+    // 当前是否常驻持有 (无超时); false = 60 秒窗口式或未持有。
+    // 只在 wakeLockMutex 内读写。
+    private boolean wakeLockResidentHeld = false;
+    // 60 秒窗口式上次触发时刻 (elapsedRealtime, 只在 wakeLockMutex
+    // 内读写): 自动重启 5 分钟内只开一次窗口, 防重启风暴反复续期
+    // 把窗口式拖成常驻。手动连接/切节点重置为 0 立即开窗。
+    private long wakeLockWindowLastAt = 0;
+    private boolean wakeLockWindowSkipLogged = false;
+    // 强引用防被回收: SharedPreferences 对监听器只持弱引用。
+    private SharedPreferences.OnSharedPreferenceChangeListener
+            wakeLockPrefsListener;
     private volatile boolean stopRequested;
     private volatile int stopEpoch = 0;
     private int nextGen = 0;
@@ -110,7 +133,7 @@ public class CoreService extends Service {
     private volatile int tunPid = 0;
     private volatile long tunToken = 0;
     private volatile String tunState = "";   // starting/started/stopped/failed
-    private volatile long tunStartedAt = 0;
+    private volatile long tunStartUptime = 0; // 醒时, 见 Stack 计时注释
     private volatile boolean tunIntentionalKill = false;
     // 本次 TUN 启动因集成核心已加载旧版上报 failed (gojni-mismatch):
     // 切换线程据此杀进程以新核心重试一次, 而不是直接回滚旧栈。
@@ -120,6 +143,9 @@ public class CoreService extends Service {
     private volatile boolean tunFailedGojniRunFailed = false;
     private volatile boolean tunStartTimedOut = false;
     private volatile long lastGojniMismatchRebuildAt = 0;
+    // stream 僵死终极保底整重启的最近一次时刻 (跨 TUN 子进程重建
+    // 保留, 与核心侧冷却双保险防网络真断时循环重建)。
+    private volatile long lastZombieRestartAt = 0;
     private volatile long tunLastHeartbeat = 0;
     private int tunDeadChecks = 0;
     private int tunRebuildCount = 0;
@@ -165,6 +191,17 @@ public class CoreService extends Service {
         } else {
             registerReceiver(tunReceiver, filter);
         }
+        // 常驻 WakeLock 开关运行中切换立即生效不用重连: 主进程内
+        // prefs 变更同步回调到这里 (开关在 MainActivity 同进程写)。
+        // 备份恢复改了该键同样立即生效, 不必等断开重连。
+        wakeLockPrefsListener = (prefs, key) -> {
+            if (key == null || "residentWakeLock".equals(key)) {
+                applyResidentWakeLockSetting();
+            }
+        };
+        getSharedPreferences("cfg", MODE_PRIVATE)
+                .registerOnSharedPreferenceChangeListener(
+                        wakeLockPrefsListener);
         startTunMonitor();
     }
 
@@ -267,7 +304,7 @@ public class CoreService extends Service {
         } else if ("started".equals(kind)) {
             if (token == tunToken) {
                 tunState = "started";
-                tunStartedAt = System.currentTimeMillis();
+                tunStartUptime = SystemClock.uptimeMillis();
                 onTunStarted();
             }
         } else if ("stopped".equals(kind)) {
@@ -299,7 +336,14 @@ public class CoreService extends Service {
             onSmartDnsFailed();
             return;
         }
+        if (line.contains("stream-zombie-restart")) {
+            onStreamZombieRestart();
+            return;
+        }
         if (line.contains("transport=auto -> UDP established")) {
+            if (target.coreStableSinceUptime == 0) {
+                target.coreStableSinceUptime = SystemClock.uptimeMillis();
+            }
             target.transport = "udp";
             if (target == active) tunnelTransport = "udp";
         } else if (line.contains(
@@ -332,6 +376,28 @@ public class CoreService extends Service {
                 && !stopRequested && desiredRunning()) {
             rebuildTunNow(a, "智能 DNS 解析失败, 关闭后重启连接");
         }
+    }
+
+    // stream 数据面僵死终极保底 (核心日志 stream-zombie-restart:
+    // 长休眠直换 token 后探活仍失败, 或看门狗连续触发下行仍为0):
+    // 走现成杀 TUN 子进程重建快路径整重启, 等同手动重启代理那一下,
+    // 旧连接由新核心孤儿 RST 逼应用重连。2 分钟冷却 (核心侧也有
+    // 一层), 网络/服务端真不可达时不循环重建, 冷却后下次探活/
+    // 看门狗再请求。切换中/已停/非期望运行一律不复活。
+    private void onStreamZombieRestart() {
+        Stack a = active;
+        if (a == null || !a.integrated || !running || switchInProgress
+                || stopRequested || !desiredRunning()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastZombieRestartAt < 120_000) {
+            LogBus.add("stream 僵死整重启冷却中, 跳过本次重建 ("
+                    + "距上次 " + (now - lastZombieRestartAt) / 1000 + "s)");
+            return;
+        }
+        lastZombieRestartAt = now;
+        LogBus.add("stream 数据面僵死自愈: 杀 TUN 子进程整重启重建 "
+                + "(终极保底, 旧连接将由孤儿 RST 逼应用重连)");
+        rebuildTunNow(a, "stream 僵死整重启自愈");
     }
 
     // 从集成配置文件摘掉智能表路径行 (direct-domains/smart-domains),
@@ -372,6 +438,9 @@ public class CoreService extends Service {
         if (target == null || !target.integrated) return;
         target.ready = true;
         target.listening = true;
+        if (target.coreStableSinceUptime == 0) {
+            target.coreStableSinceUptime = SystemClock.uptimeMillis();
+        }
         target.readyLatch.countDown();
         if (target.transport.isEmpty()
                 && ("udp".equals(target.configuredTransport)
@@ -450,7 +519,7 @@ public class CoreService extends Service {
                 a.listening = false;
                 a.transport = "";
                 tunnelTransport = "";
-                a.coreStartedAt = System.currentTimeMillis();
+                a.coreStartUptime = SystemClock.uptimeMillis();
                 startTun(a);
             } finally {
                 // 标志保持到拉起完成, 期间新的失败回调不重复排重建。
@@ -523,8 +592,8 @@ public class CoreService extends Service {
                         && !switchInProgress && !tunIntentionalKill
                         && desiredRunning()
                         && "starting".equals(tunState)
-                        && a.coreStartedAt > 0
-                        && System.currentTimeMillis() - a.coreStartedAt > 30000
+                        && a.coreStartUptime > 0
+                        && SystemClock.uptimeMillis() - a.coreStartUptime > 30000
                         && System.currentTimeMillis() - tunLastHeartbeat
                                 >= heartbeatFreshMs()) {
                     LogBus.add("集成核心启动超时且 TUN 子进程无心跳, 自动重启");
@@ -545,14 +614,14 @@ public class CoreService extends Service {
                 int pid = tunPid;
                 long now = System.currentTimeMillis();
                 if (pid <= 0 || !"started".equals(tunState)
-                        || now - tunStartedAt <= 5000) {
+                        || SystemClock.uptimeMillis() - tunStartUptime <= 5000) {
                     tunDeadChecks = 0;
                     continue;
                 }
                 boolean heartbeatFresh = now - tunLastHeartbeat < heartbeatFreshMs();
                 if (heartbeatFresh || pidAlive(pid)) {
                     tunDeadChecks = 0;
-                    if (now - tunStartedAt > 120000) tunRebuildCount = 0;
+                    if (SystemClock.uptimeMillis() - tunStartUptime > 120000) tunRebuildCount = 0;
                     continue;
                 }
                 tunDeadChecks++;
@@ -655,7 +724,8 @@ public class CoreService extends Service {
         stopRequested = false;
         active = spec;
         running = true;
-        ensureWakeLock();
+        // 手动连接 (带 specSet) 重置窗口间隔; 开机/系统恢复走自动间隔。
+        ensureWakeLock(intent != null && intent.hasExtra("specSet"));
         startStack(spec, false);
         return START_STICKY;
     }
@@ -737,15 +807,85 @@ public class CoreService extends Service {
                 .getBoolean("runtimeDesired", false);
     }
 
-    private void ensureWakeLock() {
-        if (wakeLock == null) {
-            PowerManager pm = getSystemService(PowerManager.class);
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                    "tsuxray:core");
-            wakeLock.setReferenceCounted(false);
+    private boolean residentWakeLockEnabled() {
+        try {
+            return getSharedPreferences("cfg", MODE_PRIVATE)
+                    .getBoolean("residentWakeLock", false);
+        } catch (Exception e) { return false; }
+    }
+
+    // 连接全生命周期入口 (启动/切节点/核心重启/拉 TUN 前都调):
+    // 开关开 = 常驻持有无超时 (熄屏保活防冻结, 费电), 切节点/重启
+    // 期间已持有直接返回不丢, 不受窗口间隔限制; 开关关 = 60 秒
+    // 窗口式只保启动/切换窗口, 自动触发 5 分钟内只开一次 (防核心
+    // 反复重启续期拖成常驻), 手动连接/切节点 (manualReset) 重置
+    // 间隔立即开窗。断开/停止在 stopAll 释放, 进程被杀系统回收。
+    private void ensureWakeLock() { ensureWakeLock(false); }
+
+    private void ensureWakeLock(boolean manualReset) {
+        synchronized (wakeLockMutex) {
+            // 已停止后迟到的 ensure (重启线程竞态) 不许再持有,
+            // 否则常驻锁没人释放。stopAll 的释放也在同一把锁内,
+            // 且各停止路径都先置 stopRequested 再 stopAll。
+            if (stopRequested) return;
+            if (wakeLock == null) {
+                PowerManager pm = getSystemService(PowerManager.class);
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                        "tsuxray:core");
+                wakeLock.setReferenceCounted(false);
+            }
+            if (residentWakeLockEnabled()) {
+                if (wakeLockResidentHeld && wakeLock.isHeld()) return;
+                // 窗口式 acquire(60s) 挂着定时释放回调, 直接再
+                // acquire() 不会取消它, 60 秒后仍会被释放掉:
+                // 先 release 清掉回调, 再无超时常驻持有。
+                if (wakeLock.isHeld()) wakeLock.release();
+                wakeLock.acquire();
+                wakeLockResidentHeld = true;
+                LogBus.add("常驻 WakeLock 已持有 (熄屏保活防冻结, 费电)");
+            } else {
+                if (wakeLockResidentHeld) {
+                    if (wakeLock.isHeld()) wakeLock.release();
+                    wakeLockResidentHeld = false;
+                    LogBus.add("常驻 WakeLock 已释放, 回 60 秒窗口式");
+                }
+                if (manualReset) wakeLockWindowLastAt = 0;
+                long now = SystemClock.elapsedRealtime();
+                if (wakeLockWindowLastAt != 0
+                        && now - wakeLockWindowLastAt < 300_000) {
+                    if (!wakeLockWindowSkipLogged) {
+                        wakeLockWindowSkipLogged = true;
+                        LogBus.add("WakeLock 窗口 5 分钟内已触发, "
+                                + "跳过续期 (防重启风暴拖成常驻)");
+                    }
+                    return;
+                }
+                // 只保启动/切换窗口 60 秒, 不常驻耗电。
+                wakeLock.acquire(60_000);
+                wakeLockWindowLastAt = now;
+                wakeLockWindowSkipLogged = false;
+            }
         }
-        // 只保启动/切换窗口 60 秒, 不常驻耗电。
-        wakeLock.acquire(60_000);
+    }
+
+    // 设置里切换常驻 WakeLock 开关 (prefs 监听回调): 已连接立即
+    // 生效 (开 -> 立即常驻持有, 关 -> 释放回 60 秒窗口式), 不用
+    // 重连; 未连接只存设置, 下次连接 ensure 时按新值持有。
+    private void applyResidentWakeLockSetting() {
+        synchronized (wakeLockMutex) {
+            if (!running || stopRequested || active == null) return;
+            ensureWakeLock(true);
+        }
+    }
+
+    private void releaseWakeLock() {
+        synchronized (wakeLockMutex) {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            wakeLock = null;
+            wakeLockResidentHeld = false;
+            wakeLockWindowLastAt = 0;
+            wakeLockWindowSkipLogged = false;
+        }
     }
 
     private long backoffMs(int failures) {
@@ -809,7 +949,7 @@ public class CoreService extends Service {
         int epoch = stopEpoch;
         switchInProgress = true;
         switchSuccess = false;
-        ensureWakeLock();
+        ensureWakeLock(true);
         long t0 = System.currentTimeMillis();
         LogBus.add("新栈并行预启动 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
                 + " 继续承载, 新核心端口 socks=" + ns.coreSocksPort
@@ -957,7 +1097,7 @@ public class CoreService extends Service {
         int epoch = stopEpoch;
         switchInProgress = true;
         switchSuccess = false;
-        ensureWakeLock();
+        ensureWakeLock(true);
         long t0 = System.currentTimeMillis();
         LogBus.add("切换到集成模式 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
                 + (old.integrated ? " 集成" : old.tunEnabled ? " TUN" : " 纯 SOCKS")
@@ -971,7 +1111,7 @@ public class CoreService extends Service {
         ns.transport = "";
         ns.configuredTransport = readConfiguredTransport(
                 new File(getFilesDir(), ns.configFile));
-        ns.coreStartedAt = System.currentTimeMillis();
+        ns.coreStartUptime = SystemClock.uptimeMillis();
         if (old.tunEnabled || tunPid > 0) {
             killTunProcess();
         }
@@ -1070,6 +1210,8 @@ public class CoreService extends Service {
     // ---------- 栈启停 ----------
 
     private void startStack(Stack s, boolean prestart) {
+        s.coreStableSinceUptime = 0;
+        s.xrayStableSinceUptime = 0;
         s.ready = false;
         s.failed = false;
         s.listening = false;
@@ -1086,7 +1228,7 @@ public class CoreService extends Service {
             if (s == active) tunnelTransport = "";
             s.configuredTransport = readConfiguredTransport(
                     new File(getFilesDir(), s.configFile));
-            s.coreStartedAt = System.currentTimeMillis();
+            s.coreStartUptime = SystemClock.uptimeMillis();
             if (prestart) {
                 LogBus.add("集成栈不能并行预启动, 取消 (gen=" + s.gen + ")");
                 onStackFailed(s, true, "集成栈不能预启动");
@@ -1148,7 +1290,7 @@ public class CoreService extends Service {
             pb.directory(getFilesDir());
             Process p = pb.start();
             s.process = p;
-            s.coreStartedAt = System.currentTimeMillis();
+            s.coreStartUptime = SystemClock.uptimeMillis();
             running = true;
             if (downloaded != null) {
                 Thread watchdog = new Thread(() -> {
@@ -1171,6 +1313,10 @@ public class CoreService extends Service {
                     while ((line = br.readLine()) != null) {
                         LogBus.add(line);
                         if (line.contains("transport=auto -> UDP established")) {
+                            if (s.coreStableSinceUptime == 0) {
+                                s.coreStableSinceUptime =
+                                        SystemClock.uptimeMillis();
+                            }
                             s.transport = "udp";
                             if (s == active) tunnelTransport = "udp";
                             LogBus.add("隧道已建立 (gen=" + s.gen + "): "
@@ -1227,6 +1373,9 @@ public class CoreService extends Service {
 
     private void onStackReady(Stack s, boolean prestart) {
         s.ready = true;
+        if (!s.noYamabiko && s.coreStableSinceUptime == 0) {
+            s.coreStableSinceUptime = SystemClock.uptimeMillis();
+        }
         s.readyLatch.countDown();
         if (prestart) return; // 切换线程接管 TUN 重建
         if (s != active || stopRequested) return;
@@ -1309,10 +1458,11 @@ public class CoreService extends Service {
         // 手动停止/撤销后迟到的失败回调不能再排重启复活连接。
         if (stopRequested || !desiredRunning()) return;
         if (s.integratedRestartScheduled) return;
-        if (s.coreStartedAt > 0
-                && System.currentTimeMillis() - s.coreStartedAt > 60000) {
+        if (s.coreStableSinceUptime > 0
+                && SystemClock.uptimeMillis() - s.coreStableSinceUptime > 60000) {
             s.coreFailures = 0;
         }
+        s.coreStableSinceUptime = 0;
         s.coreFailures++;
         if (s.coreFailures > MAX_AUTO_RESTARTS) {
             giveUpAutoRestart("集成核心");
@@ -1345,7 +1495,7 @@ public class CoreService extends Service {
                 s.listening = false;
                 s.transport = "";
                 tunnelTransport = "";
-                s.coreStartedAt = System.currentTimeMillis();
+                s.coreStartUptime = SystemClock.uptimeMillis();
                 startTun(s);
             } finally {
                 s.integratedRestartScheduled = false;
@@ -1361,11 +1511,12 @@ public class CoreService extends Service {
             scheduleIntegratedRestart(s);
             return;
         }
-        if (s.coreStartedAt > 0
-                && System.currentTimeMillis() - s.coreStartedAt > 60000) {
+        if (s.coreStableSinceUptime > 0
+                && SystemClock.uptimeMillis() - s.coreStableSinceUptime > 60000) {
             s.coreFailures = 0;
         }
-        s.coreStartedAt = 0;
+        s.coreStableSinceUptime = 0;
+        s.coreStartUptime = 0;
         s.coreFailures++;
         if (s.coreFailures > MAX_AUTO_RESTARTS) {
             giveUpAutoRestart("隧道核心");
@@ -1395,11 +1546,11 @@ public class CoreService extends Service {
     private void scheduleXrayRestart(Stack s) {
         if (stopRequested || !desiredRunning()) return;
         if (s.integrated) return; // 集成模式无 Xray, 保活走集成重启
-        if (s.xrayStartedAt > 0
-                && System.currentTimeMillis() - s.xrayStartedAt > 60000) {
+        if (s.xrayStableSinceUptime > 0
+                && SystemClock.uptimeMillis() - s.xrayStableSinceUptime > 60000) {
             s.xrayFailures = 0;
         }
-        s.xrayStartedAt = 0;
+        s.xrayStableSinceUptime = 0;
         s.xrayFailures++;
         if (s.xrayFailures > MAX_AUTO_RESTARTS) {
             giveUpAutoRestart("Xray 核心");
@@ -1544,7 +1695,7 @@ public class CoreService extends Service {
                     sock.connect(new InetSocketAddress("127.0.0.1",
                             s.xrayPort), 200);
                     s.xrayReady = true;
-                    s.xrayStartedAt = System.currentTimeMillis();
+                    s.xrayStableSinceUptime = SystemClock.uptimeMillis();
                     LogBus.add("Xray 规则核心就绪 (gen=" + s.gen + ")");
                     return s.xrayPort;
                 } catch (Exception e) {
@@ -1737,7 +1888,8 @@ public class CoreService extends Service {
         tunIntentionalKill = false;
         if (s.integrated) {
             ensureSmartDomainsFile();
-            s.coreStartedAt = System.currentTimeMillis();
+            s.coreStartUptime = SystemClock.uptimeMillis();
+            s.coreStableSinceUptime = 0;
         }
         Intent ti = new Intent(this, TunService.class);
         ti.setAction(TunService.ACTION_START);
@@ -1754,6 +1906,19 @@ public class CoreService extends Service {
                 getSharedPreferences("cfg", MODE_PRIVATE);
         String gojniSel = prefs.getString("gojniSelected", "builtin");
         if (gojniSel == null || gojniSel.isEmpty()) gojniSel = "builtin";
+        // 能力门控纵深防御: 开机恢复/sticky 绕过 MainActivity 时,
+        // prefs 残留的过旧下载核心也在这里强制切回内置并落盘,
+        // 不把过旧核心传给 :tun, 旧入口文件直接删除。
+        if (s.integrated && !"builtin".equals(gojniSel)
+                && !CoreCapability.hasNewCapability(new File(
+                        getFilesDir(), "cores/gojni-" + gojniSel))) {
+            CoreCapability.deleteOutdated(
+                    new File(getFilesDir(), "cores"));
+            prefs.edit().remove("gojniHash-" + gojniSel).apply();
+            LogBus.add("已自动切换至内置核心");
+            prefs.edit().putString("gojniSelected", "builtin").commit();
+            gojniSel = "builtin";
+        }
         // 本栈已武装下载版回退: 本次会话强制内置, prefs 选中不变。
         if (s.gojniForceBuiltin) gojniSel = "builtin";
         ti.putExtra("gojniSelected", gojniSel);
@@ -1892,8 +2057,7 @@ public class CoreService extends Service {
         stopForwarder();
         running = false;
         switchInProgress = false;
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        wakeLock = null;
+        releaseWakeLock();
     }
 
     // geodata 共约 10MB, 不要每次启动/重启 Xray 都重写。
@@ -1945,13 +2109,25 @@ public class CoreService extends Service {
     @Override
     public void onDestroy() {
         monitorRunning = false;
+        if (wakeLockPrefsListener != null) {
+            try {
+                getSharedPreferences("cfg", MODE_PRIVATE)
+                        .unregisterOnSharedPreferenceChangeListener(
+                                wakeLockPrefsListener);
+            } catch (Exception ignored) {}
+            wakeLockPrefsListener = null;
+        }
         if (tunReceiver != null) {
             try { unregisterReceiver(tunReceiver); } catch (Exception ignored) {}
             tunReceiver = null;
         }
         if (!stopRequested) {
             // 服务被系统回收: 核心进程随服务停, 期望状态保留供恢复。
+            // 先置停止标记, 防迟到的 ensure 在释放后又常驻持有。
+            stopRequested = true;
             stopAll();
+        } else {
+            releaseWakeLock();
         }
         super.onDestroy();
     }

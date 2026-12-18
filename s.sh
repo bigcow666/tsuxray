@@ -11,7 +11,8 @@ SWAPFILE=/swapfile-tsubasa
 PORT=20000
 PASSWORD=""
 MIGRATED=""
-SCRIPT_VERSION=4
+STREAMS=1
+SCRIPT_VERSION=6
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -40,7 +41,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -49,7 +50,7 @@ load_conf() {
 
 save_conf() {
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%q\n' "$PORT" "$PASSWORD" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\n' "$PORT" "$PASSWORD" "$STREAMS" > "$CONF"
     [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
@@ -104,7 +105,7 @@ show_link() {
     load_conf
     local ip; ip=$(public_ip)
     echo "导入链接（复制到 TsuXray 节点页粘贴导入）:"
-    echo "tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=1&obfs=1&transport=auto#tsubasa"
+    echo "tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=1&obfs=1&streams=$STREAMS&transport=auto#tsubasa"
     echo "安全组放行 UDP + TCP $PORT"
 }
 
@@ -189,7 +190,8 @@ enable_bbr() {
 
 write_service() {
     load_conf
-    local args="-mode server -listen :$PORT -tcp-listen :$PORT -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams"
+    local args="-mode server -listen :$PORT -tcp-listen :$PORT -tun-addr 10.9.0.1/24 -gateway -fec -obfs"
+    [ "$STREAMS" = "1" ] && args="$args -streams"
     # 旧版密码可能含特殊字符，进双引号前转义
     local pw_esc=${PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
     local memlimit=""
@@ -300,6 +302,7 @@ do_status() {
     if ! installed; then echo "未安装"; return; fi
     load_conf
     echo "端口: $PORT"
+    [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 绕 FEC)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -337,6 +340,21 @@ do_change_port() {
     write_service && svc restart
     sleep 1
     echo "端口已更换，安全组放行新端口 UDP+TCP"
+    show_link
+}
+
+do_toggle_streams() {
+    installed || { echo "未安装，先选 [1]"; return; }
+    load_conf
+    if [ "$STREAMS" = "1" ]; then STREAMS=0; else STREAMS=1; fi
+    save_conf
+    write_service && svc restart
+    sleep 1
+    if [ "$STREAMS" = "1" ]; then
+        echo "Streams 已开: TCP 走 streams 绕 FEC，App 节点开关须同步开"
+    else
+        echo "Streams 已关: datagrams 包模式 TCP 进 FEC 一起补偿，App 节点开关须同步关"
+    fi
     show_link
 }
 
@@ -436,6 +454,8 @@ menu() {
         echo " 5. 重启"
         echo " 6. 日志"
         echo " 7. 卸载"
+        load_conf
+        [ "$STREAMS" = "1" ] && echo " 8. Streams 切换 (当前开, TCP 绕 FEC)" || echo " 8. Streams 切换 (当前关, TCP 进 FEC)"
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
@@ -446,6 +466,7 @@ menu() {
             5) do_restart; pause;;
             6) do_log; pause;;
             7) do_uninstall; pause;;
+            8) do_toggle_streams; pause;;
             0) exit 0;;
             *) echo "无效选择";;
         esac
