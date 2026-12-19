@@ -23,12 +23,17 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9
+SCRIPT_VERSION=9.1
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
 
 die() { echo "错误: $*" >&2; }
+
+# 开关显示: 1=开 其余=关 (菜单/状态不用 1/0)
+onoff() { [ "$1" = "1" ] && echo "开" || echo "关"; }
+# obfs 有效值: look 开时 obfs 不共用, 有效恒关
+obfs_eff() { [ -n "$LOOK" ] && echo "关(look伪装占用,不共用)" || onoff "$OBFS"; }
 
 need_root() {
     [ "$(id -u)" = "0" ] || { die "请用 root 运行"; exit 1; }
@@ -123,7 +128,8 @@ show_link() {
         adv="$adv\"look\":\"$LOOK\",\"look-name\":\"${LOOKSITE%:*} \""
         adv=${adv// /}
     fi
-    link="tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=$FEC&obfs=$OBFS&cc=$CC&streams=$STREAMS&transport=auto"
+    local obfs_link=$OBFS; [ -n "$LOOK" ] && obfs_link=0
+    link="tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=$FEC&obfs=$obfs_link&cc=$CC&streams=$STREAMS&transport=auto"
     [ -n "$adv" ] && link="$link&adv=$(urlencode "{$adv}")"
     echo "$link#tsubasa"
     if [ "$PORTS" -gt 1 ] 2>/dev/null; then
@@ -366,8 +372,8 @@ do_status() {
     load_conf
     echo "端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
-    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look: ${LOOK:-关} ${LOOKSITE}  hop(链接): ${HOP:-关}"
-    echo "tail-repair: $TAILREPAIR  fec: $FEC  obfs: $OBFS  cc: $CC  idle: ${IDLE:-官方2m}  faketcp: $FAKETCP"
+    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  hop(链接): ${HOP:-关}"
+    echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}  faketcp: $(onoff "$FAKETCP")"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -404,7 +410,7 @@ do_change_port() {
     save_conf
     write_service && svc restart
     sleep 1
-    echo "端口已更换，安全组放行新端口 UDP+TCP"
+    echo "端口已更换，多端口范围随之变为 $PORT-$((PORT+PORTS-1))，安全组放行 UDP 范围 + TCP $PORT"
     show_link
 }
 
@@ -431,34 +437,44 @@ do_rc3_menu() {
         load_conf
         echo
         echo "----- rc3 新功能 (服务端) -----"
-        echo " 1. 多端口数量 (当前 $PORTS, 默认8, 1=单端口, 最多64; 安全组放行 UDP 范围)"
+        echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 手动输入如 20000-20007, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
-        echo " 3. look QUIC伪装 (当前 ${LOOK:-关} ${LOOKSITE}, 须 App 同开 look+look-name)"
+        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 与 obfs 不共用, 须 App 同开 look+look-name)"
         echo " 4. hop 换会话 (当前 ${HOP:-关}, 客户端功能经链接下发, 如 10m, 空=关)"
-        echo " 5. tail-repair 尾修补 (当前 $TAILREPAIR, 官方默认开)"
-        echo " 6. FEC (当前 $FEC)  7. obfs (当前 $OBFS, look开时不用)  8. cc Copa (当前 $CC)"
+        echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
+        echo " 6. FEC (当前 $(onoff "$FEC"))  7. obfs (当前 $(obfs_eff))  8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, 空=官方)"
-        echo "10. fake-TCP (当前 $FAKETCP, 开则无 TCP/TLS 回退监听)"
+        echo "10. fake-TCP (当前 $(onoff "$FAKETCP"), 开则无 TCP/TLS 回退监听)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
-            1) ask "端口数量 1-64" "$PORTS"
-               case "$REPLY" in ''|*[!0-9]*) die "无效"; continue;; esac
-               [ "$REPLY" -ge 1 ] && [ "$REPLY" -le 64 ] && [ $((PORT+REPLY-1)) -le 65535 ] || { die "范围无效"; continue; }
-               PORTS="$REPLY"; apply_rc3;;
+            1) ask "多端口范围 如 20000-20007 (单个端口只填一个数)" "$PORT-$((PORT+PORTS-1))"
+               case "$REPLY" in
+                   *-*) _lo=${REPLY%%-*}; _hi=${REPLY##*-};;
+                   *) _lo=$REPLY; _hi=$REPLY;;
+               esac
+               case "$_lo" in ''|*[!0-9]*) die "范围无效, 如 20000-20007"; continue;; esac
+               case "$_hi" in ''|*[!0-9]*) die "范围无效, 如 20000-20007"; continue;; esac
+               if [ "$_lo" -lt 1 ] || [ "$_hi" -gt 65535 ] || [ "$_hi" -lt "$_lo" ] || [ $((_hi-_lo+1)) -gt 64 ]; then
+                   die "范围无效: 起<=止, 1-65535, 最多64个"; continue
+               fi
+               PORT="$_lo"; PORTS=$((_hi-_lo+1))
+               echo "多端口已设 $PORT-$((PORT+PORTS-1)) (共 $PORTS 个, 首端口 $PORT 为主端口/链接端口)"
+               apply_rc3;;
             2) ask "max-rate 如 100M (空=不限)" "$MAXRATE"
                case "$REPLY" in ''|[0-9]*[kMG]|[0-9]*) MAXRATE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
-            3) if [ -n "$LOOK" ]; then LOOK=""; LOOKSITE=""; echo "look 已关"
+            3) if [ -n "$LOOK" ]; then LOOK=""; LOOKSITE=""; echo "look 已关 (obfs 保持关, 要开选 7)"
                else ask "look-site 真站点 host:port (如 example.com:443)" ""
-                    case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY";; *) die "须 host:port"; continue;; esac
+                    case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开, obfs 已自动关 (不共用)";; *) die "须 host:port"; continue;; esac
                fi; apply_rc3;;
             4) ask "hop 如 10m (空=关)" "$HOP"
                case "$REPLY" in ''|[0-9]*[smh]) HOP="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_rc3;;
             6) [ "$FEC" = "1" ] && FEC=0 || FEC=1; apply_rc3;;
-            7) [ "$OBFS" = "1" ] && OBFS=0 || OBFS=1; apply_rc3;;
+            7) if [ -n "$LOOK" ]; then echo "look 伪装开着, obfs 不共用不能开; 先选 3 关 look"; continue; fi
+               [ "$OBFS" = "1" ] && OBFS=0 || OBFS=1; echo "obfs 已$(onoff "$OBFS")"; apply_rc3;;
             8) [ "$CC" = "1" ] && CC=0 || CC=1; apply_rc3;;
             9) ask "idle 如 5m (空=官方)" "$IDLE"
                case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
@@ -530,8 +546,8 @@ self_update() {
     fi
     # raw 缓存可能给旧版：拉到的版本号低于当前绝不替换、不 exec（无版本号按 0 算）
     local remote_ver
-    remote_ver=$(sed -n 's/^SCRIPT_VERSION=\([0-9][0-9]*\).*/\1/p' "$tmp" | head -n1)
-    if [ "${remote_ver:-0}" -lt "$SCRIPT_VERSION" ]; then
+    remote_ver=$(sed -n 's/^SCRIPT_VERSION=\([0-9][0-9.]*\).*/\1/p' "$tmp" | head -n1)
+    if awk -v a="${remote_ver:-0}" -v b="$SCRIPT_VERSION" 'BEGIN{exit !(a+0 < b+0)}'; then
         rm -f "$tmp"; install_shortcut; return
     fi
     if [ -f "$0" ] && cmp -s "$0" "$tmp"; then
