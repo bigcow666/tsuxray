@@ -16,15 +16,17 @@ PORTS=8
 MAXRATE=""
 LOOK=""
 LOOKSITE=""
-HOP=""
+HOP=10m
 TAILREPAIR=1
 FEC=1
 OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.2
+SCRIPT_VERSION=9.3
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
+# 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
+SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
 
 # ---------- 基础 ----------
 
@@ -34,6 +36,8 @@ die() { echo "错误: $*" >&2; }
 onoff() { [ "$1" = "1" ] && echo "开" || echo "关"; }
 # obfs 有效值: look 开时 obfs 不共用, 有效恒关
 obfs_eff() { [ -n "$LOOK" ] && echo "关(look伪装占用,不共用)" || onoff "$OBFS"; }
+# hop 显示: off/空=关, 其余为间隔 (默认开 10m, 显式关记 off, 空是旧配置按默认开)
+hop_disp() { case "$HOP" in ''|off) echo "关";; *) echo "$HOP";; esac; }
 
 need_root() {
     [ "$(id -u)" = "0" ] || { die "请用 root 运行"; exit 1; }
@@ -57,10 +61,12 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=""; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
+        # hop 默认开: 旧配置空值按默认 10m; 显式关存 off, 不会被重新打开
+        [ -z "$HOP" ] && HOP=10m
     fi
 }
 
@@ -122,7 +128,7 @@ show_link() {
     local ip; ip=$(public_ip)
     echo "导入链接（复制到 TsuXray 节点页粘贴导入）:"
     local adv="" link
-    [ -n "$HOP" ] && adv="\"hop\":\"$HOP\""
+    [ -n "$HOP" ] && [ "$HOP" != "off" ] && adv="\"hop\":\"$HOP\""
     if [ -n "$LOOK" ]; then
         [ -n "$adv" ] && adv="$adv,"
         adv="$adv\"look\":\"$LOOK\",\"look-name\":\"${LOOKSITE%:*} \""
@@ -315,7 +321,7 @@ do_migrate_prompt() {
     local ver; ver=$(bin_version)
     case "$ver" in *rc.3*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
-    echo "rc3 新功能: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、hop、tail-repair"
+    echo "rc3 新功能: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、hop(默认10m)、tail-repair"
     echo "注意: 新 streams 须 App 核心同为 rc3; 旧 App 连 rc3 服务端自动退包模式不断连。"
     echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) + TCP $PORT, 不放行则只有首端口可用。"
     ask "是否从旧版迁移至 rc3 并启用新功能? (Y/n)" "Y"
@@ -343,7 +349,7 @@ do_install() {
         PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
-        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT), 菜单 [3] 可改"
+        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、hop 10m, 菜单 [3] 可改"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -372,7 +378,7 @@ do_status() {
     load_conf
     echo "端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
-    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  hop(链接): ${HOP:-关}"
+    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  hop(链接): $(hop_disp)"
     echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}  faketcp: $(onoff "$FAKETCP")"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
@@ -440,7 +446,7 @@ do_rc3_menu() {
         echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 手动输入如 20000-20007, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
         echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 与 obfs 不共用, 须 App 同开 look+look-name)"
-        echo " 4. hop 换会话 (当前 ${HOP:-关}, 客户端功能经链接下发, 如 10m, 空=关)"
+        echo " 4. hop 换会话 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
         echo " 6. FEC (当前 $(onoff "$FEC"))"
         echo " 7. obfs (当前 $(obfs_eff))"
@@ -470,8 +476,8 @@ do_rc3_menu() {
                else ask "look-site 真站点 host:port (如 example.com:443)" ""
                     case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开, obfs 已自动关 (不共用)";; *) die "须 host:port"; continue;; esac
                fi; apply_rc3;;
-            4) ask "hop 如 10m (空=关)" "$HOP"
-               case "$REPLY" in ''|[0-9]*[smh]) HOP="$REPLY";; *) die "格式无效"; continue;; esac
+            4) ask "hop 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
+               case "$REPLY" in off|0) HOP=off;; [0-9]*[smh]) HOP="$REPLY";; *) die "格式无效, 如 10m 或 off"; continue;; esac
                apply_rc3;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_rc3;;
             6) [ "$FEC" = "1" ] && FEC=0 || FEC=1; apply_rc3;;
@@ -541,27 +547,32 @@ self_update() {
     [ -n "${TSU_SELF_UPDATED:-}${TS_SELF_UPDATED:-}" ] && return
     command -v curl >/dev/null 2>&1 || { install_shortcut; return; }
     local tmp; tmp=$(mktemp) || { install_shortcut; return; }
-    if ! curl -fsSL --connect-timeout 3 --max-time 5 "$SCRIPT_URL?$(date +%s)" -o "$tmp" 2>/dev/null \
+    # 先走 GitHub API (缓存60秒), 失败再退 raw CDN (缓存300秒, 时间戳也常拉旧版)
+    if ! { curl -fsSL -H 'Accept: application/vnd.github.raw+json' -H 'Cache-Control: no-cache' \
+            --connect-timeout 3 --max-time 8 "$SCRIPT_API_URL" -o "$tmp" 2>/dev/null \
+        || curl -fsSL -H 'Cache-Control: no-cache' \
+            --connect-timeout 3 --max-time 8 "$SCRIPT_URL?$(date +%s)" -o "$tmp" 2>/dev/null; } \
         || [ "$(head -n1 "$tmp")" != '#!/usr/bin/env bash' ] \
         || ! bash -n "$tmp" 2>/dev/null; then
         rm -f "$tmp"; install_shortcut; return
     fi
-    # raw 缓存可能给旧版：拉到的版本号低于当前绝不替换、不 exec（无版本号按 0 算）
+    # 只认版本号: 远端更高才替换+exec; 等于当前只同步快捷命令不冒充更新;
+    # 低于当前是缓存旧版, 绝不替换、不 exec、不提示已更新 (无版本号按 0 算)
     local remote_ver
     remote_ver=$(sed -n 's/^SCRIPT_VERSION=\([0-9][0-9.]*\).*/\1/p' "$tmp" | head -n1)
     if awk -v a="${remote_ver:-0}" -v b="$SCRIPT_VERSION" 'BEGIN{exit !(a+0 < b+0)}'; then
+        echo "远端拉到旧版 v${remote_ver:-?} (缓存未刷新), 当前 v$SCRIPT_VERSION 继续"
         rm -f "$tmp"; install_shortcut; return
     fi
-    if [ -f "$0" ] && cmp -s "$0" "$tmp"; then
-        # 当前已是最新，只同步快捷命令
+    if awk -v a="${remote_ver:-0}" -v b="$SCRIPT_VERSION" 'BEGIN{exit !(a+0 == b+0)}'; then
         cmp -s "$tmp" /usr/local/bin/ts 2>/dev/null || install -m 755 "$tmp" /usr/local/bin/ts 2>/dev/null
         rm -f /usr/local/bin/tsu 2>/dev/null
         rm -f "$tmp"; return
     fi
-    # 有新版（或 curl 管道首次运行，当前内容未知）：装为 ts 并 exec 新版
+    # 远端版本更高: 装为 ts 并 exec 新版
     if install -m 755 "$tmp" /usr/local/bin/ts 2>/dev/null; then
         rm -f "$tmp"
-        echo "脚本已自更新到最新版"
+        echo "脚本已自更新到 v$remote_ver"
         TSU_SELF_UPDATED=1 TS_SELF_UPDATED=1 exec /usr/local/bin/ts "$@"
     fi
     rm -f "$tmp"; install_shortcut
