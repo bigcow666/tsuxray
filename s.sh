@@ -12,7 +12,7 @@ PORT=20000
 PASSWORD=""
 MIGRATED=""
 STREAMS=1
-SCRIPT_VERSION=7
+SCRIPT_VERSION=8
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -139,11 +139,11 @@ download_bin() {
         *) die "不支持的架构 $(uname -m)"; return 1;;
     esac
     # 固定版本, 拉本仓库镜像, 不追上游最新 (保稳定)
-    tag=tsubasa-v1.0.0-rc.2.5
-    local ver=1.0.0-rc.2.5 sha
+    tag=tsubasa-v1.0.0-rc.3
+    local ver=1.0.0-rc.3 sha
     case "$arch" in
-        amd64) sha=749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76;;
-        arm64) sha=6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e;;
+        amd64) sha=805d67fd1a2d832a178c669beaa55552ecd74b44766cb70e099fe1c8d581507c;;
+        arm64) sha=5830bc3b0133cf6a37af5fc59203ecd662f327bcab0ce3ed045e2187023a0565;;
     esac
     echo "下载 tsubasa $ver (linux-$arch, 本仓库固定版)..."
     url="https://github.com/bigcow666/tsuxray/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
@@ -306,7 +306,7 @@ do_status() {
     if ! installed; then echo "未安装"; return; fi
     load_conf
     echo "端口: $PORT"
-    [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 绕 FEC)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
+    [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -355,7 +355,7 @@ do_toggle_streams() {
     write_service && svc restart
     sleep 1
     if [ "$STREAMS" = "1" ]; then
-        echo "Streams 已开: TCP 走 streams 绕 FEC，App 节点开关须同步开"
+        echo "Streams 已开: TCP 走 streams 条带修复，App 节点开关须同步开、核心须同为 rc3 (旧核心自动退包模式)"
     else
         echo "Streams 已关: datagrams 包模式 TCP 进 FEC 一起补偿，App 节点开关须同步关"
     fi
@@ -459,7 +459,7 @@ menu() {
         echo " 6. 日志"
         echo " 7. 卸载"
         load_conf
-        [ "$STREAMS" = "1" ] && echo " 8. Streams 切换 (当前开, TCP 绕 FEC)" || echo " 8. Streams 切换 (当前关, TCP 进 FEC)"
+        [ "$STREAMS" = "1" ] && echo " 8. Streams 切换 (当前开, TCP 走 streams)" || echo " 8. Streams 切换 (当前关, TCP 进 FEC)"
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
