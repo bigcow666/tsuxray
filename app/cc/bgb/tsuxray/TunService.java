@@ -305,79 +305,21 @@ public class TunService extends VpnService {
     // 返回 false = 本进程已加载与当前选中不一致, 已上报 failed,
     // 调用方直接放弃本次启动等 CoreService 杀进程重建。
     private boolean preloadGojni() {
-        String sel = intentGojniSelected != null ? intentGojniSelected
-                : getSharedPreferences("cfg", MODE_PRIVATE)
-                        .getString("gojniSelected", "builtin");
-        if (sel == null || sel.isEmpty()) sel = "builtin";
-        // 能力门控纵深防御: intent/prefs 传来过旧下载核心也
-        // 强制内置, 绝不 System.load 它。只改本进程选择不写
-        // prefs (跨进程 prefs 写不可靠, 落盘由 CoreService/
-        // MainActivity 做)。若本进程已加载那个过旧核心, 下面
-        // loaded != sel 会上报 mismatch 让 CoreService 杀
-        // :tun 以内置重建, native 库换不掉只能换进程。
-        if (!"builtin".equals(sel) && !CoreCapability.hasNewCapability(
-                new File(getFilesDir(), "cores/gojni-" + sel))) {
-            CoreCapability.deleteOutdated(
-                    new File(getFilesDir(), "cores"));
-            log("已自动切换至内置核心");
-            sel = "builtin";
-            intentGojniSelected = "builtin";
-            intentGojniHash = "";
-        }
+        // 隧道核心只用内置: 不读 intent/prefs 选中值, 不 System.load
+        // 已下载 .so; 本进程若已加载下载版 (旧版残留), 上报 mismatch
+        // 让 CoreService 杀 :tun 以内置重建。
         String loaded = loadedGojniName;
-        if (loaded != null) {
-            if (loaded.equals(sel)) {
-                log("集成核心本进程已加载选中版 " + sel
-                        + hashNote(sel) + ", 直接使用");
-                return true;
-            }
-            log("集成核心本进程已加载 " + loaded + ", 当前选中 " + sel
-                    + ", native 库换不掉, 上报 failed 让 CoreService 杀 :tun 重建");
+        if (loaded != null && !"builtin".equals(loaded)) {
+            log("集成核心本进程已加载下载版 " + loaded
+                    + "，只用内置，上报 failed 让 CoreService 杀 :tun 重建");
             event("failed", "gojni-mismatch");
             stopSelf();
             return false;
         }
-        if ("builtin".equals(sel)) {
-            loadedGojniName = "builtin";
-            log("集成核心使用内置版 (选中 builtin)");
-            return true;
-        }
-        File f = new File(getFilesDir(), "cores/gojni-" + sel);
-        if (!f.isFile() || f.length() < 1024 * 1024) {
-            log("选中的 TUN 集成核心 " + sel + " 不存在/太小, 回退内置");
-            loadedGojniName = "builtin";
-            return true;
-        }
-        String hash;
-        try {
-            hash = sha256Hex(f);
-        } catch (Throwable e) {
-            log("TUN 集成核心 " + sel + " hash 计算失败: " + e + ", 回退内置");
-            loadedGojniName = "builtin";
-            return true;
-        }
-        String recorded = intentGojniHash != null ? intentGojniHash
-                : getSharedPreferences("cfg", MODE_PRIVATE)
-                        .getString("gojniHash-" + sel, "");
-        if (recorded != null && !recorded.isEmpty()
-                && !recorded.equalsIgnoreCase(hash)) {
-            log("TUN 集成核心 " + sel + " hash 与下载/导入时记录不一致"
-                    + " (记录 " + hashPrefix(recorded) + " 实际 "
-                    + hashPrefix(hash) + "), 疑似文件损坏, 回退内置");
-            loadedGojniName = "builtin";
-            return true;
-        }
-        try {
-            System.load(f.getAbsolutePath());
-            loadedGojniName = sel;
-            log("集成核心预加载下载版 " + sel + " sha256=" + hashPrefix(hash)
-                    + " (" + f.getAbsolutePath() + ")");
-        } catch (Throwable e) {
-            // 尚未触碰 Mobile: 回退后 Seq loadLibrary 加载内置。
-            log("集成核心预加载下载版 " + sel + " sha256=" + hashPrefix(hash)
-                    + " 失败: " + e + ", 回退内置");
-            loadedGojniName = "builtin";
-        }
+        loadedGojniName = "builtin";
+        intentGojniSelected = "builtin";
+        intentGojniHash = "";
+        log("集成核心使用内置版 (只用内置，忽略已下载核心文件)");
         return true;
     }
 

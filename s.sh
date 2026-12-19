@@ -23,7 +23,7 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.4
+SCRIPT_VERSION=9.5
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -334,7 +334,7 @@ do_migrate_prompt() {
     local ver; ver=$(bin_version)
     case "$ver" in *rc.3*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
-    echo "rc3 新功能: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、hop(默认10m)、tail-repair"
+    echo "rc3 新功能: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair"
     echo "注意: 新 streams 须 App 核心同为 rc3; 旧 App 连 rc3 服务端自动退包模式不断连。"
     echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) + TCP $PORT, 不放行则只有首端口可用。"
     ask "是否从旧版迁移至 rc3 并启用新功能? (Y/n)" "Y"
@@ -362,7 +362,7 @@ do_install() {
         PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
-        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、hop 10m, 菜单 [3] 可改"
+        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、端口跳跃时间 10m, 菜单 [3] 可改"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -391,7 +391,7 @@ do_status() {
     load_conf
     echo "端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
-    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  hop(链接): $(hop_disp)"
+    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  端口跳跃时间(链接): $(hop_disp)"
     echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}  faketcp: $(onoff "$FAKETCP")"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
@@ -459,7 +459,7 @@ do_rc3_menu() {
         echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 手动输入如 20000-20007, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
         echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 与 obfs 不共用, 须 App 同开 look+look-name)"
-        echo " 4. hop 换会话 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
+        echo " 4. 端口跳跃时间 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
         echo " 6. FEC (当前 $(onoff "$FEC"))"
         echo " 7. obfs (当前 $(obfs_eff))"
@@ -489,7 +489,7 @@ do_rc3_menu() {
                else ask "look-site 真站点 host:port (如 example.com:443)" ""
                     case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开, obfs 已自动关 (不共用)";; *) die "须 host:port"; continue;; esac
                fi; apply_rc3;;
-            4) ask "hop 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
+            4) ask "端口跳跃时间 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
                case "$REPLY" in off|0) HOP=off;; [0-9]*[smh]) HOP="$REPLY";; *) die "格式无效, 如 10m 或 off"; continue;; esac
                apply_rc3;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_rc3;;
@@ -603,7 +603,7 @@ menu() {
         else echo "状态: 未安装"; fi
         echo " 1. 安装/更新"
         echo " 2. 查看状态与导入链接"
-        echo " 3. rc3 新功能 (多端口/max-rate/look/hop 等)"
+        echo " 3. rc3 新功能 (多端口/max-rate/look/端口跳跃时间 等)"
         load_conf
         [ "$STREAMS" = "1" ] && echo " 4. Streams 切换 (当前开, TCP 走 streams)" || echo " 4. Streams 切换 (当前关, TCP 进 FEC)"
         echo " 5. 换密码"

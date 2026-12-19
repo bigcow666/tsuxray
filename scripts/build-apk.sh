@@ -1,16 +1,21 @@
 #!/bin/bash
-# Build TsuXray APK. Cores and geodata are downloaded at build time,
-# they are not stored in this repository:
-#   - tunnel core: bigcow666/yamabiko releases (yamabiko-android-arm64)
-#   - Xray core + geoip/geosite: XTLS/Xray-core releases (android arm64)
-#   - hev-socks5-tunnel: heiher/hev-socks5-tunnel releases (AAR)
+# Build TsuXray APK (arm64). Tunnel core is built-in only: the gomobile
+# integrated core (mobile.aar, tsubasa/yamabiko v1.0.0-rc.3 + Android TUN)
+# must be supplied locally, it is not downloaded and not stored in git.
+# Xray core, hev-socks5-tunnel and geodata are downloaded at build time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 SRC=$ROOT/app
 WORK=$ROOT/build
 CORES=$ROOT/cores
-mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/apk/lib/arm64-v8a" "$CORES" "$SRC/assets"
+MOBILE_AAR=${MOBILE_AAR:-$CORES/mobile.aar}
+if [ ! -f "$MOBILE_AAR" ]; then
+  echo "error: missing integrated tunnel core $MOBILE_AAR (set MOBILE_AAR)" >&2
+  exit 1
+fi
+rm -rf "$WORK"
+mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/apk/lib/arm64-v8a" "$WORK/mobile-aar" "$CORES" "$SRC/assets"
 
 ANDROID_HOME=${ANDROID_HOME:-$HOME/Android/Sdk}
 BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
@@ -18,12 +23,6 @@ AJAR=$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
 echo "build-tools: $BT"
 echo "android.jar: $AJAR"
 
-# --- download cores (skip if already present) ---
-if [ ! -f "$CORES/libyamabiko.so" ]; then
-  echo "downloading tunnel core..."
-  curl -fsSL -o "$CORES/libyamabiko.so" \
-    https://github.com/bigcow666/yamabiko/releases/latest/download/yamabiko-android-arm64
-fi
 if [ ! -f "$CORES/libxray.so" ]; then
   echo "downloading Xray core..."
   curl -fsSL -o "$CORES/xray.zip" \
@@ -34,25 +33,75 @@ if [ ! -f "$CORES/libxray.so" ]; then
 fi
 if [ ! -f "$CORES/libhev-socks5-tunnel.so" ]; then
   echo "downloading hev-socks5-tunnel..."
-  # Set HEV_AAR_URL if the upstream asset name changes.
   HEV_AAR_URL=${HEV_AAR_URL:-https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-2.21.0.aar}
   curl -fsSL -o "$CORES/hev.aar" "$HEV_AAR_URL"
   unzip -o -q "$CORES/hev.aar" -d "$CORES/hev"
   cp "$CORES/hev/jni/arm64-v8a/libhev-socks5-tunnel.so" "$CORES/"
 fi
 
-# --- compile ---
-javac -encoding UTF-8 -source 11 -target 11 -cp "$AJAR" -d "$WORK/classes" \
-  $(find "$SRC" -name '*.java')
+unzip -q -o "$MOBILE_AAR" -d "$WORK/mobile-aar"
+GOJNI="$WORK/mobile-aar/jni/arm64-v8a/libgojni.so"
+[ -f "$WORK/mobile-aar/classes.jar" ] && [ -f "$GOJNI" ] || { echo "error: bad mobile.aar" >&2; exit 1; }
+
+javac -encoding UTF-8 -source 11 -target 11 -cp "$AJAR:$WORK/mobile-aar/classes.jar" \
+  -d "$WORK/classes" $(find "$SRC" -name '*.java')
+mkdir -p "$WORK/mobile-classes"
+unzip -q -o "$WORK/mobile-aar/classes.jar" -d "$WORK/mobile-classes"
+# d8 chokes on empty MethodParameters names; strip that attribute.
+python3 - "$WORK/classes" "$WORK/mobile-classes" <<'PYEOF'
+import struct, sys, pathlib
+def strip(data):
+    assert data[:4] == b'\xca\xfe\xba\xbe'
+    pos = 8; cp_count = struct.unpack_from('>H', data, pos)[0]; pos += 2
+    utf8 = {}; i = 1
+    while i < cp_count:
+        tag = data[pos]; pos += 1
+        if tag == 1:
+            ln = struct.unpack_from('>H', data, pos)[0]; pos += 2
+            utf8[i] = data[pos:pos+ln].decode('utf-8', 'replace'); pos += ln
+        elif tag in (7, 8, 16, 19, 20): pos += 2
+        elif tag == 15: pos += 3
+        elif tag in (9, 10, 11, 12, 17, 18, 3, 4): pos += 4
+        elif tag in (5, 6): pos += 8; i += 1
+        else: raise ValueError('bad cp tag %d' % tag)
+        i += 1
+    out = bytearray(data[:pos])
+    start = pos; pos += 6
+    ic = struct.unpack_from('>H', data, pos)[0]; pos += 2 + 2 * ic
+    out += data[start:pos]
+    def members(pos):
+        cnt = struct.unpack_from('>H', data, pos)[0]; pos += 2
+        buf = bytearray(struct.pack('>H', cnt))
+        for _ in range(cnt):
+            buf += data[pos:pos+6]; pos += 6
+            ac = struct.unpack_from('>H', data, pos)[0]; pos += 2
+            attrs = []
+            for _ in range(ac):
+                astart = pos
+                name_idx = struct.unpack_from('>H', data, pos)[0]; pos += 2
+                ln = struct.unpack_from('>I', data, pos)[0]; pos += 4 + ln
+                if utf8.get(name_idx) != 'MethodParameters':
+                    attrs.append(data[astart:pos])
+            buf += struct.pack('>H', len(attrs)) + b''.join(attrs)
+        return pos, bytes(buf)
+    pos, b = members(pos); out += b
+    pos, b = members(pos); out += b
+    out += data[pos:]
+    return bytes(out)
+for root in sys.argv[1:]:
+    for p in pathlib.Path(root).rglob('*.class'):
+        orig = p.read_bytes(); out = strip(orig)
+        if out != orig: p.write_bytes(out)
+PYEOF
 "$BT/d8" --lib "$AJAR" --min-api 26 --output "$WORK/dex" \
-  $(find "$WORK/classes" -name '*.class')
+  $(find "$WORK/classes" "$WORK/mobile-classes" -name '*.class')
 "$BT/aapt2" compile --dir "$SRC/res" -o "$WORK/res.zip"
 "$BT/aapt2" link -o "$WORK/base.apk" -I "$AJAR" \
   --manifest "$SRC/AndroidManifest.xml" -A "$SRC/assets" \
   --min-sdk-version 26 --target-sdk-version 34 "$WORK/res.zip"
 cp "$WORK/dex/classes.dex" "$WORK/apk/"
-cp "$CORES/libyamabiko.so" "$CORES/libxray.so" \
-   "$CORES/libhev-socks5-tunnel.so" "$WORK/apk/lib/arm64-v8a/"
+cp "$GOJNI" "$WORK/apk/lib/arm64-v8a/libgojni.so"
+cp "$CORES/libxray.so" "$CORES/libhev-socks5-tunnel.so" "$WORK/apk/lib/arm64-v8a/"
 (cd "$WORK/apk" && zip -q -r "$WORK/base.apk" classes.dex lib)
 "$BT/zipalign" -f -p 4 "$WORK/base.apk" "$WORK/aligned.apk"
 

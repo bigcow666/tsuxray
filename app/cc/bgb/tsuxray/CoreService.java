@@ -1267,15 +1267,8 @@ public class CoreService extends Service {
             t.start();
             return;
         }
-        String sel = getSharedPreferences("cfg", MODE_PRIVATE)
-                .getString("yamabikoSelected", "builtin");
-        File downloaded = new File(getFilesDir(), "cores/yamabiko-" + sel);
-        boolean useDownloaded = !"builtin".equals(sel) && downloaded.exists()
-                && downloaded.length() > 1024 * 1024;
-        if (!"builtin".equals(sel) && !useDownloaded) {
-            LogBus.add("选中的隧道核心 " + sel + " 不存在, 用内置核心");
-        }
-        startYamabiko(s, prestart, useDownloaded ? downloaded : null);
+        LogBus.add("隧道核心只用内置，忽略已下载核心文件");
+        startYamabiko(s, prestart, null);
     }
 
     private void startYamabiko(Stack s, boolean prestart, File downloaded) {
@@ -2067,28 +2060,9 @@ public class CoreService extends Service {
         ti.putExtra("heartbeatMs", heartbeatMs());
         // TUN 集成核心选中值/hash 经 intent 传 :tun 子进程:
         // SharedPreferences 跨进程缓存不可靠, 子进程读 prefs 可能拿到旧值。
-        android.content.SharedPreferences prefs =
-                getSharedPreferences("cfg", MODE_PRIVATE);
-        String gojniSel = prefs.getString("gojniSelected", "builtin");
-        if (gojniSel == null || gojniSel.isEmpty()) gojniSel = "builtin";
-        // 能力门控纵深防御: 开机恢复/sticky 绕过 MainActivity 时,
-        // prefs 残留的过旧下载核心也在这里强制切回内置并落盘,
-        // 不把过旧核心传给 :tun, 旧入口文件直接删除。
-        if (s.integrated && !"builtin".equals(gojniSel)
-                && !CoreCapability.hasNewCapability(new File(
-                        getFilesDir(), "cores/gojni-" + gojniSel))) {
-            CoreCapability.deleteOutdated(
-                    new File(getFilesDir(), "cores"));
-            prefs.edit().remove("gojniHash-" + gojniSel).apply();
-            LogBus.add("已自动切换至内置核心");
-            prefs.edit().putString("gojniSelected", "builtin").commit();
-            gojniSel = "builtin";
-        }
-        // 本栈已武装下载版回退: 本次会话强制内置, prefs 选中不变。
-        if (s.gojniForceBuiltin) gojniSel = "builtin";
-        ti.putExtra("gojniSelected", gojniSel);
-        ti.putExtra("gojniHash",
-                prefs.getString("gojniHash-" + gojniSel, ""));
+        if (s.integrated) LogBus.add("隧道核心使用内置核心 (只用内置，忽略已下载核心文件)");
+        ti.putExtra("gojniSelected", "builtin");
+        ti.putExtra("gojniHash", "");
         try {
             startService(ti);
         } catch (Exception e) {

@@ -21,6 +21,9 @@ import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
 import android.view.Window;
 import android.view.WindowManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
 import android.net.Uri;
 import android.net.VpnService;
@@ -72,6 +75,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URLDecoder;
@@ -168,9 +172,15 @@ public class MainActivity extends Activity {
     // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
     private static final String[] HEARTBEAT_MODES =
             {"省电 10 秒 (默认)", "均衡 5 秒", "快速 2 秒"};
-    private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
+    private static final String[] TRANSPORTS = {"auto", "udp", "tcp",
+            "faketcp", "faketcp-auto"};
     private static final String[] TRANSPORT_LABELS =
-            {"自动 auto (UDP 优先, 失败切 TCP)", "仅 UDP", "仅 TCP"};
+            {"自动（UDP 优先）", "UDP", "TCP",
+            "fake-TCP", "fake-TCP 自动"};
+    // 节点伪装单选 (互斥, 四选一): 0 关闭 1 QUIC look 2 TLS look
+    // 3 obfs 混淆。look 与 obfs 官方不共用, 不再两个开关各开各的。
+    private static final String[] DISGUISE_LABELS =
+            {"关闭", "Chrome QUIC", "TLS", "obfs 混淆"};
     // 结构化节点表单的下拉选项 (值与 params 里存的一致)。
     private static final String[] NET_TYPES =
             {"tcp", "ws", "grpc", "httpupgrade", "xhttp", "kcp"};
@@ -208,8 +218,8 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko 1cdd0f5 (2026-12-16)";
-    private static final String VER_TSUBASA = "tsubasa 9acd15d (v1.0.0-rc.2.5)";
+    private static final String VER_YAMABIKO = "yamabiko (v1.0.0-rc.3, 2026-12-19)";
+    private static final String VER_TSUBASA = "tsubasa (v1.0.0-rc.3)";
     private static final String VER_XRAY_BUILTIN = "v26.11.9";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -232,6 +242,7 @@ public class MainActivity extends Activity {
     }
 
     private SharedPreferences prefs;
+    private volatile String lastNegotiationLog = "";
     private JSONArray nodes = new JSONArray();
     private int nodeSel = 0;
 
@@ -998,14 +1009,8 @@ public class MainActivity extends Activity {
         versionView = text("", 13, TXT, false);
         versionView.setTypeface(Typeface.MONOSPACE);
         verCard.addView(versionView);
-        yamaEntrySub = coreEntryRow(verCard, "隧道核心", v -> {
-            saveSettingsQuiet();
-            rebuildYamabikoCoreList();
-            showTab(6);
-            // 每次进页都重新拉 (防旧列表/新 release 不出现),
-            // 拉取中不重复发请求。
-            if (!yamaFetching) fetchYamabikoReleases();
-        });
+        yamaEntrySub = coreEntryRow(verCard, "隧道核心", v ->
+                toast("隧道核心只用内置，随 App 更新"));
         xrayEntrySub = coreEntryRow(verCard, "Xray 核心", v -> {
             saveSettingsQuiet();
             rebuildXrayCoreList();
@@ -1023,12 +1028,11 @@ public class MainActivity extends Activity {
         verCard.addView(updateView);
         updateView.setText("App 当前版 " + currentVersionName()
                 + ", 点检查更新看最新版");
-        Button checkBtn = smallButton("检查更新 (App + 核心)");
+        Button checkBtn = smallButton("检查更新 (App + Xray)");
         checkBtn.setOnClickListener(v -> checkUpdates());
         verCard.addView(checkBtn);
-        TextView note = text("TUN 集成核心默认源 bigcow666/yamabiko 的 GitHub releases"
-                + "(自动编译), 也可自定义 URL 下载或本地导入。"
-                + "hev 是 JNI 库不能热替换。",
+        TextView note = text("隧道核心只用内置，随 App 更新，不再下载 GitHub 核心；"
+                + "已下载的隧道核心文件会被忽略。hev 是 JNI 库不能热替换。",
                 12, SUB, false);
         note.setPadding(0, dp(8), 0, 0);
         verCard.addView(note);
@@ -1447,6 +1451,25 @@ public class MainActivity extends Activity {
         }
         nodeSel = prefs.getInt("nodeSel", 0);
         if (nodeSel < 0 || nodeSel >= nodes.length()) nodeSel = 0;
+        // 旧测速 socket 未绑物理网络, VPN 在时会被本地 TUN
+        // netstack 本地接走报 5ms 假延迟。旧值不可信, 一次性
+        // 清掉显示 --, 重测走直连真实值; 标记置位后不再清。
+        if (!prefs.getBoolean("delayRealMigrated", false)) {
+            boolean cleared = false;
+            for (int i = 0; i < nodes.length(); i++) {
+                JSONObject n = nodes.optJSONObject(i);
+                if (n != null && n.has("delayMs")) {
+                    n.remove("delayMs");
+                    n.remove("delayAt");
+                    cleared = true;
+                }
+            }
+            prefs.edit().putBoolean("delayRealMigrated", true).apply();
+            if (cleared) {
+                saveNodes();
+                LogBus.add("旧延迟值可能被本地 TUN 接走报假数, 已清掉, 点延迟重测为直连真实值");
+            }
+        }
     }
 
     private void saveNodes() {
@@ -1532,9 +1555,10 @@ public class MainActivity extends Activity {
                 summary = summary.substring(typeLabel.length() + 3);
             if ("tsubasa".equals(nodeType(n))) {
                 summary += "\nFEC " + (nodeFec(n) ? "开" : "关")
-                        + " · 混淆 " + (nodeObfs(n) ? "开" : "关")
+                        + " · 握手伪装 " + DISGUISE_LABELS[nodeDisguise(n)]
                         + " · Copa " + (nodeCc(n) ? "开" : "关")
-                        + " · " + nodeTransport(n);
+                        + " · " + nodeTransport(n)
+                        + advSummaryBits(n);
             }
             for (String line : summary.split("\n")) {
                 TextView sub = text(line, 13, SUB, false);
@@ -1665,7 +1689,7 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    // ---------- 节点延迟 (手动 TCP 连接计时, 结果存节点 JSON 随 prefs 持久化) ----------
+    // ---------- 节点延迟 (直连 TCP 连接计时绕 TUN, 结果存节点 JSON 随 prefs 持久化) ----------
 
     private static String delayText(JSONObject n, boolean withTcpMark) {
         if (n == null || !n.has("delayMs")) return "-- ms";
@@ -1685,20 +1709,101 @@ public class MainActivity extends Activity {
         return darkTheme ? Color.rgb(240, 160, 110) : Color.rgb(200, 100, 20);
     }
 
-    // TCP 连接计时 (含 DNS 解析)。隧道节点 UDP 无响应, 同样测 TCP 连通。
-    private static long tcpDelayMs(JSONObject n) {
-        Socket sock = new Socket();
+    // 底层物理网络 (非 VPN): 本包 TUN 已排除自身包名, 但正式版/
+    // 分身等别的 VPN 在时本包流量照样进那个 TUN, 核心 netstack
+    // 本地接 TCP 握手, connect 几 ms 就成功, 报的是假延迟
+    // (阿什本节点实测 5ms, 真 RTT 约 240ms)。测速 socket 必须
+    // 绑物理网络绕开一切 VPN, SYN-ACK 真从服务器回来才算数。
+    // 返回 null 且 vpnPresent[0]=true 表示只有 VPN 网络可见,
+    // 此时宁可报超时也不报本地假数。
+    private Network underlyingNetwork(boolean[] vpnPresent) {
+        vpnPresent[0] = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            Network best = null;
+            int bestScore = -1;
+            for (Network net : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null) continue;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnPresent[0] = true;
+                    continue;
+                }
+                if (!caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                // 隧道实际走的底层多为 WiFi/有线, 优先于蜂窝,
+                // 免得双网时测的是另一条路的延迟; 已验证优先。
+                int score = 0;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(
+                                NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    score += 4;
+                } else if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    score += 2;
+                }
+                if (caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    score += 1;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = net;
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static volatile long lastDelayNoPhysicalLogMs = 0;
+
+    // TCP 连接计时 (含 DNS 解析, DNS 也走物理网络)。隧道节点
+    // UDP 无响应, 同样测 TCP 连通 (服务端 tcp-listen 回 SYN-ACK)。
+    private long tcpDelayMs(JSONObject n) {
+        Socket sock = null;
         try {
             String[] hp = splitHostPort(n.optString("server", ""));
+            int port = Integer.parseInt(hp[1]);
+            boolean[] vpnPresent = new boolean[1];
+            Network physical = underlyingNetwork(vpnPresent);
+            if (physical == null && vpnPresent[0]) {
+                long now = System.currentTimeMillis();
+                if (now - lastDelayNoPhysicalLogMs > 60000) {
+                    lastDelayNoPhysicalLogMs = now;
+                    LogBus.add("延迟测速: 找不到底层物理网络, VPN 在时"
+                            + "测出的是本地假数, 本次按超时处理");
+                }
+                return -1;
+            }
             long t0 = System.nanoTime();
-            sock.connect(new InetSocketAddress(hp[0],
-                    Integer.parseInt(hp[1])), 3000);
+            InetAddress addr;
+            if (physical != null) {
+                // getSocketFactory 的 socket 已绑该网络, 不进 TUN;
+                // 域名也用该网络解析, 不走 VPN 的 DNS。
+                sock = physical.getSocketFactory().createSocket();
+                InetAddress[] addrs = physical.getAllByName(hp[0]);
+                if (addrs == null || addrs.length == 0) return -1;
+                addr = addrs[0];
+            } else {
+                // 无 VPN 也无物理网络信息 (模拟器等): 普通 socket。
+                sock = new Socket();
+                addr = InetAddress.getByName(hp[0]);
+            }
+            sock.connect(new InetSocketAddress(addr, port), 3000);
             long ms = (System.nanoTime() - t0) / 1000000L;
             return Math.max(1, ms);
         } catch (Exception e) {
             return -1;
         } finally {
-            try { sock.close(); } catch (Exception ignored) {}
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -1731,7 +1836,7 @@ public class MainActivity extends Activity {
         }
         if (testingAll) { toast("测速中…"); return; }
         testingAll = true;
-        toast("测全部延迟中 (TCP 连接计时)…");
+        toast("测全部延迟中 (直连 TCP, 绕 TUN)…");
         List<JSONObject> snapshot = new ArrayList<>();
         for (int i = 0; i < nodes.length(); i++) {
             JSONObject n = nodes.optJSONObject(i);
@@ -1763,6 +1868,101 @@ public class MainActivity extends Activity {
         }
     }
 
+    // 节点编辑页统一行式风格: 分组标题+卡片, 行内标签左值右,
+    // 行高/字号/间距全页一致。只节点编辑页用, 首页不动。
+    private LinearLayout editCard(LinearLayout parent, String heading) {
+        TextView h = text(heading, 14, SUB, true);
+        h.setPadding(dp(4), dp(14), 0, dp(8));
+        parent.addView(h);
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(CARD, dp(20)));
+        c.setElevation(dp(2));
+        c.setPadding(0, dp(6), 0, dp(6));
+        c.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        parent.addView(c);
+        return c;
+    }
+
+    private void editDivider(LinearLayout parent) {
+        View d = new View(this);
+        d.setTag("editDivider");
+        d.setBackgroundColor(alphaOf(OUTLINE, 90));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.leftMargin = dp(16);
+        lp.rightMargin = dp(16); // 横线左右与卡片内容边距对齐, 两边各留 16dp
+        d.setLayoutParams(lp);
+        parent.addView(d);
+    }
+
+    private LinearLayout editRow(LinearLayout parent, String labelText,
+            View control) {
+        // 外层竖排包行+分隔线, 整行显隐时分隔线一起走。
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.HORIZONTAL);
+        inner.setGravity(Gravity.CENTER_VERTICAL);
+        inner.setMinimumHeight(dp(56));
+        inner.setPadding(dp(16), dp(4), dp(16), dp(4)); // 右边缘统一 16dp
+        TextView lb = text(labelText, 15, TXT, false);
+        lb.setLayoutParams(new LinearLayout.LayoutParams(dp(118),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        inner.addView(lb);
+        control.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        inner.addView(control);
+        row.addView(inner);
+        editDivider(row);
+        parent.addView(row);
+        return row;
+    }
+
+    private void styleEditInput(EditText e) {
+        e.setBackgroundColor(Color.TRANSPARENT);
+        e.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        e.setTextSize(15);
+        e.setPadding(dp(8), dp(10), 0, dp(10)); // 值右边缘与开关/下拉同一线
+        e.setMinHeight(dp(48));
+    }
+
+    private void styleEditSpinner(Spinner sp) {
+        sp.setBackgroundColor(Color.TRANSPARENT);
+        sp.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        sp.setPadding(dp(8), dp(6), 0, dp(6));
+        sp.setMinimumHeight(dp(48));
+        // Spinner.setGravity 不管子 TextView: 值文本在 adapter 里
+        // 右对齐并带 ›, 右边缘与输入框/开关同一线 (16dp)。
+        if (sp.getAdapter() instanceof DarkSpinnerAdapter)
+            ((DarkSpinnerAdapter) sp.getAdapter()).rightValue = true;
+    }
+
+    private void styleEditSwitch(Switch sw) {
+        sw.setTextSize(15);
+        sw.setMinHeight(dp(56));
+        // 开关轨道自带内缩, 右 padding 减到 10dp 后轨道右边缘
+        // 才与输入框/下拉值的 16dp 右边缘同一线。
+        sw.setSwitchPadding(0);
+        sw.setPadding(dp(16), dp(6), dp(10), dp(6));
+    }
+
+    private TextView editNote(LinearLayout parent, String s) {
+        // 描述紧贴对应项正下方, 横线在描述下面分隔下一项:
+        // 前面刚加的分隔线先让位, 描述插到它上面。
+        TextView n = text(s, 12, SUB, false);
+        n.setPadding(dp(16), 0, dp(16), dp(8));
+        int last = parent.getChildCount() - 1;
+        if (last >= 0 && "editDivider".equals(
+                parent.getChildAt(last).getTag()))
+            parent.addView(n, last);
+        else
+            parent.addView(n);
+        return n;
+    }
+
     private void editNodeDialog(int idx) {
         JSONObject old = idx >= 0 ? nodes.optJSONObject(idx) : null;
         String oldType = old == null ? "tsubasa" : nodeType(old);
@@ -1779,7 +1979,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(20), dp(6), dp(20), dp(24));
+        form.setPadding(dp(16), dp(8), dp(16), dp(24));
         form.setBackgroundColor(BG);
         int typeIdx = Math.max(0, indexOf(NODE_TYPES, oldType));
         Spinner typeSpinner = spinner(NODE_TYPE_LABELS, typeIdx);
@@ -1791,24 +1991,272 @@ public class MainActivity extends Activity {
         LinearLayout tunnelForm = new LinearLayout(this);
         tunnelForm.setOrientation(LinearLayout.VERTICAL);
         boolean initFec = old != null ? nodeFec(old) : true;
-        boolean initObfs = old != null ? nodeObfs(old) : true;
         String initTransport = old != null ? nodeTransport(old) : "auto";
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
-        Switch nodeObfsSwitch = switchRow(tunnelForm, "混淆 obfs", initObfs);
+        styleEditSwitch(nodeFecSwitch);
+        editDivider(tunnelForm);
+        // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 obfs,
+        // 同旧版混淆默认开)。look-name 只在选 QUIC/TLS 时露。
+        Spinner nodeDisguiseSpinner = spinner(DISGUISE_LABELS,
+                nodeDisguise(old));
+        styleEditSpinner(nodeDisguiseSpinner);
+        editRow(tunnelForm, "握手伪装", nodeDisguiseSpinner);
+        EditText nodeLookNameEdit = input(old == null ? ""
+                : nodeLookName(old), "www.google.com");
+        styleEditInput(nodeLookNameEdit);
+        LinearLayout disguiseNameBox = editRow(tunnelForm,
+                "伪装域名", nodeLookNameEdit);
+        // 描述紧贴伪装域名下方, 横线挪到描述下面: 先摘掉行内
+        // 分隔线, 描述后再补一条。
+        disguiseNameBox.removeViewAt(
+                disguiseNameBox.getChildCount() - 1);
+        editNote(tunnelForm, "四选一不能同开; QUIC/TLS 须服务端同步开启。");
+        editDivider(tunnelForm);
+        Runnable syncDisguiseName = () -> {
+            int d = nodeDisguiseSpinner.getSelectedItemPosition();
+            disguiseNameBox.setVisibility(d == 1 || d == 2
+                    ? View.VISIBLE : View.GONE);
+        };
+        syncDisguiseName.run();
+        // 伪装下拉监听在传输策略下拉建好后统一注册 (两边联动)。
         Switch nodeCcSwitch = switchRow(tunnelForm,
                 "Copa 拥塞控制", old != null && nodeCc(old));
-        TextView ccNote = text("实验功能 · 服务端须同步开启 -cc", 12, SUB, false);
-        ccNote.setPadding(0, 0, 0, dp(4));
-        tunnelForm.addView(ccNote);
+        styleEditSwitch(nodeCcSwitch);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "实验功能, 服务端须同步开启。");
         Switch nodeStreamsSwitch = switchRow(tunnelForm,
-                "Streams (TCP 绕 FEC)", old == null || nodeStreams(old));
-        TextView streamsNote = text("需服务端对应: 开(默认, 同官方) TCP 走 streams 重传不进 FEC, 服务端须 -streams; 关 datagrams 包模式, TCP 包进 FEC 一起补偿, 服务端须 -gateway。服务端用脚本菜单 [8] 切换", 12, SUB, false);
-        streamsNote.setPadding(0, 0, 0, dp(4));
-        tunnelForm.addView(streamsNote);
-        tunnelForm.addView(label("传输方式"));
+                "Streams", old == null || nodeStreams(old));
+        styleEditSwitch(nodeStreamsSwitch);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "TCP 走 streams 不进 FEC, 服务端须对应开启。");
+        Switch nodeStreamsUdpSwitch = switchRow(tunnelForm,
+                "UDP datagram", old != null && nodeStreamsUdp(old));
+        styleEditSwitch(nodeStreamsUdpSwitch);
+        editDivider(tunnelForm);
+        // 拨动即落盘: 不等保存按钮, 关编辑界面不丢; 是当前节点且
+        // 运行中则自动重连生效。新建节点 (idx<0) 无处落盘, 仍随
+        // 保存按钮一起存。
+        if (idx >= 0) {
+            nodeStreamsUdpSwitch.setOnCheckedChangeListener((v, on) -> {
+                try {
+                    JSONObject cur = nodes.optJSONObject(idx);
+                    if (cur == null) return;
+                    cur.put("streamsUdp", on);
+                    saveNodes();
+                    toast("UDP datagram " + (on ? "开" : "关")
+                            + (idx == nodeSel && CoreService.running
+                                    ? ", 自动重连生效" : ", 已保存"));
+                    if (idx == nodeSel)
+                        scheduleAutoRestart("编辑当前节点 UDP datagram");
+                } catch (Exception e) {
+                    toast("保存失败: " + e.getMessage());
+                }
+            });
+        }
+        editNote(tunnelForm, "默认关; 开后 UDP 只发一次不进 FEC。");
         Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
                 transportIndex(initTransport));
-        tunnelForm.addView(nodeTransportSpinner);
+        styleEditSpinner(nodeTransportSpinner);
+        editRow(tunnelForm, "传输策略", nodeTransportSpinner);
+        // 传输策略 <-> 握手伪装联动 (官方耦合): QUIC 只配 UDP 向
+        // (auto/udp/faketcp-auto), TLS 只配 TCP 向 (tcp/faketcp)。
+        // 切一边配错自动改另一边并 toast 说明, 不等保存报错才发现;
+        // obfs/关闭与传输无关不动。last* 记初始值, 打开编辑页的
+        // 初始回调 pos==last 直接忽略 (不弹不改); 程序 setSelection
+        // 前先更新 last*, 回调同样被忽略, 防监听循环。
+        final int[] lastDisguise = {nodeDisguise(old)};
+        final int[] lastTransport = {transportIndex(initTransport)};
+        nodeDisguiseSpinner.setOnItemSelectedListener(
+                new AdapterView.OnItemSelectedListener() {
+                    @Override public void onItemSelected(
+                            AdapterView<?> parent, View view, int pos,
+                            long id) {
+                        syncDisguiseName.run();
+                        if (pos == lastDisguise[0]) return;
+                        lastDisguise[0] = pos;
+                        int t = nodeTransportSpinner
+                                .getSelectedItemPosition();
+                        if (pos == 1 && (t == 2 || t == 3)) {
+                            lastTransport[0] = 0;
+                            nodeTransportSpinner.setSelection(0);
+                            toast("Chrome QUIC 须配 UDP 向传输, "
+                                    + "传输策略已自动改自动（UDP 优先）");
+                        } else if (pos == 2 && t != 2 && t != 3) {
+                            lastTransport[0] = 3;
+                            nodeTransportSpinner.setSelection(3);
+                            toast("TLS 伪装须配 TCP/fake-TCP, "
+                                    + "传输策略已自动改 fake-TCP");
+                        }
+                    }
+                    @Override public void onNothingSelected(
+                            AdapterView<?> parent) {}
+                });
+        nodeTransportSpinner.setOnItemSelectedListener(
+                new AdapterView.OnItemSelectedListener() {
+                    @Override public void onItemSelected(
+                            AdapterView<?> parent, View view, int pos,
+                            long id) {
+                        if (pos == lastTransport[0]) return;
+                        lastTransport[0] = pos;
+                        int d = nodeDisguiseSpinner
+                                .getSelectedItemPosition();
+                        if ((pos == 2 || pos == 3) && d == 1) {
+                            lastDisguise[0] = 2;
+                            nodeDisguiseSpinner.setSelection(2);
+                            syncDisguiseName.run();
+                            toast(TRANSPORT_LABELS[pos]
+                                    + " 须配 TLS 伪装, 已自动切换, "
+                                    + "请确认伪装域名");
+                        } else if (pos != 2 && pos != 3 && d == 2) {
+                            lastDisguise[0] = 1;
+                            nodeDisguiseSpinner.setSelection(1);
+                            syncDisguiseName.run();
+                            toast(TRANSPORT_LABELS[pos]
+                                    + " 须配 Chrome QUIC 伪装, "
+                                    + "已自动切换, 请确认伪装域名");
+                        }
+                    }
+                    @Override public void onNothingSelected(
+                            AdapterView<?> parent) {}
+                });
+        // paths 放节点里直接调 (不放设置, 也不埋折叠的常用参数):
+        // 每节点单独存 adv.paths, 空/未设=App 默认 4 (官方 1 实测
+        // 慢, 只有一条承载)。TOML 粘贴里写了 paths 时以粘贴为准
+        // (粘贴优先), 这里显示实际生效值。
+        String initPaths = "";
+        if (old != null && advTomlMode(old))
+            initPaths = advTomlTopValue(old.optString("advToml", ""),
+                    "paths");
+        if (initPaths.isEmpty() && old != null
+                && !advLegacyTomlOnly(old))
+            initPaths = advVal(old, "paths");
+        int initPathsNum = 4;
+        try {
+            initPathsNum = Math.min(8, Math.max(1,
+                    Integer.parseInt(initPaths.trim())));
+        } catch (Exception ignored) {}
+        // 多路径 +/- 步进 1–8 (默认 4): 左边人话显示几路, 右边 -/+。
+        final int[] pathsVal = {initPathsNum};
+        LinearLayout pathsRow = new LinearLayout(this);
+        pathsRow.setOrientation(LinearLayout.HORIZONTAL);
+        pathsRow.setGravity(Gravity.CENTER_VERTICAL);
+        pathsRow.setMinimumHeight(dp(56));
+        pathsRow.setPadding(dp(16), dp(4), dp(16), dp(4));
+        TextView pathsLabel = text("", 15, TXT, false);
+        pathsLabel.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pathsRow.addView(pathsLabel);
+        Button pathsMinus = new Button(this);
+        pathsMinus.setText("−");
+        Button pathsPlus = new Button(this);
+        pathsPlus.setText("+");
+        for (Button b : new Button[]{pathsMinus, pathsPlus}) {
+            // -/+ 行内小按钮等大 40dp, 不再撑满行高。
+            b.setTextSize(18);
+            b.setTextColor(TXT);
+            b.setAllCaps(false);
+            b.setBackground(rippleBg(FIELD, dp(10)));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    dp(40), dp(40));
+            blp.leftMargin = dp(8);
+            b.setLayoutParams(blp);
+            pathsRow.addView(b);
+        }
+        Runnable syncPaths = () -> {
+            pathsLabel.setText("多路径并发：" + pathsVal[0] + " 路");
+            pathsMinus.setEnabled(pathsVal[0] > 1);
+            pathsPlus.setEnabled(pathsVal[0] < 8);
+            pathsMinus.setAlpha(pathsVal[0] > 1 ? 1f : 0.35f);
+            pathsPlus.setAlpha(pathsVal[0] < 8 ? 1f : 0.35f);
+        };
+        syncPaths.run();
+        pathsMinus.setOnClickListener(v -> {
+            if (pathsVal[0] > 1) pathsVal[0]--;
+            syncPaths.run();
+        });
+        pathsPlus.setOnClickListener(v -> {
+            if (pathsVal[0] < 8) pathsVal[0]++;
+            syncPaths.run();
+        });
+        tunnelForm.addView(pathsRow);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "1–8 路, 默认 4 路。");
+
+        // 常用参数 + 高级 TOML 粘贴: 高级表单堆已删, 常用只留
+        // max-rate/hop (paths/伪装在上面隧道参数区下拉调);
+        // 其余官方参数粘贴 TOML
+        // 片段, 新参数不用等 App 升级界面 (核心认识即可)。
+        // 旧节点 advMode=toml 是旧版 TOML-only 语义, 其 adv 为过期
+        // 表单值不带入; 新保存写 advMode=both (常用与 TOML 都生效)。
+        final boolean legacyTomlOnly = old != null
+                && "toml".equals(old.optString("advMode", "form"))
+                && !old.optString("advToml", "").trim().isEmpty();
+        // 常用参数默认展开直接显示, 不折叠隐藏。
+        LinearLayout advBox = new LinearLayout(this);
+        advBox.setOrientation(LinearLayout.VERTICAL);
+        tunnelForm.addView(advBox);
+        Map<String, EditText> advFields = new HashMap<>();
+        for (String[] prm : ADV_PARAMS) {
+            // paths/look/look-name 已提到节点隧道参数区, 这里不重复露。
+            if (!isCommonAdvKey(prm[0]) || "paths".equals(prm[0])
+                    || "look".equals(prm[0])
+                    || "look-name".equals(prm[0]))
+                continue;
+            EditText e = input(old == null || legacyTomlOnly
+                    ? "" : advVal(old, prm[0]),
+                    "max-rate".equals(prm[0]) ? "空=不限, 如 30M"
+                            : "空=关, 如 10m");
+            styleEditInput(e);
+            advFields.put(prm[0], e);
+            editRow(advBox, "max-rate".equals(prm[0])
+                    ? "上行限速" : "端口跳跃时间", e);
+        }
+        // 高级 TOML 不挤在编辑页小框: 单独入口进全屏编辑页。
+        // holder 存当前粘贴内容, 节点保存时走现有粘贴优先逻辑。
+        final String[] advTomlHolder = {old == null ? ""
+                : old.optString("advToml", "")};
+        Button tomlEntry = new Button(this);
+        tomlEntry.setTextSize(15);
+        tomlEntry.setTextColor(SUB);
+        tomlEntry.setAllCaps(false);
+        tomlEntry.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        tomlEntry.setPadding(dp(8), 0, 0, 0);
+        tomlEntry.setBackground(rippleBg(Color.TRANSPARENT, dp(12)));
+        tomlEntry.setMinHeight(dp(48));
+        Runnable syncTomlEntry = () -> {
+            String t = advTomlHolder[0].trim();
+            tomlEntry.setText(t.isEmpty()
+                    ? "无内容，点开看当前配置 ›"
+                    : "有内容 · "
+                            + t.split("\\n").length
+                            + " 行，可清空恢复 ›");
+        };
+        syncTomlEntry.run();
+        tomlEntry.setOnClickListener(v -> {
+            String initial = advTomlHolder[0].trim();
+            if (initial.isEmpty()) {
+                // 无粘贴: 预填当前生效配置生成的 TOML (身份行不写)。
+                try {
+                    int rm = Math.min(2, Math.max(0,
+                            prefs.getInt("ruleMode", 0)));
+                    initial = old == null
+                            ? "# 当前默认配置, 改完保存以这里为准\n"
+                                    + "transport = \"auto\"\npaths = 4\n\n"
+                                    + "[fec]\nenabled = true\n\n[obfs]\n"
+                                    + "enabled = true\nprefix = \"tls\"\n"
+                            : "# 当前生效配置 (密码/服务器等身份字段已省略, 保存时自动忽略)\n"
+                                    + buildConfigToml(old,
+                                            old.optString("server", ""),
+                                            "", 0, 0, true,
+                                            new String[]{"split", "global",
+                                                    "direct"}[rm], true);
+                } catch (Exception e) {
+                    initial = "";
+                }
+            }
+            showTomlEditor(initial, advTomlHolder, syncTomlEntry);
+        });
+        editRow(advBox, "高级 TOML", tomlEntry);
 
         // 普通节点结构化表单: 导入 params 回填, 按类型/传输/安全显隐。
         LinearLayout proxyForm = new LinearLayout(this);
@@ -1901,23 +2349,35 @@ public class MainActivity extends Activity {
         updateNodeFormVisibility(typeSpinner, netSpinner, secSpinner,
                 tunnelForm, proxyForm, rows);
 
-        LinearLayout basicCard = card(form, "基本信息");
-        basicCard.addView(label("协议")); basicCard.addView(typeSpinner);
-        basicCard.addView(label("备注")); basicCard.addView(remark);
-        basicCard.addView(label("服务器")); basicCard.addView(server);
-        basicCard.addView(label("密码 / UUID")); basicCard.addView(password);
-        LinearLayout tunnelCard = card(form, "隧道参数");
+        LinearLayout basicCard = editCard(form, "基本配置");
+        styleEditSpinner(typeSpinner);
+        editRow(basicCard, "协议", typeSpinner);
+        styleEditInput(remark);
+        editRow(basicCard, "节点名称", remark);
+        styleEditInput(server);
+        editRow(basicCard, "服务器地址", server);
+        styleEditInput(password);
+        editRow(basicCard, "连接密钥", password);
+        LinearLayout tunnelCard = editCard(form, "高级网络选项");
         tunnelCard.addView(tunnelForm);
-        LinearLayout proxyCard = card(form, "传输与安全");
+        LinearLayout proxyCard = editCard(form, "传输与安全");
         proxyCard.addView(proxyForm);
         // 隧道/普通表单整卡显隐与内层一致 (监听器切 tunnelForm/proxyForm,
         // 这里用观察者同步卡片可见性)。
-        tunnelForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) ->
-                tunnelCard.setVisibility(tunnelForm.getVisibility()));
-        proxyForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) ->
-                proxyCard.setVisibility(proxyForm.getVisibility()));
+        View tunnelHead = form.getChildAt(form.indexOfChild(tunnelCard) - 1);
+        View proxyHead = form.getChildAt(form.indexOfChild(proxyCard) - 1);
+        tunnelForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            tunnelCard.setVisibility(tunnelForm.getVisibility());
+            tunnelHead.setVisibility(tunnelForm.getVisibility());
+        });
+        proxyForm.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            proxyCard.setVisibility(proxyForm.getVisibility());
+            proxyHead.setVisibility(proxyForm.getVisibility());
+        });
         tunnelCard.setVisibility(tunnelForm.getVisibility());
+        tunnelHead.setVisibility(tunnelForm.getVisibility());
         proxyCard.setVisibility(proxyForm.getVisibility());
+        proxyHead.setVisibility(proxyForm.getVisibility());
 
         // 全屏编辑页: 顶栏返回/标题/保存, 表单滚动。
         Dialog dlg = new Dialog(this);
@@ -1929,6 +2389,12 @@ public class MainActivity extends Activity {
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(8), dp(10), dp(16), dp(6));
+        // 顶栏不透明 + 高于滚动区卡片的 elevation: 滚动时卡片
+        // (自带 elevation 阴影) 不钻到标题栏下、不与标题重叠。
+        topBar.setBackgroundColor(BG);
+        topBar.setElevation(dp(6));
+        // 旧风格顶栏: 返回箭头+标题左对齐+保存胶囊; 按钮统一高
+        // 48dp (与 paths -/+ 同高), 保存字 16sp 同 paths。
         Button backBtn = new Button(this);
         backBtn.setText("←");
         backBtn.setTextSize(22);
@@ -1938,22 +2404,31 @@ public class MainActivity extends Activity {
         backBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         backBtn.setOnClickListener(v -> dlg.dismiss());
         topBar.addView(backBtn);
-        TextView editTitle = text(idx >= 0 ? "编辑节点" : "新增节点", 20, TXT, true);
+        TextView editTitle = text(idx >= 0 ? "编辑节点" : "添加节点", 20, TXT, true);
         editTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topBar.addView(editTitle);
         Button saveBtn = new Button(this);
         saveBtn.setText("保存");
-        saveBtn.setTextSize(15);
+        saveBtn.setTextSize(16);
         saveBtn.setTextColor(Color.WHITE);
         saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
         saveBtn.setAllCaps(false);
         saveBtn.setBackground(rippleBg(BTNBG, dp(999)));
         saveBtn.setElevation(dp(3));
-        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(44)));
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(48)));
         topBar.addView(saveBtn);
         root.addView(topBar);
+        // 顶栏下分隔线, 与滚动内容分界清楚。
+        View topDivider = new View(this);
+        topDivider.setBackgroundColor(alphaOf(OUTLINE, 90));
+        topDivider.setElevation(dp(6));
+        root.addView(topDivider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setClipToPadding(true);
+        sv.setClipChildren(true);
         sv.addView(form);
         root.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -2037,11 +2512,117 @@ public class MainActivity extends Activity {
                                     advancedParams, visible));
                         }
                         n.put("fec", nodeFecSwitch.isChecked());
-                        n.put("obfs", nodeObfsSwitch.isChecked());
+                        // 伪装单选: 只有选 obfs 才 obfs 开, 其余恒关。
+                        int disguise = nodeDisguiseSpinner
+                                .getSelectedItemPosition();
+                        n.put("obfs", disguise == 3);
                         n.put("cc", nodeCcSwitch.isChecked());
                         n.put("streams", nodeStreamsSwitch.isChecked());
+                        n.put("streamsUdp", nodeStreamsUdpSwitch.isChecked());
                         n.put("transport", TRANSPORTS[
                                 nodeTransportSpinner.getSelectedItemPosition()]);
+                        JSONObject adv = new JSONObject();
+                        // 界面已删的高级键保留旧值不丢; 旧 TOML-only
+                        // 节点的过期表单 adv 不带入 (以 TOML 为准)。
+                        if (old != null && !legacyTomlOnly) {
+                            JSONObject oldAdv = nodeAdv(old);
+                            Iterator<String> ak = oldAdv.keys();
+                            while (ak.hasNext()) {
+                                String k = ak.next();
+                                adv.put(k, oldAdv.optString(k, ""));
+                            }
+                        }
+                        for (Map.Entry<String, EditText> e
+                                : advFields.entrySet()) {
+                            String av = e.getValue().getText()
+                                    .toString().trim();
+                            if (av.isEmpty()) adv.remove(e.getKey());
+                            else adv.put(e.getKey(), av);
+                        }
+                        // 伪装单选落盘: QUIC/TLS 写 look+look-name,
+                        // 关闭/obfs 清 look (look-name 保留 typed 值,
+                        // 切回 QUIC/TLS 不用重填, 核心无 look 时忽略)。
+                        // TOML 粘贴写了 look 时生成配置仍粘贴优先。
+                        if ("tsubasa".equals(type)) {
+                            if (disguise == 1 || disguise == 2) {
+                                adv.put("look",
+                                        disguise == 1 ? "quic" : "tls");
+                                String ln = nodeLookNameEdit.getText()
+                                        .toString().trim();
+                                if (ln.isEmpty())
+                                    adv.remove("look-name");
+                                else adv.put("look-name", ln);
+                            } else {
+                                adv.remove("look");
+                                String ln = nodeLookNameEdit.getText()
+                                        .toString().trim();
+                                if (!ln.isEmpty())
+                                    adv.put("look-name", ln);
+                            }
+                        }
+                        // 节点 paths 下拉 (隧道参数区): 每节点单独存。
+                        // TOML 粘贴写了 paths 时生成配置仍粘贴优先。
+                        if ("tsubasa".equals(type)) {
+                            adv.put("paths",
+                                    String.valueOf(pathsVal[0]));
+                        }
+                        // 整份官方配置也可粘: 身份键自动去掉, 粘贴
+                        // 优先覆盖常用/开关/默认, 同键最后一遍为准。
+                        String advTomlText = normalizeAdvToml(
+                                advTomlHolder[0].trim(),
+                                !adv.optString("look", "").trim().isEmpty()
+                                        && !"none".equals(adv.optString(
+                                                "look", "").trim()));
+                        if (!advTomlText.isEmpty())
+                            validateAdvToml(advTomlText, adv);
+                        // 常用/保留值先校验类型, 坏值保存时就报。
+                        advFormToToml(adv);
+                        n.put("adv", adv);
+                        n.put("advMode", advTomlText.isEmpty()
+                                ? "form" : "both");
+                        n.put("advToml", advTomlText);
+                        // look 与 obfs 不共用 (官方): look 开自动关 obfs。
+                        // 粘贴优先: 先认粘贴里的 look/look-name。
+                        String look = advTomlTopValue(advTomlText, "look");
+                        if (look.isEmpty())
+                            look = adv.optString("look", "").trim();
+                        if (!look.isEmpty() && !"none".equals(look)) {
+                            String lookName = advTomlTopValue(
+                                    advTomlText, "look-name");
+                            if (lookName.isEmpty()) lookName =
+                                    adv.optString("look-name", "").trim();
+                            if (lookName.isEmpty())
+                                throw new Exception(
+                                        "look 开时必须填 look-name");
+                            // 官方耦合: QUIC 只配 UDP 向传输, TLS 只配
+                            // TCP 向; 配错核心启动直接拒, 保存时就拦。
+                            String effTransport = advTomlTopValue(
+                                    advTomlText, "transport");
+                            if (effTransport.isEmpty())
+                                effTransport = TRANSPORTS[
+                                        nodeTransportSpinner
+                                                .getSelectedItemPosition()];
+                            if ("quic".equals(look)
+                                    && !("auto".equals(effTransport)
+                                            || "udp".equals(effTransport)
+                                            || "faketcp-auto".equals(
+                                                    effTransport)))
+                                throw new Exception("Chrome QUIC 伪装须传输策略 "
+                                        + "auto/udp/faketcp-auto, 当前 "
+                                        + effTransport);
+                            if ("tls".equals(look)
+                                    && !("tcp".equals(effTransport)
+                                            || "faketcp".equals(
+                                                    effTransport)))
+                                throw new Exception("TLS 伪装须传输策略 "
+                                        + "tcp/faketcp, 当前 "
+                                        + effTransport);
+                            if (!"quic".equals(look)
+                                    && !"tls".equals(look))
+                                throw new Exception("look 只支持 "
+                                        + "quic/tls, 当前 " + look);
+                            n.put("obfs", false);
+                        }
                         if (old != null && srv.equals(old.optString("server", ""))
                                 && old.has("delayMs")) {
                             n.put("delayMs", old.optLong("delayMs", -1));
@@ -2594,6 +3175,40 @@ public class MainActivity extends Activity {
                     c.disconnect();
                 }
                 JSONObject root = new JSONObject(sb.toString());
+                JSONObject neg = root.optJSONObject("streams");
+                if (neg != null) {
+                    boolean avail = neg.optBoolean("available", false);
+                    boolean dg = neg.optBoolean("datagrams", false);
+                    boolean peerOld = neg.optBoolean("peer_old", false);
+                    JSONObject selN = selNode();
+                    boolean wantTcp = selN == null || nodeStreams(selN);
+                    boolean wantUdp = selN != null && nodeStreamsUdp(selN);
+                    String line = "协商结果: streams="
+                            + (avail ? "已协商(rc3)"
+                                    : peerOld ? "旧版服务端 rc2~rc2.5, 已退包模式"
+                                            : "未协商(服务端未开或未握手)")
+                            + " datagram=" + (dg ? "已协商" : "未协商")
+                            + "; 生效: TCP 走"
+                            + (wantTcp && avail ? " streams" : " 包(FEC)")
+                            + ", UDP 走"
+                            + (wantUdp && dg ? " datagram" : " 包(FEC)");
+                    org.json.JSONArray sp = root.optJSONArray("server_ports");
+                    if (sp != null && sp.length() > 0) {
+                        StringBuilder pb = new StringBuilder("; 服务端端口 ");
+                        for (int i = 0; i < sp.length(); i++) {
+                            if (i > 0) pb.append(",");
+                            pb.append(sp.optInt(i));
+                        }
+                        pb.append(" 共").append(sp.length()).append("个");
+                        line += pb.toString();
+                    } else {
+                        line += "; 服务端端口 未报(单端口或未握手)";
+                    }
+                    if (!line.equals(lastNegotiationLog)) {
+                        lastNegotiationLog = line;
+                        LogBus.add(line);
+                    }
+                }
                 JSONObject stats = root.optJSONObject("stats");
                 if (stats == null) {
                     statusDiag("stats-missing",
@@ -3561,17 +4176,33 @@ public class MainActivity extends Activity {
                     + " (用户 SOCKS " + portNum + " 不变)");
         }
         if ("tsubasa".equals(type)) {
-            LogBus.add("隧道多路径 paths=4 (UDP 生效, TCP 回退时不生效;"
-                    + " control paths 数组长度可核对)");
+            // 粘贴优先: 日志 paths 显示实际生效值。
+            String logPaths = advTomlMode(n) ? advTomlTopValue(
+                    n.optString("advToml", ""), "paths") : "";
+            if (logPaths.isEmpty() && !advLegacyTomlOnly(n))
+                logPaths = advVal(n, "paths");
+            LogBus.add("隧道多路径 paths="
+                    + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
+                    + " (UDP 生效, TCP 回退时不生效;"
+                    + " control paths 数组长度可核对)"
+                    + advSummaryBits(n));
+            if (!nodeParams(n).optString("via", "").trim().isEmpty())
+                LogBus.add("警告: 链接 via 中继链参数 App 暂未生效"
+                        + " (只透传保留, 本次直连服务器)");
             LogBus.add(nodeCc(n)
                     ? "Copa 拥塞控制 cc 开 (实验功能, 服务端须同步 -cc)"
                     : "Copa 拥塞控制 cc 关");
-            LogBus.add(nodeStreams(n)
-                    ? "Streams 开: TCP 绕 FEC 走 streams 重传 (服务端须 -streams)"
-                    : "Streams 关: datagrams 包模式, TCP 包进 FEC 一起补偿 (服务端须 -gateway)");
+            LogBus.add("Streams 开关 (配置意图, 协商结果看 control): TCP="
+                    + (nodeStreams(n) ? "开" : "关")
+                    + " UDP(datagram)=" + (nodeStreamsUdp(n) ? "开" : "关")
+                    + "; 服务端未开/旧版 rc2~rc2.5 时自动退包模式不断连");
+            String logLook = nodeLook(n);
             LogBus.add("FEC target=" + fecTargetText() + " (残余丢包预算)"
-                    + (nodeObfs(n) ? ", obfs prefix=tls (伪装 TLS 记录头)"
-                            : ", obfs 关"));
+                    + (!logLook.isEmpty() && !"none".equals(logLook)
+                            ? ", look=" + logLook + " 伪装 (obfs 关, 不共用)"
+                            : nodeObfs(n)
+                                    ? ", obfs prefix=tls (伪装 TLS 记录头)"
+                                    : ", obfs 关"));
         }
         if (integrated || tunSwitch.isChecked()) {
             Intent vpn = VpnService.prepare(this);
@@ -3618,8 +4249,8 @@ i.putExtra("integrated", tsu);
         if ((requestCode == 10 || requestCode == 11 || requestCode == 12)
                 && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
-            importCore(data.getData(), requestCode == 10 ? "xray"
-                    : requestCode == 12 ? "gojni" : "yamabiko");
+            if (requestCode == 10) importCore(data.getData(), "xray");
+            else toast("隧道核心只用内置，不再导入");
             return;
         }
         if ((requestCode == 20 || requestCode == 21)
@@ -3835,13 +4466,8 @@ i.putExtra("integrated", tsu);
     // 核心都写 (认识该键并校验 Bearer); 过旧下载核心已被门控
     // 切走, 这里再兜底不写, 防不认识的键起不来, 日志明说。
     private String controlTokenLine() {
-        if (CoreCapability.shouldWriteControlToken(
-                coresDir(), gojniSelected())) {
-            return "control-token = \"" + ensureControlToken() + "\"\n";
-        }
-        LogBus.add("过旧下载核心: 配置不写 control-token, "
-                + "control 接口无鉴权 (门控应已切回内置, 请看日志)");
-        return "";
+        // 隧道核心只用内置，恒认识 control-token。
+        return "control-token = \"" + ensureControlToken() + "\"\n";
     }
 
     // yamabiko/集成核心共用配置。集成模式 (tsubasa 恒集成): 去掉
@@ -3850,6 +4476,220 @@ i.putExtra("integrated", tsu);
     // 轮询), 加 android.mode 规则映射、手动规则与智能 DNS 表路径,
     // tun-mtu=1380 与 TunService establish MTU 对齐。其余节点
     // 参数 (paths=4/fec/obfs/cc/transport) 两模式一致。
+    // 高级 TOML 全屏编辑页 (旧风格: 返回箭头+标题+保存胶囊)。
+    // 保存写回 holder 并刷新入口行; 取消不改。说明只留顶部两行。
+    private void showTomlEditor(String initial, String[] holder,
+            Runnable onSaved) {
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(8), dp(10), dp(16), dp(6));
+        topBar.setBackgroundColor(BG);
+        topBar.setElevation(dp(6));
+        Button backBtn = new Button(this);
+        backBtn.setText("←");
+        backBtn.setTextSize(22);
+        backBtn.setTextColor(TXT);
+        backBtn.setAllCaps(false);
+        backBtn.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
+        backBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        backBtn.setOnClickListener(v -> dlg.dismiss());
+        topBar.addView(backBtn);
+        TextView title = text("高级 TOML", 20, TXT, true);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(title);
+        Button saveBtn = new Button(this);
+        saveBtn.setText("保存");
+        saveBtn.setTextSize(16);
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setAllCaps(false);
+        saveBtn.setBackground(rippleBg(BTNBG, dp(999)));
+        saveBtn.setElevation(dp(3));
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(48)));
+        // 没改动隐藏保存: 只看当前配置不会误保存覆盖菜单选择。
+        saveBtn.setVisibility(View.GONE);
+        topBar.addView(saveBtn);
+        root.addView(topBar);
+        TextView note = text("粘贴优先: 保存后以这里为准, 覆盖节点表单填的。"
+                + "想恢复菜单选择, 点下方清空。", 12, SUB, false);
+        note.setPadding(dp(20), 0, dp(20), dp(6));
+        root.addView(note);
+        EditText edit = input(initial, "# 只写要改的, 例:\nmtu = 1400");
+        edit.setSingleLine(false);
+        edit.setGravity(Gravity.TOP);
+        edit.setTypeface(Typeface.MONOSPACE);
+        edit.setTextSize(13);
+        edit.setBackground(rounded(CARD, dp(20)));
+        edit.setPadding(dp(16), dp(14), dp(16), dp(14));
+        edit.setVerticalScrollBarEnabled(true);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        elp.leftMargin = dp(16);
+        elp.rightMargin = dp(16);
+        elp.bottomMargin = dp(10);
+        edit.setLayoutParams(elp);
+        root.addView(edit);
+        // 改了内容才显示保存, 改回去与初始相同再隐藏。
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s,
+                    int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s,
+                    int start, int before, int count) {
+                saveBtn.setVisibility(s.toString().equals(initial)
+                        ? View.GONE : View.VISIBLE);
+            }
+            @Override public void afterTextChanged(
+                    android.text.Editable s) {}
+        });
+        // 清空恢复菜单: 与保存按钮同高 48dp 同字号, 全宽旧风格。
+        Button clearBtn = new Button(this);
+        clearBtn.setText("清空，恢复菜单选择");
+        clearBtn.setTextSize(16);
+        clearBtn.setTextColor(TXT);
+        clearBtn.setAllCaps(false);
+        clearBtn.setBackground(rippleBg(CARD, dp(12)));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        clp.leftMargin = dp(16);
+        clp.rightMargin = dp(16);
+        clp.bottomMargin = dp(16);
+        clearBtn.setLayoutParams(clp);
+        root.addView(clearBtn);
+        dlg.setContentView(root);
+        Window dw = dlg.getWindow();
+        if (dw != null) {
+            dw.setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(BG));
+            dw.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+            dw.setWindowAnimations(android.R.style.Animation_Translucent);
+        }
+        saveBtn.setOnClickListener(v -> new AlertDialog.Builder(
+                this, dialogTheme())
+                .setTitle("保存高级 TOML")
+                .setMessage("保存后以 TOML 为准, 覆盖菜单/表单选择。"
+                        + "想恢复菜单选择, 可在 TOML 页清空。")
+                .setPositiveButton("保存", (d, w) -> {
+                    holder[0] = edit.getText().toString();
+                    if (onSaved != null) onSaved.run();
+                    toast("高级 TOML 已保存, 节点保存后生效");
+                    dlg.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show());
+        clearBtn.setOnClickListener(v -> new AlertDialog.Builder(
+                this, dialogTheme())
+                .setTitle("清空，恢复菜单选择")
+                .setMessage("清空高级 TOML 后, 保存节点即恢复"
+                        + "菜单/表单选择生效。")
+                .setPositiveButton("清空", (d, w) -> {
+                    edit.setText("");
+                    holder[0] = "";
+                    if (onSaved != null) onSaved.run();
+                    toast("已清空, 保存节点后恢复菜单选择");
+                    dlg.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show());
+        dlg.show();
+    }
+
+    // 生成配置 TOML 全文。forDisplay=true 时不写身份行
+    // (exits/password/control/control-token/socks/tun-addr/[android]),
+    // 供高级 TOML 全屏编辑器预填当前生效配置, 不露密码/token。
+    private String buildConfigToml(JSONObject node, String server,
+            String password, int port, int controlPort,
+            boolean integrated, String androidMode, boolean forDisplay)
+            throws Exception {
+        return (forDisplay ? "" : "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
+                + "password = \"" + tomlEscape(password) + "\"\n"
+                + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
+                + "tun-addr = \"10.9.0.2/24\"\n")
+                + (integrated && advVal(node, "tun-mtu").isEmpty()
+                        && !advTomlHasKey(node, "tun-mtu")
+                        ? "tun-mtu = 1380\n" : "")
+                // 粘贴优先: 粘贴里写了 transport 就用粘贴的 (advTomlTop
+                // 拼入), 表单行不重复写; 没写才用节点表单。
+                + (advTomlHasKey(node, "transport") ? ""
+                        : "transport = \"" + nodeTransport(node) + "\"\n")
+                // 多路径默认 4: paths=1 实测慢 (只有一条承载), 改回 4
+                // (顶层字段,
+                // configvalidate 允许 1..16)。auto/tcp 在 relay 层都映射
+                // udp 校验通过; TCP 回退/显式 tcp 时 paths 不生效无害。
+                + (advVal(node, "paths").isEmpty()
+                        && !advTomlHasKey(node, "paths")
+                        ? "paths = 4\n" : "")
+                + advLines(node, "")
+                + (forDisplay ? "" : "control = \"127.0.0.1:" + controlPort + "\"\n"
+                + controlTokenLine())
+                + (advVal(node, "tcp-insecure").isEmpty()
+                        && !advTomlHasKey(node, "tcp-insecure")
+                        ? "tcp-insecure = true\n" : "")
+                + (advVal(node, "tcp-sni").isEmpty()
+                        && !advTomlHasKey(node, "tcp-sni")
+                        ? sniLine(server) : "")
+                + advTomlTop(node)
+                // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
+                // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
+                // TLS 记录头, 服务端两种都能解、不需改服务端。
+                // 开关键粘贴优先: 粘贴里写了 enabled/tcp/udp 就用粘贴的
+                // (advTomlSections 拼入), 开关行不重复写防重复键。
+                + "\n[fec]\n"
+                + (advTomlHasKey(node, "fec.enabled") ? ""
+                        : "enabled = " + nodeFec(node) + "\n")
+                + (advVal(node, "fec.target").isEmpty()
+                        && !advTomlHasKey(node, "fec.target")
+                        ? "target = " + fecTargetText() + "\n" : "")
+                + advLines(node, "fec")
+                + "\n[obfs]\n"
+                + (advTomlHasKey(node, "obfs.enabled") ? ""
+                        : "enabled = " + nodeObfs(node) + "\n")
+                + (nodeObfs(node) && advVal(node, "obfs.prefix").isEmpty()
+                        && !advTomlHasKey(node, "obfs.prefix")
+                        ? "prefix = \"tls\"\n" : "")
+                + advLines(node, "obfs")
+                // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
+                + "\n[cc]\n"
+                + (advTomlHasKey(node, "cc.enabled") ? ""
+                        : "enabled = " + nodeCc(node) + "\n")
+                + (advVal(node, "cc.compete").isEmpty()
+                        && !advTomlHasKey(node, "cc.compete")
+                        ? "compete = false\n" : "")
+                + advLines(node, "cc")
+                + "\n[streams]\n"
+                + (advTomlHasKey(node, "streams.tcp") ? ""
+                        : "tcp = " + nodeStreams(node) + "\n")
+                + (advTomlHasKey(node, "streams.udp") ? ""
+                        : "udp = " + nodeStreamsUdp(node) + "\n")
+                // IPv6 三档映射: 允许=direct (绕隧道直连), 自动/
+                // 禁止=block (隧道内拒绝逼回 IPv4); 改档保留重启。
+                + (integrated
+                        ? "\n[route]\n"
+                                + (advVal(node, "route.ipv6").isEmpty()
+                        && !advTomlHasKey(node, "route.ipv6")
+                                        ? "ipv6 = \""
+                                                + (prefs.getInt("ipv6Mode", 0) == 2
+                                                        ? "direct" : "block")
+                                                + "\"\n"
+                                        : "")
+                                + advLines(node, "route")
+                        : advExtraSections(node).isEmpty()
+                                && advLines(node, "route").isEmpty() ? ""
+                                : "\n[route]\n" + advLines(node, "route"))
+                + advExtraSections(node)
+                + advTomlSections(node)
+                // conf 解析器不支持顶层点号键 (validName 无 '.'), 必须
+                // 写 [android] 段; 放最后避免后续根键被吞进该段。
+                + (integrated && !forDisplay ? androidSection(androidMode) : "");
+    }
+
     private void writeConfig(JSONObject node, String server, String password,
                              int port, int controlPort, String file,
                              boolean integrated)
@@ -3857,42 +4697,8 @@ i.putExtra("integrated", tsu);
         enforceGojniCapability("写配置前", false);
         int ruleMode = Math.min(2, Math.max(0, prefs.getInt("ruleMode", 0)));
         String androidMode = new String[]{"split", "global", "direct"}[ruleMode];
-        String cfg = "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
-                + "password = \"" + tomlEscape(password) + "\"\n"
-                + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
-                + "tun-addr = \"10.9.0.2/24\"\n"
-                + (integrated ? "tun-mtu = 1380\n" : "")
-                + "transport = \"" + nodeTransport(node) + "\"\n"
-                // 官方多路径: 4 条 socket/源端口各测丢包选优 (顶层字段,
-                // configvalidate 允许 1..16)。auto/tcp 在 relay 层都映射
-                // udp 校验通过; TCP 回退/显式 tcp 时 paths 不生效无害。
-                + "paths = 4\n"
-                + "control = \"127.0.0.1:" + controlPort + "\"\n"
-                + controlTokenLine()
-                + "tcp-insecure = true\n"
-                + sniLine(server)
-                // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
-                // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
-                // TLS 记录头, 服务端两种都能解、不需改服务端。
-                + "\n[fec]\nenabled = " + nodeFec(node)
-                + "\ntarget = " + fecTargetText() + "\n"
-                + "\n[obfs]\nenabled = " + nodeObfs(node)
-                + (nodeObfs(node) ? "\nprefix = \"tls\"\n" : "\n")
-                // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
-                + "\n[cc]\nenabled = " + nodeCc(node)
-                + "\ncompete = false\n"
-                + "\n[streams]\ntcp = " + nodeStreams(node) + "\n"
-                // IPv6 三档映射: 允许=direct (绕隧道直连), 自动/
-                // 禁止=block (隧道内拒绝逼回 IPv4); 改档保留重启。
-                + (integrated
-                        ? "\n[route]\nipv6 = \""
-                                + (prefs.getInt("ipv6Mode", 0) == 2
-                                        ? "direct" : "block")
-                                + "\"\n"
-                        : "")
-                // conf 解析器不支持顶层点号键 (validName 无 '.'), 必须
-                // 写 [android] 段; 放最后避免后续根键被吞进该段。
-                + (integrated ? androidSection(androidMode) : "");
+        String cfg = buildConfigToml(node, server, password, port,
+                controlPort, integrated, androidMode, false);
         writeFile(file, cfg);
     }
 
@@ -4171,29 +4977,608 @@ i.putExtra("integrated", tsu);
         return p == null ? new JSONObject() : p;
     }
 
+    // 段头行 -> 段名 (认 [fec] 与 [fec] # 尾注释, 官方示例写法);
+    // 不是段头返回 null。列表值行 dns = [...] 不算段头。
+    private static String tomlSectionName(String line) {
+        if (!line.startsWith("[")) return null;
+        int close = line.indexOf(']');
+        if (close < 0) return null;
+        String rest = line.substring(close + 1).trim();
+        if (!rest.isEmpty() && !rest.startsWith("#")) return null;
+        String name = line.substring(1, close).trim();
+        return name.isEmpty() || name.contains("=") ? null : name;
+    }
+
+    // 粘贴里的布尔键 (fec.enabled 等) 优先于节点开关; 没写返回 null。
+    private static Boolean advTomlBool(JSONObject n, String fullKey) {
+        if (!advTomlMode(n)) return null;
+        String section = "";
+        Boolean out = null;
+        for (String raw : normalizeAdvToml(
+                n.optString("advToml", ""), false).split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String secName = tomlSectionName(line);
+            if (secName != null) { section = secName; continue; }
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            String full = section.isEmpty()
+                    ? line.substring(0, eq).trim()
+                    : section + "." + line.substring(0, eq).trim();
+            if (!full.equals(fullKey)) continue;
+            String v = line.substring(eq + 1).trim();
+            int hash = v.indexOf(" #");
+            if (hash >= 0) v = v.substring(0, hash).trim();
+            if (v.equals("true")) out = Boolean.TRUE;
+            else if (v.equals("false")) out = Boolean.FALSE;
+        }
+        return out;
+    }
+
     // 隧道参数每节点独立; 旧节点无字段默认 FEC/混淆开、auto。
+    // 粘贴优先: 粘贴写了开关键以粘贴为准 (显示/日志/链接同口径)。
     private static boolean nodeFec(JSONObject n) {
+        Boolean b = advTomlBool(n, "fec.enabled");
+        if (b != null) return b;
         return n == null || n.optBoolean("fec", true);
     }
 
+    // look 与 obfs 不共用: look 开时 obfs 有效值恒关 (显示/配置/链接
+    // 都按有效值, 不出现两边都开)。
     private static boolean nodeObfs(JSONObject n) {
-        return n == null || n.optBoolean("obfs", true);
+        if (n == null) return true;
+        String look = nodeLook(n);
+        if (!look.isEmpty() && !"none".equals(look)) return false;
+        Boolean b = advTomlBool(n, "obfs.enabled");
+        if (b != null) return b;
+        return n.optBoolean("obfs", true);
+    }
+
+    // 节点 look 值: 粘贴优先, 其次常用参数; 旧 TOML-only
+    // 节点只认 TOML (其 adv 为过期表单值)。
+    private static String nodeLook(JSONObject n) {
+        if (n == null) return "";
+        String v = advTomlMode(n)
+                ? advTomlTopValue(n.optString("advToml", ""), "look") : "";
+        if (!v.isEmpty()) return v;
+        if (!advLegacyTomlOnly(n)) return advVal(n, "look");
+        return "";
+    }
+
+    // 节点 look-name 值: 同 nodeLook 口径 (粘贴优先, 旧 TOML-only
+    // 只认 TOML)。
+    private static String nodeLookName(JSONObject n) {
+        if (n == null) return "";
+        String v = advTomlMode(n)
+                ? advTomlTopValue(n.optString("advToml", ""),
+                        "look-name") : "";
+        if (!v.isEmpty()) return v;
+        if (!advLegacyTomlOnly(n)) return advVal(n, "look-name");
+        return "";
+    }
+
+    // 伪装单选下标: 0 关闭 1 QUIC 2 TLS 3 obfs (互斥)。
+    // 按实际生效值判 (粘贴优先): look 开优先于 obfs; 无 look 看
+    // obfs 有效值; 新建 (null) 默认 obfs 同旧版混淆默认开。
+    private static int nodeDisguise(JSONObject n) {
+        String look = nodeLook(n).trim().toLowerCase(Locale.ROOT);
+        if ("quic".equals(look)) return 1;
+        if ("tls".equals(look)) return 2;
+        if (!look.isEmpty() && !"none".equals(look)) return 1;
+        return nodeObfs(n) ? 3 : 0;
     }
 
     // Copa 拥塞控制 (cc): 官方实验功能默认关, 要服务端同步 -cc 两端都开。
     private static boolean nodeCc(JSONObject n) {
+        Boolean b = advTomlBool(n, "cc.enabled");
+        if (b != null) return b;
         return n != null && n.optBoolean("cc", false);
     }
 
     // Streams: 开=TCP 走 streams 绕 FEC (默认, 同官方); 关=datagrams
     // 包模式 TCP 包进 FEC。旧节点无字段默认开。
     private static boolean nodeStreams(JSONObject n) {
+        Boolean b = advTomlBool(n, "streams.tcp");
+        if (b != null) return b;
         return n == null || n.optBoolean("streams", true);
     }
 
+    // UDP datagram: 默认关 (同官方), UDP 留包模式进 FEC/HARQ;
+    // 开才写 streams.udp=true 走 datagram 只发一次。旧节点无字段默认关。
+    private static boolean nodeStreamsUdp(JSONObject n) {
+        Boolean b = advTomlBool(n, "streams.udp");
+        if (b != null) return b;
+        return n != null && n.optBoolean("streamsUdp", false);
+    }
+
+
+    // ---- 常用参数 + 高级 TOML 粘贴 (空=官方/App 默认不写) ----
+    // ADV_PARAMS 是配置生成/校验的官方键表 {键, 标签, 类型 s/b/i/f/l},
+    // 键与核心 knownKeys 一致; 界面只露常用 5 项 (isCommonAdvKey),
+    // 其余官方参数粘贴 TOML (几行或整份官方配置); 粘贴优先覆盖
+    // 常用/开关/默认, 身份键自动去掉以节点表单为准。
+    private static final String[][] ADV_PARAMS = {
+        {"mtu", "mtu 线上最大字节 (官方 1452)", "i"},
+        {"tun-mtu", "tun-mtu (App 默认 1380)", "i"},
+        {"max-rate", "max-rate 上行 streams 限速 如 30M (空=不限, 只限上行)", "s"},
+        {"window", "window 丢包窗口 auto (官方 auto)", "s"},
+        {"policy", "policy auto/padup/split (官方 auto)", "s"},
+        {"calibrate", "calibrate 校准 true/false (官方 true)", "b"},
+        {"pmtu", "pmtu true/false (官方 true)", "b"},
+        {"keepalive", "keepalive 如 15s (官方 15s)", "s"},
+        {"report", "report 报告间隔 如 1s (空=官方)", "s"},
+        {"hop", "端口跳跃时间 如 10m (空=关, 旧服务端慎开)", "s"},
+        {"autotune", "autotune 间隔 如 30s (空=官方)", "s"},
+        {"verbose", "verbose true/false (空=官方)", "b"},
+        {"metrics", "metrics 监听 如 127.0.0.1:9302 (空=关)", "s"},
+        {"look", "look quic/tls/none (空=无, 开则自动关 obfs, 须服务端 -look)", "s"},
+        {"look-name", "look-name 伪装域名 (look 开时必填)", "s"},
+        {"tcp-sni", "tcp-sni (空=按服务器)", "s"},
+        {"tcp-insecure", "tcp-insecure true/false (App 默认 true)", "b"},
+        {"reorder", "reorder 重排 true/false (官方 true)", "b"},
+        {"paths", "paths 多路径流数 (空=默认 4, 官方 1)", "i"},
+        {"dns", "dns 列表 逗号分隔 (空=官方 1.1.1.1,8.8.8.8)", "l"},
+        {"fec.gen", "fec.gen 代大小 (官方 16)", "i"},
+        {"fec.min", "fec.min 修复下限 (rc3 官方 0)", "i"},
+        {"fec.target", "fec.target 残余预算 (App 默认见设置)", "f"},
+        {"fec.harq", "fec.harq true/false (官方 true)", "b"},
+        {"cc.compete", "cc.compete true/false (官方 false)", "b"},
+        {"obfs.prefix", "obfs.prefix tls/none (App 默认 tls)", "s"},
+        {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
+        {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
+        {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},
+        {"route.ipv6", "route.ipv6 block/direct (空=按 App 设置)", "s"},
+        {"route.split", "route.split system/client (官方 system, 慎改) [安卓不生效-桌面参数]", "s"},
+        {"names.enabled", "names.enabled true/false (官方 true) [安卓不生效-桌面参数]", "b"},
+        {"names.auto", "names.auto true/false (官方 true) [安卓不生效-桌面参数]", "b"},
+        {"names.domestic", "names.domestic 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"names.probe", "names.probe 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"names.subnet", "names.subnet 如 101.80.0.0/24 [安卓不生效-桌面参数]", "s"},
+        {"names.remember", "names.remember true/false (官方 true) [安卓不生效-桌面参数]", "b"},
+        {"names.serve-stale", "names.serve-stale 如 1h [安卓不生效-桌面参数]", "s"},
+        {"apps.enabled", "apps.enabled true/false (官方 false) [安卓不生效-桌面参数]", "b"},
+        {"apps.smart-dns", "apps.smart-dns (官方 1.1.1.1) [安卓不生效-桌面参数]", "s"},
+        {"apps.direct", "apps.direct 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"apps.smart", "apps.smart 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"apps.proxy", "apps.proxy 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"gateway.enabled", "gateway.enabled true/false (空=关) [安卓不生效-桌面参数]", "b"},
+        {"gateway.lan", "gateway.lan 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"socks.allow", "socks.allow 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+        {"socks.no-key", "socks.no-key 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
+    };
+
+    private static JSONObject nodeAdv(JSONObject n) {
+        JSONObject a = n == null ? null : n.optJSONObject("adv");
+        return a == null ? new JSONObject() : a;
+    }
+
+    private static String advVal(JSONObject n, String key) {
+        return nodeAdv(n).optString(key, "").trim();
+    }
+
+    // 界面保留的常用参数; 其余官方参数走 TOML 粘贴。ADV_PARAMS 全表
+    // 仍是配置生成/校验的键表, 旧节点已存键照常生效不丢。
+    private static boolean isCommonAdvKey(String key) {
+        switch (key) {
+            case "paths":
+            case "max-rate":
+            case "hop":
+            case "look":
+            case "look-name":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // 旧版 advMode=toml: TOML-only, adv 不生效。新版保存写 both:
+    // 常用参数与 TOML 都生效。form: 只有常用/保留键。
+    private static boolean advLegacyTomlOnly(JSONObject n) {
+        return n != null && "toml".equals(n.optString("advMode", "form"))
+                && !n.optString("advToml", "").trim().isEmpty();
+    }
+
+    private static boolean advTomlMode(JSONObject n) {
+        if (n == null || n.optString("advToml", "").trim().isEmpty())
+            return false;
+        String mode = n.optString("advMode", "form");
+        return "toml".equals(mode) || "both".equals(mode);
+    }
+
+    // 一行里 [ ] 净增减 (忽略引号内与 # 注释后), 判多行列表续行。
+    private static int tomlBracketDelta(String line) {
+        int d = 0;
+        boolean inStr = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '"' && (i == 0 || line.charAt(i - 1) != '\\'))
+                inStr = !inStr;
+            else if (!inStr && c == '#') break;
+            else if (!inStr && c == '[') d++;
+            else if (!inStr && c == ']') d--;
+        }
+        return d;
+    }
+
+    // 身份/App 管理键: 整份官方配置粘贴时自动去掉, 以节点表单为准。
+    private static boolean isAdvIdentityKey(String section, String key) {
+        if (!section.isEmpty()) return false;
+        switch (key) {
+            case "password":
+            case "exits":
+            case "nodes":
+            case "active":
+            case "control":
+            case "control-token":
+            case "socks-listen":
+            case "server":
+            case "tun-addr":
+            case "tun":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isAdvAppSection(String section) {
+        return section.equals("android")
+                || section.equals("subscription")
+                || section.equals("socks-keys")
+                || section.equals("lanes");
+    }
+
+    // 粘贴归一化: 身份键与 App 段自动去掉 (整份官方配置可直接粘),
+    // 同键写多遍只留最后一遍, 其余原样保留 (含注释/多行列表)。
+    // forceObfsOff: look 开时把粘贴里 obfs.enabled 改 false (不共用);
+    // 粘贴自身带 look 时也自动如此。保存/导入/生成配置都走这里,
+    // 旧存量整份配置不重新保存也能生效。
+    private static String normalizeAdvToml(String toml,
+                                           boolean forceObfsOff) {
+        if (toml == null || toml.trim().isEmpty()) return "";
+        String look = "";
+        {
+            String sec = "";
+            int depth = 0;
+            for (String raw : toml.split("\n", -1)) {
+                String line = raw.trim();
+                if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                String secName = tomlSectionName(line);
+                if (secName != null) { sec = secName; continue; }
+                int eq = line.indexOf('=');
+                if (eq < 0) continue;
+                depth = Math.max(0, tomlBracketDelta(
+                        line.substring(eq + 1)));
+                if (sec.isEmpty()
+                        && line.substring(0, eq).trim().equals("look")) {
+                    String v = line.substring(eq + 1).trim();
+                    int hash = v.indexOf(" #");
+                    if (hash >= 0) v = v.substring(0, hash).trim();
+                    if (v.length() >= 2 && v.startsWith("\"")
+                            && v.endsWith("\""))
+                        v = v.substring(1, v.length() - 1);
+                    look = v.trim();
+                }
+            }
+        }
+        boolean obfsOff = forceObfsOff
+                || (!look.isEmpty() && !"none".equals(look));
+        // 先切条目: 段头/注释/空行各一条, 键值含多行列表续行一条。
+        List<String> entries = new ArrayList<>();
+        List<String> entryKeys = new ArrayList<>();
+        String section = "";
+        StringBuilder cur = null;
+        String curKey = null;
+        int depth = 0;
+        for (String raw : toml.split("\n", -1)) {
+            String line = raw.trim();
+            if (cur != null) {
+                cur.append(raw).append('\n');
+                depth += tomlBracketDelta(line);
+                if (depth <= 0) {
+                    if (!"\0drop".equals(curKey)) {
+                        entries.add(cur.toString());
+                        entryKeys.add(curKey);
+                    }
+                    cur = null;
+                    curKey = null;
+                    depth = 0;
+                }
+                continue;
+            }
+            if (line.isEmpty() || line.startsWith("#")) {
+                entries.add(raw + "\n");
+                entryKeys.add(null);
+                continue;
+            }
+            String secName = tomlSectionName(line);
+            if (secName != null) {
+                section = secName;
+                if (!isAdvAppSection(section)) {
+                    entries.add(raw + "\n");
+                    entryKeys.add(null);
+                }
+                continue;
+            }
+            int eq = line.indexOf('=');
+            if (eq < 0) {
+                // 格式坏行原样留, validateAdvToml 保存时报错指出。
+                entries.add(raw + "\n");
+                entryKeys.add(null);
+                continue;
+            }
+            String key = line.substring(0, eq).trim();
+            if (isAdvAppSection(section)
+                    || isAdvIdentityKey(section, key)) {
+                // 身份键整条去掉 (含多行列表续行)。
+                depth = Math.max(0, tomlBracketDelta(
+                        line.substring(eq + 1)));
+                if (depth > 0) {
+                    cur = new StringBuilder();
+                    curKey = "\0drop";
+                }
+                continue;
+            }
+            String full = section.isEmpty() ? key : section + "." + key;
+            String text = raw + "\n";
+            if (obfsOff && full.equals("obfs.enabled"))
+                text = "enabled = false\n";
+            depth = Math.max(0, tomlBracketDelta(
+                    line.substring(eq + 1)));
+            if (depth > 0) {
+                cur = new StringBuilder(text);
+                curKey = full;
+            } else {
+                entries.add(text);
+                entryKeys.add(full);
+            }
+        }
+        if (cur != null && !"\0drop".equals(curKey)) {
+            entries.add(cur.toString());
+            entryKeys.add(curKey);
+        }
+        // 同键只留最后一遍。
+        Set<String> seen = new HashSet<>();
+        StringBuilder sb = new StringBuilder();
+        List<String> keep = new ArrayList<>();
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            String k = entryKeys.get(i);
+            if (k != null && !seen.add(k)) continue;
+            keep.add(entries.get(i));
+        }
+        for (int i = keep.size() - 1; i >= 0; i--) sb.append(keep.get(i));
+        return sb.toString().trim();
+    }
+
+    // TOML 粘贴里某全键 (顶层键或 section.key) 是否已写 (归一化后)。
+    private static boolean advTomlHasKey(JSONObject n, String fullKey) {
+        if (!advTomlMode(n)) return false;
+        String section = "";
+        int depth = 0;
+        for (String raw : normalizeAdvToml(
+                n.optString("advToml", ""), false).split("\n")) {
+            String line = raw.trim();
+            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String secName = tomlSectionName(line);
+            if (secName != null) { section = secName; continue; }
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            depth = Math.max(0, tomlBracketDelta(
+                    line.substring(eq + 1)));
+            String key = line.substring(0, eq).trim();
+            String full = section.isEmpty() ? key : section + "." + key;
+            if (full.equals(fullKey)) return true;
+        }
+        return false;
+    }
+
+    // TOML 粘贴顶层键的值 (去引号), 无则空串; 同键最后一遍为准。
+    private static String advTomlTopValue(String toml, String key) {
+        if (toml == null) return "";
+        String out = "";
+        int depth = 0;
+        for (String raw : normalizeAdvToml(toml, false).split("\n")) {
+            String line = raw.trim();
+            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+            if (line.startsWith("[")) break;
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            depth = Math.max(0, tomlBracketDelta(
+                    line.substring(eq + 1)));
+            if (!line.substring(0, eq).trim().equals(key)) continue;
+            String v = line.substring(eq + 1).trim();
+            int hash = v.indexOf(" #");
+            if (hash >= 0) v = v.substring(0, hash).trim();
+            if (v.length() >= 2 && v.startsWith("\"")
+                    && v.endsWith("\""))
+                v = v.substring(1, v.length() - 1);
+            out = v.trim();
+        }
+        return out;
+    }
+
+    // 表单值 -> TOML 值文本; 非法抛错给保存/启动提示, 不写坏配置。
+    private static String advTomlValue(String type, String v) throws Exception {
+        v = v.trim();
+        switch (type) {
+            case "b":
+                if (!v.equals("true") && !v.equals("false"))
+                    throw new Exception("须填 true/false: " + v);
+                return v;
+            case "i":
+                return String.valueOf(Long.parseLong(v));
+            case "f":
+                return String.valueOf(Double.parseDouble(v));
+            case "l":
+            case "r": {
+                if (v.startsWith("[")) return v;
+                StringBuilder sb = new StringBuilder("[");
+                boolean first = true;
+                for (String it : v.split("r".equals(type) ? ";" : ",")) {
+                    it = it.trim();
+                    if (it.isEmpty()) continue;
+                    if (!first) sb.append(", ");
+                    first = false;
+                    sb.append('"').append(tomlEscape(it)).append('"');
+                }
+                return sb.append(']').toString();
+            }
+            default:
+                return '"' + tomlEscape(v) + '"';
+        }
+    }
+
+    // 某段的高级行 (section 为空=顶层); 旧 TOML-only 表单不生效。
+    // 粘贴优先: 粘贴里写了的键表单行跳过, 不重复不报错。
+    private static String advLines(JSONObject node, String section)
+            throws Exception {
+        if (advLegacyTomlOnly(node)) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String[] prm : ADV_PARAMS) {
+            String key = prm[0];
+            int dot = key.indexOf('.');
+            String sec = dot < 0 ? "" : key.substring(0, dot);
+            if (!sec.equals(section)) continue;
+            if (advTomlHasKey(node, key)) continue;
+            String v = advVal(node, key);
+            if (v.isEmpty()) continue;
+            String name = dot < 0 ? key : key.substring(dot + 1);
+            sb.append(name).append(" = ")
+                    .append(advTomlValue(prm[2], v)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    // 表单没有的段 (names/apps/gateway/socks) 整段生成。
+    private static String advExtraSections(JSONObject node) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (String sec : new String[]{"names", "apps", "gateway", "socks"}) {
+            String lines = advLines(node, sec);
+            if (!lines.isEmpty())
+                sb.append('\n').append('[').append(sec).append("]\n").append(lines);
+        }
+        return sb.toString();
+    }
+
+    // 表单 -> TOML 片段文本 (TOML 编辑模式预填, 与表单等价)。
+    private static String advFormToToml(JSONObject adv) throws Exception {
+        JSONObject fake = new JSONObject();
+        fake.put("adv", adv);
+        StringBuilder sb = new StringBuilder(
+                "# 高级 TOML 粘贴: 只写要改的几行, 或整份粘贴官方 yamabiko.toml 都行。\n"
+                        + "# 身份键(password/exits/control/tun-addr 等)自动去掉以节点表单为准, 其余全生效。\n"
+                        + "# 粘贴优先覆盖常用参数/开关/App 默认, 重复不报错, 同键最后一遍为准。\n"
+                        + "# route.rules/route.split/names.*/apps.*/gateway.*/socks.* 安卓不生效(桌面参数)。\n");
+        sb.append(advLines(fake, ""));
+        for (String sec : new String[]{"fec", "obfs", "cc", "route",
+                "names", "apps", "gateway", "socks"}) {
+            String lines = advLines(fake, sec);
+            if (!lines.isEmpty())
+                sb.append('\n').append('[').append(sec).append("]\n").append(lines);
+        }
+        return sb.toString();
+    }
+
+    // TOML 粘贴校验: 身份键/App 段已由 normalizeAdvToml 自动去掉,
+    // 与常用/开关重复不报错 (粘贴优先), 同键多遍最后一遍为准。
+    // 这里只拦格式坏行与明显坏值 (开关键非 true/false、transport
+    // 非官方值), 保存/导入时就报, 不等核心启动才失败。
+    // adv 参数保留兼容旧调用, 不再参与冲突判断。
+    private static void validateAdvToml(String toml) throws Exception {
+        validateAdvToml(toml, null);
+    }
+
+    private static void validateAdvToml(String toml, JSONObject adv)
+            throws Exception {
+        String section = "";
+        int depth = 0;
+        for (String raw : normalizeAdvToml(toml, false).split("\n")) {
+            String line = raw.trim();
+            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String secName = tomlSectionName(line);
+            if (secName != null) { section = secName; continue; }
+            int eq = line.indexOf('=');
+            if (eq < 0)
+                throw new Exception("高级 TOML 行格式不对: " + line);
+            String key = line.substring(0, eq).trim();
+            String full = section.isEmpty() ? key : section + "." + key;
+            String v = line.substring(eq + 1).trim();
+            depth = Math.max(0, tomlBracketDelta(v));
+            int hash = v.indexOf(" #");
+            if (hash >= 0) v = v.substring(0, hash).trim();
+            if (full.matches("(fec|cc|obfs)\\.enabled"
+                    + "|streams\\.(tcp|udp)")
+                    && !v.equals("true") && !v.equals("false"))
+                throw new Exception("高级 TOML " + full
+                        + " 须填 true/false: " + v);
+            if (full.equals("transport")) {
+                String tv = v;
+                if (tv.length() >= 2 && tv.startsWith("\"")
+                        && tv.endsWith("\""))
+                    tv = tv.substring(1, tv.length() - 1);
+                if (!tv.equals("udp") && !tv.equals("tcp")
+                        && !tv.equals("auto") && !tv.equals("faketcp")
+                        && !tv.equals("faketcp-auto"))
+                    throw new Exception("高级 TOML transport 不合法: "
+                            + tv + " (udp/tcp/auto/faketcp/faketcp-auto)");
+            }
+        }
+    }
+
+    // TOML 粘贴拆两半: 首个段头前的顶层键插到配置顶层区, 段部分
+    // 附在 [android] 前; 否则顶层键会被前面的段吞掉。拆前先归一化
+    // (去身份键/同键留最后一遍/look 开时 obfs.enabled 改 false),
+    // 旧存量整份配置不重新保存生成时也生效。顶层多行列表的续行
+    // 以 [ 开头也不误判段头 (按括号深度跳过)。
+    private static String[] advTomlSplit(JSONObject node) {
+        String raw = node == null ? "" : node.optString("advToml", "");
+        String look = advTomlTopValue(raw, "look");
+        if (look.isEmpty() && !advLegacyTomlOnly(node))
+            look = advVal(node, "look");
+        String toml = normalizeAdvToml(raw,
+                !look.isEmpty() && !"none".equals(look));
+        StringBuilder top = new StringBuilder(), sec = new StringBuilder();
+        boolean inSec = false;
+        int depth = 0;
+        for (String line : toml.split("\n", -1)) {
+            String t = line.trim();
+            if (!inSec && depth <= 0 && tomlSectionName(t) != null)
+                inSec = true;
+            if (!t.startsWith("#") && (depth > 0 || t.contains("=")))
+                depth = Math.max(0, depth + tomlBracketDelta(
+                        t.contains("=")
+                                ? t.substring(t.indexOf('=') + 1) : t));
+            (inSec ? sec : top).append(line).append('\n');
+        }
+        return new String[]{top.toString(), sec.toString()};
+    }
+
+    private static String advTomlTop(JSONObject node) {
+        return advTomlMode(node) ? advTomlSplit(node)[0] : "";
+    }
+
+    private static String advTomlSections(JSONObject node) {
+        if (!advTomlMode(node)) return "";
+        String sec = advTomlSplit(node)[1];
+        return sec.trim().isEmpty() ? "" : "\n" + sec;
+    }
+
+    // 传输方式: 粘贴优先 (整份配置里的 transport), 其次节点表单。
     private static String nodeTransport(JSONObject n) {
+        if (advTomlMode(n)) {
+            String tv = advTomlTopValue(
+                    n.optString("advToml", ""), "transport");
+            if ("udp".equals(tv) || "tcp".equals(tv)
+                    || "faketcp".equals(tv) || "faketcp-auto".equals(tv))
+                return tv;
+        }
         String t = n == null ? "auto" : n.optString("transport", "auto");
-        return "udp".equals(t) || "tcp".equals(t) ? t : "auto";
+        return "udp".equals(t) || "tcp".equals(t)
+                || "faketcp".equals(t) || "faketcp-auto".equals(t)
+                ? t : "auto";
     }
 
     private static int transportIndex(String t) {
@@ -4332,6 +5717,25 @@ i.putExtra("integrated", tsu);
     }
 
     // 节点摘要: VLESS · xhttp+reality · host:port; SS 显示加密方式。
+    // 节点摘要里的高级参数实际值 (链接导入后一眼能核对是否生效)。
+    private static String advSummaryBits(JSONObject n) {
+        StringBuilder sb = new StringBuilder();
+        for (String k : new String[]{"hop", "max-rate", "paths"}) {
+            // 粘贴优先: 摘要显示实际生效值。
+            String v = advTomlMode(n) ? advTomlTopValue(
+                    n.optString("advToml", ""), k) : "";
+            if (v.isEmpty() && !advLegacyTomlOnly(n)) v = advVal(n, k);
+            if (!v.isEmpty()) sb.append(" · ")
+                    .append("hop".equals(k) ? "端口跳跃时间" : k)
+                    .append("=").append(v);
+        }
+        if (!n.optString("advToml", "").trim().isEmpty())
+            sb.append(" · TOML");
+        if (!nodeParams(n).optString("via", "").trim().isEmpty())
+            sb.append(" · via中继(未生效)");
+        return sb.toString();
+    }
+
     private static String nodeSummary(JSONObject n) {
         String type = nodeType(n);
         StringBuilder sb = new StringBuilder(nodeTypeLabel(type));
@@ -4834,36 +6238,206 @@ i.putExtra("integrated", tsu);
             }
             case "tsubasa": {
                 // tsubasa://host:port?password=..&fec=1&obfs=1&transport=auto#备注
+                // 本 App 链接密码在 query, 官方链接密码在 userinfo。
+                // 两种格式都认: 官方 tsubasa://密码@host:port?obfs=tls
+                // &transport=tcp&sni=域名&look=quic&via=链密码#备注
+                // (subscribe.go ParseURI); 咱们自定义密码在 query。
+                // 有 userinfo 按官方语义: 缺 transport=udp、缺 obfs=关;
+                // 自定义缺省保持旧义: transport=auto、obfs 开。
+                String userinfo = "";
+                int atSign = rest.lastIndexOf('@');
+                boolean officialLink = atSign >= 0;
+                if (officialLink) {
+                    userinfo = urlDecode(rest.substring(0, atSign));
+                    rest = rest.substring(atSign + 1);
+                }
                 String[] hp = splitHostPort(rest);
+                try {
+                    int pn = Integer.parseInt(hp[1]);
+                    if (pn <= 0 || pn > 65535) throw new Exception();
+                } catch (Exception e) {
+                    throw new Exception("tsubasa 链接端口不对: " + hp[1]);
+                }
+                if (officialLink && remark.isEmpty())
+                    remark = rest; // 官方无备注默认 host:port
                 JSONObject p = parseQuery(query);
-                String password = p.optString("password", "");
+                String password = officialLink ? userinfo
+                        : p.optString("password", "");
                 boolean fec = !"0".equals(p.optString("fec", "1"))
                         && !"false".equalsIgnoreCase(p.optString("fec", "1"));
-                boolean obfs = !"0".equals(p.optString("obfs", "1"))
-                        && !"false".equalsIgnoreCase(p.optString("obfs", "1"));
+                String obfsParam = p.optString("obfs", "")
+                        .trim().toLowerCase();
+                boolean obfs;
+                String obfsPrefix = "";
+                switch (obfsParam) {
+                    case "": obfs = !officialLink; break;
+                    case "tls": obfs = true; obfsPrefix = "tls"; break;
+                    case "none": obfs = false; obfsPrefix = "none"; break;
+                    case "1": case "true": obfs = true; break;
+                    case "0": case "false": obfs = false; break;
+                    default: throw new Exception("tsubasa 链接 obfs 只认 "
+                            + "tls/none (自定义 1/0), 当前 " + obfsParam);
+                }
                 // cc 缺省关 (旧链接无此参数兼容)。
                 boolean cc = "1".equals(p.optString("cc", "0"))
                         || "true".equalsIgnoreCase(p.optString("cc", "0"));
                 boolean streams = !"0".equals(p.optString("streams", "1"))
                         && !"false".equalsIgnoreCase(p.optString("streams", "1"));
-                String transport = p.optString("transport", "auto")
-                        .toLowerCase();
-                if (!transport.equals("udp") && !transport.equals("tcp")) {
-                    transport = "auto";
+                // streams_udp 缺省关 (旧链接无此参数兼容)。
+                boolean streamsUdp = "1".equals(p.optString("streams_udp", "0"))
+                        || "true".equalsIgnoreCase(p.optString("streams_udp", "0"));
+                String transport = p.optString("transport", "")
+                        .trim().toLowerCase();
+                // x-transport 是咱们导出官方格式时保留 auto 的扩展参,
+                // 官方客户端忽略未知参, 咱们导入恢复 auto。
+                String xTransport = p.optString("x-transport", "")
+                        .trim().toLowerCase();
+                if (!xTransport.isEmpty()) transport = xTransport;
+                if (transport.isEmpty())
+                    transport = officialLink ? "udp" : "auto";
+                if (!transport.equals("udp") && !transport.equals("tcp")
+                        && !transport.equals("auto")
+                        && !transport.equals("faketcp")
+                        && !transport.equals("faketcp-auto")) {
+                    throw new Exception("tsubasa 链接 transport 不对: "
+                            + transport + " (官方 udp/tcp/faketcp/"
+                            + "faketcp-auto, 自定义另有 auto)");
                 }
+                if (!p.optString("via", "").isEmpty()
+                        && "tcp".equals(transport))
+                    throw new Exception("tsubasa 链接 via 中继不能配 "
+                            + "transport=tcp (官方规则)");
+                p.remove("x-transport");
                 p.remove("password");
                 p.remove("fec");
                 p.remove("obfs");
                 p.remove("cc");
                 p.remove("streams");
+                p.remove("streams_udp");
+                String advJson = p.optString("adv", "");
+                String advMode = p.optString("adv_mode", "form");
+                String advToml = p.optString("adv_toml", "");
                 p.remove("transport");
+                p.remove("adv");
+                p.remove("adv_mode");
+                p.remove("adv_toml");
                 JSONObject n = makeNode("tsubasa", remark, hp[0], hp[1],
                         password, p);
                 n.put("fec", fec);
                 n.put("obfs", obfs);
                 n.put("cc", cc);
                 n.put("streams", streams);
+                n.put("streamsUdp", streamsUdp);
                 n.put("transport", transport);
+                JSONObject advObj = new JSONObject();
+                if (!advJson.isEmpty()) {
+                    // 解析失败必须报错, 不能静默吞掉装没高级参数。
+                    try { advObj = new JSONObject(advJson); }
+                    catch (Exception e) {
+                        throw new Exception("链接 adv 高级参数解析失败: "
+                                + e.getMessage());
+                    }
+                }
+                // 顶层直写的高级参也认 (hop/max-rate/paths 等官方
+                // 配置键): 官方链接没这些参, 是咱们扩展写法, 与 adv
+                // JSON 等价, 顶层优先。via 留 params (未生效明示)。
+                {
+                    java.util.Set<String> advKnown = new HashSet<>();
+                    for (String[] prm : ADV_PARAMS) advKnown.add(prm[0]);
+                    java.util.List<String> pKeys = new ArrayList<>();
+                    Iterator<String> pk = p.keys();
+                    while (pk.hasNext()) pKeys.add(pk.next());
+                    for (String k : pKeys) {
+                        if (advKnown.contains(k) && !"look".equals(k)) {
+                            advObj.put(k, p.optString(k, ""));
+                            p.remove(k);
+                        }
+                    }
+                }
+                if (!obfsPrefix.isEmpty()
+                        && advObj.optString("obfs.prefix", "").isEmpty())
+                    advObj.put("obfs.prefix", obfsPrefix);
+                // 官方链接写法 look=quic&sni=域名 (与 adv 里的
+                // look/look-name 等价, 官方参数优先)。
+                String linkLook = p.optString("look", "").trim()
+                        .toLowerCase();
+                if (!linkLook.isEmpty() && !"quic".equals(linkLook)
+                        && !"tls".equals(linkLook)
+                        && !"none".equals(linkLook))
+                    throw new Exception("tsubasa 链接 look 只认 quic/tls, "
+                            + "当前 " + linkLook);
+                if (("quic".equals(linkLook) && ("tcp".equals(transport)
+                        || "faketcp".equals(transport)))
+                        || ("tls".equals(linkLook)
+                        && !"tcp".equals(transport)
+                        && !"faketcp".equals(transport)))
+                    throw new Exception("tsubasa 链接 look=" + linkLook
+                            + " 与 transport=" + transport
+                            + " 不配 (官方: quic 配 udp/faketcp-auto, "
+                            + "tls 配 tcp/faketcp)");
+                if (!linkLook.isEmpty() && !"none".equals(linkLook)
+                        && obfs)
+                    throw new Exception("tsubasa 链接 look 与 obfs 不能"
+                            + "同开 (官方规则)");
+                String linkSni = p.optString("sni", "").trim();
+                p.remove("look");
+                p.remove("sni");
+                if (!linkLook.isEmpty()) advObj.put("look", linkLook);
+                if (!linkSni.isEmpty()) {
+                    // 官方 sni: look 开时是 look-name, 否则是 tcp-sni。
+                    // 粘贴优先: 先认 adv_toml 里的 look。
+                    String effLook = advTomlTopValue(advToml, "look");
+                    if (effLook.isEmpty())
+                        effLook = advObj.optString("look", "").trim();
+                    if (!effLook.isEmpty() && !"none".equals(effLook))
+                        advObj.put("look-name", linkSni);
+                    else if (advObj.optString("tcp-sni", "").trim()
+                            .isEmpty())
+                        advObj.put("tcp-sni", linkSni);
+                }
+                // adv 校验: 未知键配置生成时会静默丢弃, 导入时就拦;
+                // 类型先转一遍 TOML 校验; look 缺 look-name 当场报。
+                // 旧 toml-only 链接 adv 不生效, 跳过不误报。
+                boolean advEffective = !("toml".equals(advMode)
+                        && !advToml.trim().isEmpty());
+                if (advEffective && advObj.length() > 0) {
+                    java.util.Set<String> known = new HashSet<>();
+                    for (String[] prm : ADV_PARAMS) known.add(prm[0]);
+                    Iterator<String> ak2 = advObj.keys();
+                    while (ak2.hasNext()) {
+                        String k = ak2.next();
+                        if (!known.contains(k))
+                            throw new Exception("链接 adv 含未知高级参数: "
+                                    + k + " (不会生效, 已拒绝导入)");
+                    }
+                    advFormToToml(advObj);
+                }
+                // 粘贴优先: look/look-name 先认 adv_toml, 其次 adv;
+                // look 缺 look-name 当场报 (含只有粘贴带 look 的链接)。
+                String lk = advTomlTopValue(advToml, "look");
+                if (lk.isEmpty() && advEffective)
+                    lk = advObj.optString("look", "").trim();
+                if (!lk.isEmpty() && !"none".equals(lk)) {
+                    String ln = advTomlTopValue(advToml, "look-name");
+                    if (ln.isEmpty() && advEffective)
+                        ln = advObj.optString("look-name", "").trim();
+                    if (ln.isEmpty())
+                        throw new Exception("链接 look 开但缺 "
+                                + "look-name/sni, 已拒绝导入");
+                }
+                if (advObj.length() > 0) n.put("adv", advObj);
+                // look 与 obfs 不共用: look 开则 obfs 关。
+                if (!lk.isEmpty() && !"none".equals(lk))
+                    n.put("obfs", false);
+                if (!advToml.isEmpty()) {
+                    // 整份官方配置也可: 身份键自动去掉, 与常用/开关
+                    // 重复不报错 (粘贴优先), 同键最后一遍为准。
+                    advToml = normalizeAdvToml(advToml,
+                            !lk.isEmpty() && !"none".equals(lk));
+                    validateAdvToml(advToml, advObj);
+                    n.put("advMode", advMode);
+                    n.put("advToml", advToml);
+                }
                 return n;
             }
             case "hysteria2":
@@ -4970,9 +6544,21 @@ i.putExtra("integrated", tsu);
                 if (decoded.contains("://")) trimmed = decoded;
             } catch (Exception ignored) {}
         }
+        // 终端/聊天复制长链接常被折行: 不以 scheme 开头的行是上一条
+        // 链接的续行, 拼回去; 链接内空白一律去掉 (分享链接已编码,
+        // 本就不含空白)。否则逐行解析全是无效碎片, 看着像全跳过。
+        List<String> joined = new ArrayList<>();
         for (String line : trimmed.split("\\n")) {
-            String l = line.trim();
+            String l = line.replaceAll("\\s+", "");
             if (l.isEmpty()) continue;
+            if (l.contains("://") || joined.isEmpty()) {
+                joined.add(l);
+            } else {
+                int last = joined.size() - 1;
+                joined.set(last, joined.get(last) + l);
+            }
+        }
+        for (String l : joined) {
             if (l.startsWith("http://") || l.startsWith("https://")) {
                 subUrls.add(l);
             } else {
@@ -4980,7 +6566,7 @@ i.putExtra("integrated", tsu);
             }
         }
         if (subUrls.isEmpty()) {
-            finishImport(lines, new ArrayList<>());
+            finishImport(lines, new ArrayList<>(), lines.size() == 1);
             return;
         }
         toast("拉取订阅中…(" + downloadRouteHint() + ")");
@@ -5011,44 +6597,109 @@ i.putExtra("integrated", tsu);
                     errors.add("订阅拉取失败: " + e.getMessage());
                 }
             }
-            runOnUiThread(() -> finishImport(all, errors));
+            runOnUiThread(() -> finishImport(all, errors, false));
           }
         }, "sub-import").start();
     }
 
-    private void finishImport(List<String> lines, List<String> preErrors) {
+    // manualSingle: 用户手动粘贴的单条链接, 导入后选中并生效;
+    // 订阅/批量导入不劫持选中 (最小必改口径)。同服务器+密码的
+    // 已有节点不再跳过: 用新链接覆盖更新 (高级参数 adv 以新链接
+    // 为准), 否则改了 look/hop 重新导入永远不生效。
+    private void finishImport(List<String> lines, List<String> preErrors,
+                              boolean manualSingle) {
         int ok = 0;
-        int dup = 0;
+        int updated = 0;
+        int importedIdx = -1;
+        boolean changedCurrent = false;
         List<String> errors = new ArrayList<>(preErrors);
-        Set<String> existing = new HashSet<>();
+        // 先清存量重复 (同节点两种格式各导入过一次留下的):
+        // 同 key 只留一个, 当前选中优先保留。
+        {
+            Map<String, Integer> seen = new HashMap<>();
+            for (int i = 0; i < nodes.length(); i++) {
+                JSONObject en = nodes.optJSONObject(i);
+                if (en == null) continue;
+                String k = nodeKey(en);
+                Integer prev = seen.get(k);
+                if (prev == null) {
+                    seen.put(k, i);
+                } else {
+                    int drop = (i == nodeSel) ? prev : i;
+                    int keep = (i == nodeSel) ? i : prev;
+                    nodes.remove(drop);
+                    if (drop < nodeSel) nodeSel--;
+                    if (keep > drop) keep--;
+                    seen.put(k, keep);
+                    i--;
+                }
+            }
+        }
+        Map<String, Integer> existing = new HashMap<>();
         for (int i = 0; i < nodes.length(); i++) {
             JSONObject n = nodes.optJSONObject(i);
-            if (n != null) existing.add(nodeKey(n));
+            if (n != null) existing.put(nodeKey(n), i);
         }
         for (String line : lines) {
             try {
                 JSONObject n = parseShareLink(line);
-                if (existing.contains(nodeKey(n))) { dup++; continue; }
-                existing.add(nodeKey(n));
+                Integer dupIdx = existing.get(nodeKey(n));
+                if (dupIdx != null) {
+                    JSONObject oldNode = nodes.optJSONObject(dupIdx);
+                    if (oldNode != null) {
+                        if (oldNode.has("delayMs")) {
+                            n.put("delayMs", oldNode.optLong("delayMs", -1));
+                            n.put("delayAt", oldNode.optLong("delayAt", 0));
+                        }
+                        // 用户改过的备注不被链接默认备注冲掉。
+                        String oldRemark = oldNode.optString("remark", "");
+                        String newRemark = n.optString("remark", "");
+                        if (!oldRemark.isEmpty()
+                                && (newRemark.isEmpty()
+                                        || "tsubasa".equals(newRemark)
+                                        || newRemark.equals(
+                                                hostOf(n.optString(
+                                                        "server", "")))))
+                            n.put("remark", oldRemark);
+                    }
+                    nodes.put(dupIdx.intValue(), n);
+                    importedIdx = dupIdx;
+                    if (dupIdx == nodeSel) changedCurrent = true;
+                    updated++;
+                    continue;
+                }
+                existing.put(nodeKey(n), nodes.length());
                 nodes.put(n);
+                importedIdx = nodes.length() - 1;
                 ok++;
             } catch (Exception e) {
                 errors.add(e.getMessage());
             }
         }
-        if (ok > 0) {
-            // 导入不劫持选中: 保持原选中节点, 不自动重启切过去;
-            // 仅下标越界 (原本无节点/选中失效) 时钳制到合法范围。
-            if (nodeSel < 0 || nodeSel >= nodes.length()) {
+        boolean selectedImported = false;
+        if (ok > 0 || updated > 0) {
+            if (manualSingle && importedIdx >= 0) {
+                selectedImported = nodeSel != importedIdx;
+                nodeSel = importedIdx;
+            } else if (nodeSel < 0 || nodeSel >= nodes.length()) {
                 nodeSel = Math.max(0, nodes.length() - 1);
             }
             saveNodes();
             rebuildNodeList();
             refreshHome();
+            // 更新的是当前节点或单链接切到新节点: 运行中自动重启
+            // 让高级参数真正生效, 不用手动关开。
+            if (changedCurrent || selectedImported)
+                scheduleAutoRestart("导入更新节点");
         }
         StringBuilder msg = new StringBuilder();
         msg.append("导入成功 ").append(ok).append(" 个");
-        if (dup > 0) msg.append(", 已存在跳过 ").append(dup).append(" 个");
+        if (updated > 0) msg.append(", 更新已有 ").append(updated)
+                .append(" 个 (高级参数已覆盖)");
+        if (manualSingle && importedIdx >= 0 && errors.isEmpty())
+            msg.append(", 已选中生效");
+        else if (ok > 0 && !manualSingle)
+            msg.append(", 未切换当前节点");
         if (!errors.isEmpty()) {
             msg.append(", 失败 ").append(errors.size()).append(" 个:\n");
             for (int i = 0; i < Math.min(6, errors.size()); i++) {
@@ -5070,8 +6721,23 @@ i.putExtra("integrated", tsu);
         LogBus.add("导入节点: " + msg.toString().replace("\n", " "));
     }
 
+    // 同一节点判定: 类型+服务器+密码。官方格式与自定义格式导入
+    // 同一节点必须覆盖更新不能变两个; 主机名大小写/尾点/IPv6
+    // 括号写法归一, 备注可重复不参与判定。
     private static String nodeKey(JSONObject n) {
-        return nodeType(n) + "|" + n.optString("server", "") + "|"
+        String server = n.optString("server", "").trim();
+        try {
+            String[] hp = splitHostPort(server);
+            String host = hp[0].trim().toLowerCase();
+            if (host.startsWith("[") && host.endsWith("]"))
+                host = host.substring(1, host.length() - 1);
+            if (host.endsWith(".")) host = host.substring(
+                    0, host.length() - 1);
+            server = host + ":" + Integer.parseInt(hp[1].trim());
+        } catch (Exception ignored) {
+            server = server.toLowerCase();
+        }
+        return nodeType(n) + "|" + server + "|"
                 + n.optString("password", "");
     }
 
@@ -5146,9 +6812,42 @@ i.putExtra("integrated", tsu);
                         .append("&obfs=").append(nodeObfs(n) ? "1" : "0")
                         .append("&cc=").append(nodeCc(n) ? "1" : "0")
                         .append("&streams=").append(nodeStreams(n) ? "1" : "0")
+                        .append("&streams_udp=")
+                        .append(nodeStreamsUdp(n) ? "1" : "0")
                         .append("&transport=").append(nodeTransport(n));
+                JSONObject advOut = new JSONObject(nodeAdv(n).toString());
+                // 粘贴优先: 导出 look/look-name 按实际生效值。
+                String outLook = advTomlMode(n) ? advTomlTopValue(
+                        n.optString("advToml", ""), "look") : "";
+                if (outLook.isEmpty())
+                    outLook = advOut.optString("look", "").trim();
+                String outLookName = advTomlMode(n) ? advTomlTopValue(
+                        n.optString("advToml", ""), "look-name") : "";
+                if (outLookName.isEmpty())
+                    outLookName = advOut.optString("look-name", "").trim();
+                advOut.remove("look");
+                advOut.remove("look-name");
+                if (!outLook.isEmpty() && !"none".equals(outLook)) {
+                    sb.append("&look=").append(urlEncode(outLook));
+                    // look 关时保留的 look-name 不导出: 导出成 sni
+                    // 会被导入端误认成 tcp-sni。
+                    if (!outLookName.isEmpty())
+                        sb.append("&sni=").append(urlEncode(outLookName));
+                }
+                if (advOut.length() > 0)
+                    sb.append("&adv=").append(urlEncode(advOut.toString()));
+                if (!n.optString("advToml", "").trim().isEmpty())
+                    sb.append("&adv_mode=")
+                            .append(urlEncode(n.optString("advMode", "form")))
+                            .append("&adv_toml=")
+                            // 导出前归一化: 身份键不进链接。
+                            .append(urlEncode(normalizeAdvToml(
+                                    n.optString("advToml", ""),
+                                    !outLook.isEmpty()
+                                            && !"none".equals(outLook))));
                 String extra = queryText(p, "password", "fec", "obfs",
-                        "cc", "streams", "transport");
+                        "cc", "streams", "streams_udp", "transport",
+                        "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
             }
@@ -5225,6 +6924,76 @@ i.putExtra("integrated", tsu);
         }
     }
 
+    // 官方格式导出: tsubasa://密码@host:port?transport=&obfs=tls
+    // &sni=&look=&via=#备注 (subscribe.go URI), 官方客户端可直接
+    // 导入。官方没有的自有参 (fec/cc/streams/auto/adv/adv_toml)
+    // 作扩展参附在后面, 官方忽略未知参, 咱们导入恢复不丢。
+    private static String nodeToOfficialLink(JSONObject n)
+            throws Exception {
+        if (!"tsubasa".equals(nodeType(n))) return nodeToShareLink(n);
+        String[] hp = splitHostPort(n.optString("server", ""));
+        String hostPort = hostPortText(hp[0], hp[1]);
+        String cred = n.optString("password", "");
+        String remark = n.optString("remark", "");
+        String frag = remark.isEmpty() ? "" : "#" + urlEncode(remark);
+        JSONObject params = nodeParams(n);
+        java.util.List<String> q = new ArrayList<>();
+        String transport = nodeTransport(n);
+        if (!"udp".equals(transport) && !"auto".equals(transport))
+            q.add("transport=" + urlEncode(transport));
+        String look = nodeLook(n).trim().toLowerCase();
+        boolean lookOn = !look.isEmpty() && !"none".equals(look);
+        JSONObject advOut = new JSONObject(nodeAdv(n).toString());
+        String tcpSni = advTomlMode(n) ? advTomlTopValue(
+                n.optString("advToml", ""), "tcp-sni") : "";
+        if (tcpSni.isEmpty())
+            tcpSni = advOut.optString("tcp-sni", "").trim();
+        if (lookOn) {
+            q.add("look=" + urlEncode(look));
+            String ln = nodeLookName(n).trim();
+            if (!ln.isEmpty()) q.add("sni=" + urlEncode(ln));
+        } else if (nodeObfs(n)) {
+            String prefix = advTomlMode(n) ? advTomlTopValue(
+                    n.optString("advToml", ""), "obfs.prefix") : "";
+            if (prefix.isEmpty())
+                prefix = advOut.optString("obfs.prefix", "").trim();
+            if (prefix.isEmpty()) prefix = "tls";
+            q.add("obfs=" + urlEncode(prefix.toLowerCase()));
+            if (!tcpSni.isEmpty()) q.add("sni=" + urlEncode(tcpSni));
+        } else if (!tcpSni.isEmpty()) {
+            q.add("sni=" + urlEncode(tcpSni));
+        }
+        String via = params.optString("via", "").trim();
+        if (!via.isEmpty()) q.add("via=" + urlEncode(via));
+        // 以下扩展参官方忽略, 咱们导入恢复。
+        if ("auto".equals(transport)) q.add("x-transport=auto");
+        if (!nodeFec(n)) q.add("fec=0");
+        if (nodeCc(n)) q.add("cc=1");
+        if (!nodeStreams(n)) q.add("streams=0");
+        if (nodeStreamsUdp(n)) q.add("streams_udp=1");
+        advOut.remove("look");
+        advOut.remove("look-name");
+        advOut.remove("obfs.prefix");
+        advOut.remove("tcp-sni");
+        if (advOut.length() > 0)
+            q.add("adv=" + urlEncode(advOut.toString()));
+        if (!n.optString("advToml", "").trim().isEmpty()) {
+            q.add("adv_mode=" + urlEncode(
+                    n.optString("advMode", "form")));
+            q.add("adv_toml=" + urlEncode(normalizeAdvToml(
+                    n.optString("advToml", ""), lookOn)));
+        }
+        String extra = queryText(params, "password", "fec", "obfs",
+                "cc", "streams", "streams_udp", "transport", "x-transport",
+                "adv", "adv_mode", "adv_toml", "look", "sni", "via");
+        if (!extra.isEmpty()) q.add(extra);
+        return "tsubasa://"
+                + (cred.isEmpty() ? "" : urlEncode(cred) + "@")
+                + hostPort
+                + (q.isEmpty() ? "" : "?" + String.join("&", q))
+                + frag;
+    }
+
     private void copyToClipboard(String label, String text) {
         ClipboardManager cm = (ClipboardManager)
                 getSystemService(Context.CLIPBOARD_SERVICE);
@@ -5233,10 +7002,12 @@ i.putExtra("integrated", tsu);
         }
     }
 
+    // 复制链接不弹窗选格式, 直接复制官方格式 (普通节点为其
+    // 标准链接); 自定义格式只在导出全部节点时可选。
     private void copyNodeLink(JSONObject n) {
         try {
-            copyToClipboard("tsuxray-node", nodeToShareLink(n));
-            toast("已复制节点链接: " + n.optString("remark", ""));
+            copyToClipboard("tsuxray-node", nodeToOfficialLink(n));
+            toast("已复制官方格式链接: " + n.optString("remark", ""));
         } catch (Exception e) {
             toast("导出失败: " + e.getMessage());
         }
@@ -5247,6 +7018,15 @@ i.putExtra("integrated", tsu);
             toast("暂无节点可导出");
             return;
         }
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("导出全部节点格式")
+                .setItems(new String[]{"官方格式 (官方客户端可导入)",
+                        "自定义格式 (咱们的旧格式)"},
+                        (d, w) -> doExportAllNodes(w == 0))
+                .show();
+    }
+
+    private void doExportAllNodes(boolean official) {
         StringBuilder sb = new StringBuilder();
         int ok = 0;
         int fail = 0;
@@ -5255,7 +7035,8 @@ i.putExtra("integrated", tsu);
             if (n == null) continue;
             try {
                 if (sb.length() > 0) sb.append('\n');
-                sb.append(nodeToShareLink(n));
+                sb.append(official ? nodeToOfficialLink(n)
+                        : nodeToShareLink(n));
                 ok++;
             } catch (Exception e) {
                 fail++;
@@ -5312,10 +7093,7 @@ i.putExtra("integrated", tsu);
     }
 
     // TUN 集成核心 (.so) 独立选版, 与 SOCKS 的 yamabikoSelected 互不带动。
-    private String gojniSelected() {
-        String v = prefs.getString("gojniSelected", "builtin");
-        return v == null || v.isEmpty() ? "builtin" : v;
-    }
+    private String gojniSelected() { return "builtin"; }
 
     // 下载核心能力门控: 选中的下载核心不具备新能力 (缺
     // dl_expected/control-token, 见 CoreCapability) 就强制切回
@@ -5325,27 +7103,18 @@ i.putExtra("integrated", tsu);
     // 返回门控后的有效选中。已是 builtin/具备能力时无副作用,
     // 各生效点 (启动/连接前/写配置前/列表/设置刷新) 可反复调。
     private String enforceGojniCapability(String where, boolean notify) {
-        String sel = gojniSelected();
-        String eff = CoreCapability.effectiveSelection(coresDir(), sel);
-        // 旧下载核心入口文件直接删除 (含未选中的), 不再保留
-        // 标失效; 具备双标记的新下载核心不受影响。
-        java.util.List<String> deleted =
-                CoreCapability.deleteOutdated(coresDir());
-        for (String name : deleted) {
-            prefs.edit().remove("gojniHash-" + name).apply();
+        String sel = prefs.getString("gojniSelected", "builtin");
+        if (sel != null && !"builtin".equals(sel)) {
+            prefs.edit().putString("gojniSelected", "builtin").commit();
+            LogBus.add("隧道核心只用内置，忽略已下载核心选择 " + sel
+                    + " [" + where + "]");
+            if (notify) toast("隧道核心只用内置");
         }
-        if (eff.equals(sel)) return sel;
-        prefs.edit().putString("gojniSelected", "builtin").commit();
-        LogBus.add("已自动切换至内置核心 [" + where + "]");
-        if (notify) toast("已自动切换至内置核心");
         return "builtin";
     }
 
     // 某已下载 gojni 核心是否具备新能力 (列表标注用)。
-    private boolean gojniCapable(String name) {
-        return CoreCapability.hasNewCapability(
-                new File(coresDir(), "gojni-" + name));
-    }
+    private boolean gojniCapable(String name) { return false; }
 
     private static String coreKindLabel(String kind) {
         if ("xray".equals(kind)) return "Xray";
@@ -5357,16 +7126,7 @@ i.putExtra("integrated", tsu);
         if (versionView == null || settingsEditing()) return;
         enforceGojniCapability("设置页刷新", false);
         String xs = xraySelected();
-        String gs = gojniSelected();
-        String tunLine;
-        if ("builtin".equals(gs)) {
-            tunLine = "TUN 集成核心 内置 (" + VER_TSUBASA + ")";
-        } else if (gs.startsWith("android-")) {
-            tunLine = "TUN 集成核心 " + gs
-                    + " (bigcow666/yamabiko 下载版)";
-        } else {
-            tunLine = "TUN 集成核心 " + gs + " (自定义/导入版)";
-        }
+        String tunLine = "TUN 集成核心 内置 (" + VER_TSUBASA + ")";
         String xrayLine;
         if ("builtin".equals(xs)) {
             xrayLine = "Xray " + VER_XRAY_BUILTIN + " (内置)";
@@ -5379,14 +7139,7 @@ i.putExtra("integrated", tsu);
                 + tunLine + "\n"
                 + xrayLine + "\n" + VER_HEV);
         if (yamaEntrySub != null) {
-            String unusedG = latestUnusedCore("gojni", gs);
-            String sub = "TUN 当前 " + ("builtin".equals(gs) ? "内置" : gs);
-            if (unusedG != null) {
-                sub += " · 已下载 TUN " + unusedG + " 未切换";
-            } else {
-                sub += " · 切换/更新";
-            }
-            yamaEntrySub.setText(sub);
+            yamaEntrySub.setText("内置 " + VER_TSUBASA + " · 只用内置");
         }
         if (xrayEntrySub != null) {
             xrayEntrySub.setText(coreEntrySub(
@@ -5408,12 +7161,6 @@ i.putExtra("integrated", tsu);
         long bestAt = -1;
         for (String name : localCoreNames(kind)) {
             if (name.equals(selected)) continue;
-            // 过旧 gojni 已失效, 设置页不推它"已下载未切换"。
-            if ("gojni".equals(kind)
-                    && CoreCapability.isDownloadedOutdated(
-                            coresDir(), name)) {
-                continue;
-            }
             if ("xray".equals(kind) && name.equals(VER_XRAY_BUILTIN)) continue;
             long at = new File(coresDir(), kind + "-" + name).lastModified();
             if (at > bestAt) { bestAt = at; best = name; }
@@ -5679,17 +7426,11 @@ i.putExtra("integrated", tsu);
         new Thread(() -> {
           try (UpdateSession sess = acquireUpdateSocks()) {
             AppRelease app = fetchAppRelease(sess.port);
-            String yamabiko = latestTag("AFK-in-RL/yamabiko", sess.port);
-            String androidCore = latestTag("bigcow666/yamabiko", sess.port);
-            String tsubasa = latestTag("AFK-in-RL/tsubasa", sess.port);
             String xray = latestTag("XTLS/Xray-core", sess.port);
             String hev = latestTag("heiher/hev-socks5-tunnel", sess.port);
             String xrayNote = (xray.startsWith("查询失败")
                     || xray.equals("无 release")) ? ""
                     : (xray.equals(VER_XRAY_BUILTIN) ? ", 已最新" : ", 可在 Xray 核心页下载 (自动切换)");
-            String androidNote = (androidCore.startsWith("查询失败")
-                    || androidCore.equals("无 release")) ? ""
-                    : ", 在隧道核心页下载 SOCKS/TUN 集成核心 (各自独立选版, 自动切换)";
             String appLine;
             int cmp = app == null ? 0
                     : compareVersion(app.tag, currentVersionName());
@@ -5706,9 +7447,7 @@ i.putExtra("integrated", tsu);
                         + app.tag + " (已最新)";
             }
             String msg = appLine
-                    + "\n上游最新: yamabiko " + yamabiko + " / tsubasa " + tsubasa
-                    + "\n安卓隧道核心 (bigcow666/yamabiko) " + androidCore
-                    + androidNote
+                    + "\n隧道核心 内置 " + VER_TSUBASA + " (只用内置，随 App 更新)"
                     + "\nXray " + xray + " (内置 " + VER_XRAY_BUILTIN
                     + xrayNote + ")"
                     + "\nhev " + hev + " (JNI 库, 随 App 更新)";
@@ -5918,35 +7657,11 @@ i.putExtra("integrated", tsu);
     private View buildYamabikoCorePage() {
         TextView[] status = new TextView[1];
         LinearLayout[] list = new LinearLayout[1];
-        View page = corePageShell("隧道核心 (yamabiko)", status, list);
+        View page = corePageShell("隧道核心", status, list);
         yamaCoreStatus = status[0];
         yamaCoreList = list[0];
-        LinearLayout outer = (LinearLayout) page;
-        Button refresh = smallButton("拉取 GitHub 版本列表 (bigcow666/yamabiko)");
-        refresh.setOnClickListener(v -> fetchYamabikoReleases());
-        outer.addView(refresh, 2);
-        TextView note = text("默认源: bigcow666/yamabiko releases 自动编译的 TUN 集成核心"
-                + " (yamabiko-tun-arm64.so)。下载/导入的必须是 arm64 ET_DYN 共享库。",
-                12, SUB, false);
-        note.setPadding(0, 0, 0, dp(8));
-        outer.addView(note, 3);
-        gojniCustomUrl = input(prefs.getString("customGojniUrl", ""),
-                "TUN 集成自定义 URL (.so 或 zip)");
-        outer.addView(gojniCustomUrl);
-        Button dlGojni = smallButton("按自定义 URL 下载 TUN 集成并使用");
-        dlGojni.setOnClickListener(v -> {
-            String url = gojniCustomUrl.getText().toString().trim();
-            if (url.isEmpty()) { toast("先填 URL"); return; }
-            confirmHttpCustomUrl(url, () -> {
-                prefs.edit().putString("customGojniUrl", url).apply();
-                downloadCore(url, "gojni", nameFromUrl(url, "custom"),
-                        true, false, yamaCoreStatus);
-            });
-        });
-        outer.addView(dlGojni);
-        Button importGojni = smallButton("从本地文件导入 TUN 集成核心 (.so)");
-        importGojni.setOnClickListener(v -> pickCoreFile(12));
-        outer.addView(importGojni);
+        status[0].setText("隧道核心只用内置 (" + VER_TSUBASA
+                + ")，随 App 更新；已下载核心文件会被忽略。");
         return page;
     }
 
@@ -6060,64 +7775,8 @@ i.putExtra("integrated", tsu);
     private void rebuildYamabikoCoreList() {
         if (yamaCoreList == null) return;
         yamaCoreList.removeAllViews();
-        coreSectionHeader(yamaCoreList,
-                "TUN 集成核心 (.so)");
-        // 进列表先门控: 残留过旧选中切回内置, 内置行正确标当前。
-        enforceGojniCapability("核心列表", false);
-        String gsel = gojniSelected();
-        coreRow(yamaCoreList, "内置 (" + VER_TSUBASA + ")",
-                "builtin".equals(gsel) ? "当前使用" : "内置",
-                "builtin".equals(gsel),
-                () -> selectCore("gojni", "builtin"), null);
-        Set<String> gshown = new HashSet<>();
-        for (String[] rel : gojniReleases) {
-            String tag = rel[0];
-            // 已知旧 release 不显示不可选不进连接。
-            if (CoreCapability.isKnownOldReleaseTag(tag)) continue;
-            gshown.add(tag);
-            boolean downloaded = new File(coresDir(),
-                    "gojni-" + tag).exists();
-            boolean current = tag.equals(gsel);
-            // 已下载的才判定新旧 (过旧已被 enforce 删除);
-            // 未下载且非已知旧版的下载后经 selectCore 验双标记,
-            // 不合格删文件不进连接。
-            boolean capable = !downloaded || gojniCapable(tag);
-            coreRow(yamaCoreList, tag,
-                    CoreCapability.gojniRowState(
-                            current, downloaded, capable),
-                    current && capable,
-                    () -> {
-                        if (new File(coresDir(), "gojni-" + tag).exists()) {
-                            selectCore("gojni", tag);
-                        } else {
-                            downloadCore(rel[1], "gojni", tag, true, true,
-                                    yamaCoreStatus,
-                                    rel.length > 2 ? rel[2] : null);
-                        }
-                    },
-                    downloaded ? () -> confirmDeleteCore("gojni", tag)
-                            : null);
-        }
-        for (String name : localCoreNames("gojni")) {
-            if (gshown.contains(name)) continue;
-            boolean current = name.equals(gsel);
-            boolean capable = gojniCapable(name);
-            coreRow(yamaCoreList, name,
-                    CoreCapability.gojniRowState(
-                            current, true, capable),
-                    current && capable,
-                    () -> selectCore("gojni", name),
-                    () -> confirmDeleteCore("gojni", name));
-        }
-        if (gojniReleases.isEmpty()) {
-            TextView hint = text(yamaReleasesFetched
-                    ? "已拉取的 release 里没有 yamabiko-tun-arm64.so 资产"
-                            + " (旧 release 无此资产), TUN 集成只能用内置/本地导入"
-                    : "点上方按钮拉取版本列表后, 这里会出现可下载的 "
-                            + "yamabiko-tun-arm64.so (" + downloadRouteHint() + ")",
-                    12, SUB, false);
-            yamaCoreList.addView(hint);
-        }
+        coreRow(yamaCoreList, "内置 (" + VER_TSUBASA + ")", "当前使用",
+                true, () -> toast("隧道核心只用内置"), null);
     }
 
     // 当前活动模式是否真在用该核心: 集成只用 gojni, 普通只用
@@ -6135,21 +7794,11 @@ i.putExtra("integrated", tsu);
     // 下载/导入后自动选也走这里, 调用方
     // 按返回值改状态文案, 不许报"已切换使用"假成功。
     private boolean selectCore(String kind, String name) {
-        if ("gojni".equals(kind) && !"builtin".equals(name)
-                && !gojniCapable(name)) {
-            String prev = gojniSelected();
+        if ("gojni".equals(kind) && !"builtin".equals(name)) {
             prefs.edit().putString("gojniSelected", "builtin").commit();
-            CoreCapability.deleteOutdated(coresDir());
-            prefs.edit().remove("gojniHash-" + name).apply();
-            LogBus.add("已自动切换至内置核心");
-            toast("已自动切换至内置核心");
+            LogBus.add("隧道核心只用内置，忽略选择 " + name);
+            toast("隧道核心只用内置");
             refreshVersions();
-            rebuildYamabikoCoreList();
-            // 原先在用的不是内置 (含正用这个过旧核心) 时, 切回
-            // 内置是真变更, 运行中集成模式要重启才生效。
-            if (!"builtin".equals(prev) && coreUsedInCurrentMode(kind)) {
-                scheduleAutoRestart("过旧核心失效, 切回内置");
-            }
             return false;
         }
         boolean changed = !name.equals(
@@ -6249,89 +7898,7 @@ i.putExtra("integrated", tsu);
         }, "xray-releases").start();
     }
 
-    private void fetchYamabikoReleases() {
-        final int gen = ++yamaFetchGen;
-        yamaFetching = true;
-        yamaCoreStatus.setText("拉取版本列表中…(" + downloadRouteHint() + ")");
-        LogBus.add("拉取隧道核心版本列表 (bigcow666/yamabiko)…");
-        new Thread(() -> {
-            try (UpdateSession sess = acquireUpdateSocks()) {
-                // per_page=10 够用且响应小; _ts 穿透镜像/API 缓存,
-                // 防拉到旧 release 列表。
-                JSONArray arr = new JSONArray(httpGet(
-                        "https://api.github.com/repos/bigcow666/yamabiko"
-                                + "/releases?per_page=10&_ts="
-                                + System.currentTimeMillis(),
-                        route -> runOnUiThread(() -> {
-                            if (gen == yamaFetchGen) {
-                                yamaCoreStatus.setText("拉取版本列表中…(线路 "
-                                        + route + ")");
-                            }
-                        }), sess.port));
-                List<String[]> rels = new ArrayList<>();
-                List<String[]> gojniRels = new ArrayList<>();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject o = arr.optJSONObject(i);
-                    if (o == null) continue;
-                    String tag = o.optString("tag_name", "");
-                    if (tag.isEmpty()) continue;
-                    // 同一 release 两个资产分开收集: SOCKS 二进制与
-                    // TUN 集成 .so, 各带 GitHub API 的 digest (可能为空)。
-                    String url = null, digest = "";
-                    String tunUrl = null, tunDigest = "";
-                    JSONArray assets = o.optJSONArray("assets");
-                    if (assets != null) {
-                        for (int j = 0; j < assets.length(); j++) {
-                            JSONObject a = assets.optJSONObject(j);
-                            if (a == null) continue;
-                            String an = a.optString("name", "");
-                            if ("yamabiko-tun-arm64.so".equals(an)) {
-                                tunUrl = a.optString("browser_download_url", "");
-                                tunDigest = a.optString("digest", "");
-                            }
-                        }
-                    }
-                    if (url != null && !url.isEmpty()) {
-                        rels.add(new String[]{tag, url, digest});
-                    }
-                    if (tunUrl != null && !tunUrl.isEmpty()
-                            && !CoreCapability.isKnownOldReleaseTag(tag)) {
-                        // 已知旧版 (双标记能力前) 不进列表,
-                        // 不可选不可连; 更新的下载后仍验双标记。
-                        gojniRels.add(new String[]{tag, tunUrl, tunDigest});
-                    }
-                }
-                if (rels.isEmpty() && gojniRels.isEmpty()) throw new Exception(
-                        "暂无安卓核心 release, 先在 GitHub 启用 Actions 跑一次");
-                LogBus.add("隧道核心版本列表拉取成功: TUN 集成 "
-                        + gojniRels.size() + " 个"
-                        + (gojniRels.isEmpty() ? ""
-                                : ", 最新 " + gojniRels.get(0)[0]));
-                runOnUiThread(() -> {
-                    if (gen != yamaFetchGen) return; // 旧线程结果作废
-                    yamaFetching = false;
-                    yamaReleases.clear();
-                    yamaReleases.addAll(rels);
-                    gojniReleases.clear();
-                    gojniReleases.addAll(gojniRels);
-                    yamaReleasesFetched = true;
-                    yamaCoreStatus.setText("TUN 集成共 " + gojniRels.size()
-                            + " 个, 点未下载的下载并自动切换, 点已下载的切换, 长按删除");
-                    rebuildYamabikoCoreList();
-                });
-            } catch (Throwable e) {
-                LogBus.add("隧道核心版本列表拉取失败: " + errText(e));
-                runOnUiThread(() -> {
-                    if (gen != yamaFetchGen) return;
-                    yamaFetching = false;
-                    yamaCoreStatus.setText("拉取失败: " + e.getMessage()
-                            + " (点上方按钮重试)");
-                });
-            }
-        }, "yamabiko-releases").start();
-    }
-
-    // ---------- core download / import ----------
+    // ---------- core download / import (只剩 Xray) ----------
 
     private void pickCoreFile(int requestCode) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -6345,6 +7912,7 @@ i.putExtra("integrated", tsu);
     }
 
     private void importCore(Uri uri, String kind) {
+        if (!"xray".equals(kind)) { toast("隧道核心只用内置，不再导入"); return; }
         TextView status = "xray".equals(kind) ? xrayCoreStatus : yamaCoreStatus;
         String display = "imported";
         try (Cursor c = getContentResolver().query(uri,
@@ -6462,6 +8030,7 @@ i.putExtra("integrated", tsu);
     private void downloadCore(String url, String kind, String name,
                               boolean selectAfter, boolean fixedName,
                               TextView status, String expectedDigest) {
+        if (!"xray".equals(kind)) { toast("隧道核心只用内置，不再下载"); return; }
         final String destName = fixedName ? name : uniqueCoreName(kind, name);
         final boolean hasDigest = expectedDigest != null
                 && !expectedDigest.trim().isEmpty();
@@ -6912,16 +8481,29 @@ i.putExtra("integrated", tsu);
         sw.setText(label);
         sw.setChecked(checked);
         sw.setTextColor(TXT);
-        sw.setThumbTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-        sw.setTrackTintList(android.content.res.ColorStateList.valueOf(
-                SWITCHOFF));
-        sw.setPadding(0, dp(6), 0, dp(6));
+        // 整行全宽可点: 短标签 (如 UDP datagram) 以前宽度只包文字,
+        // 右侧空白点不到开关, 看着像没反应。
+        sw.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        sw.setMinHeight(dp(48));
+        sw.setClickable(true);
+        sw.setFocusable(true);
+        // 开/关状态色分明: 开轨道 accent, 关轨道灰; 以前两态同色
+        // 只靠滑块位置, 点了也看不出变没变。
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setTrackTintList(new android.content.res.ColorStateList(
+                states, new int[]{ACCENT, SWITCHOFF}));
+        sw.setThumbTintList(new android.content.res.ColorStateList(
+                states, new int[]{Color.WHITE, SWITCHOFF}));
+        sw.setPadding(0, dp(8), 0, dp(8));
         parent.addView(sw);
         return sw;
     }
 
     private static class DarkSpinnerAdapter extends ArrayAdapter<String> {
         private final MainActivity act;
+        boolean rightValue; // 节点编辑页: 值右对齐带 ›
         DarkSpinnerAdapter(MainActivity act, String[] items) {
             super(act, android.R.layout.simple_spinner_dropdown_item, items);
             this.act = act;
@@ -6930,6 +8512,12 @@ i.putExtra("integrated", tsu);
         public View getView(int pos, View convert, ViewGroup parent) {
             TextView v = (TextView) super.getView(pos, convert, parent);
             v.setTextColor(TXT);
+            if (rightValue) {
+                v.setText(getItem(pos) + "  \u203a");
+                v.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                v.setTextSize(15);
+                v.setPadding(0, 0, 0, 0);
+            }
             return v;
         }
         @Override
@@ -6976,15 +8564,14 @@ i.putExtra("integrated", tsu);
         return vals != null && pos >= 0 && pos < vals.length ? vals[pos] : "";
     }
 
-    // 表单字段行: 标签+控件包一层, 整行显隐。
+    // 表单字段行: 节点编辑页行式 (标签左值右), 整行显隐。
     private LinearLayout fieldRow(LinearLayout parent, String labelText,
                                   View control) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.addView(label(labelText));
-        row.addView(control);
-        parent.addView(row);
-        return row;
+        if (control instanceof EditText)
+            styleEditInput((EditText) control);
+        else if (control instanceof Spinner)
+            styleEditSpinner((Spinner) control);
+        return editRow(parent, labelText, control);
     }
 
     // 设置页核心入口: 整行可点, 标题加粗左对齐+右侧箭头, 下一行小字状态。
@@ -7450,7 +9037,7 @@ i.putExtra("integrated", tsu);
     // nodes 结构: 须为 JSONArray, 每节点为对象; server 必填非空
     // 字符串, type 若有须为已知类型 (旧节点无 type 按 tsubasa),
     // password/remark 若有须字符串, params 若有须对象且值标量,
-    // fec/obfs/cc/streams 若有须布尔, transport 若有须 auto/udp/tcp,
+    // fec/obfs/cc/streams/streamsUdp 若有须布尔, transport 若有须 auto/udp/tcp,
     // delayMs/delayAt 若有须数字。返回节点数。
     private static int validateBackupNodes(String sv) throws Exception {
         JSONArray arr;
@@ -7504,7 +9091,7 @@ i.putExtra("integrated", tsu);
                     }
                 }
             }
-            for (String fk : new String[]{"fec", "obfs", "cc", "streams"}) {
+            for (String fk : new String[]{"fec", "obfs", "cc", "streams", "streamsUdp"}) {
                 if (n.has(fk) && !(n.opt(fk) instanceof Boolean)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 " + fk + " 不是布尔");
@@ -7516,6 +9103,16 @@ i.putExtra("integrated", tsu);
                         || indexOf(TRANSPORTS, (String) tr) < 0) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 transport 不合法");
+                }
+            }
+            if (n.has("adv") && !(n.opt("adv") instanceof JSONObject)) {
+                throw new Exception("备份损坏: 第 " + (i + 1)
+                        + " 个节点 adv 不是对象");
+            }
+            for (String fk : new String[]{"advMode", "advToml"}) {
+                if (n.has(fk) && !(n.opt(fk) instanceof String)) {
+                    throw new Exception("备份损坏: 第 " + (i + 1)
+                            + " 个节点 " + fk + " 不是字符串");
                 }
             }
             for (String fk : new String[]{"delayMs", "delayAt"}) {
