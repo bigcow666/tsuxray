@@ -1,10 +1,10 @@
 # TsuXray
 
-安卓 arm64 客户端：**yamabiko / tsubasa 隧道核心 + Xray 规则 + hev TUN**。
+安卓 arm64 客户端：**tsubasa 集成 TUN 核心 + Xray 普通节点**。
 
 tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补丢包、多路径、包长躲避，UDP 不通时切 TCP 伪装 TLS。它不是 VLESS/SS 那种代理协议，是传输层隧道，服务端跑 tsubasa-tun 网关模式，客户端连上去整机流量走隧道。
 
-流量路径：手机流量 → TUN（hev-socks5-tunnel）→ Xray 规则判断 → 直连 / 隧道出口。官方没有安卓端，这是第三方客户端，代码 AI 辅助，真机实测可用。
+流量路径：tsubasa 节点走集成核心 TUN 直喂（不经 Xray/hev）；普通节点（VLESS/VMess/Trojan/SS/SOCKS）走 Xray + hev TUN。官方没有安卓端，这是第三方客户端，代码 AI 辅助，真机实测可用。
 
 当前版本 0.1.9.7，内置隧道核心为上游 v1.0.0-rc.2.5。
 
@@ -20,19 +20,21 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 
 ## 功能
 
-- TUN 全局 / 纯 SOCKS 两种模式
-- 规则：国内直连（geosite:cn / geoip:cn / 私有网段直连，其余走代理）/ 全局代理 / 全局直连；分应用全部 / 白名单 / 绕过
+- 双模式：tsubasa 集成 TUN 直喂；普通节点 Xray + hev TUN，TUN 开关只管普通节点
+- 规则：国内 IP + 私有网段直连、其余走隧道，国外黑名单强制隧道，UDP443 拒绝逼 TCP；手动分流规则优先于三档与智能 DNS（智能 DNS 默认关）；分应用全部 / 白名单 / 绕过
 - 节点导入导出：tsubasa / VLESS / VMess / Trojan / Shadowsocks / SOCKS，粘贴、剪贴板、订阅批量导入，长按节点复制分享链接，菜单导出全部
 - tsubasa 链接格式：`tsubasa://服务器:端口?password=密码&fec=1&obfs=1&transport=auto&cc=0#备注`
 - 每隧道节点独立 FEC / 混淆 obfs / 传输方式（auto / udp / tcp）/ Copa 拥塞控制开关（默认关）
 - 多路径 paths=4：客户端 4 个源端口连服务端同一端口，主页显示各轨道状态、RTT、丢包
 - 主页显示速度、下行丢包、已补回、上行丢包、残余丢包、延迟，及隧道实际 UDP / TCP 回退状态
-- IPv6 三档（自动 / 禁止 / 允许）：自动档隧道节点把国外 IPv6 连接改写为 IPv4 经隧道拨号
-- 双核心管理：隧道核心与 Xray 核心分别列版本、下载并自动切换、长按删除、自定义 URL、本地导入；下载版起不来回退内置版
-- geodata 手动更新 + 15 天自动更新（自动失败一次停自动，改手动）
+- IPv6 隧道内拒绝逼回 IPv4
+- 集成核心可下载替换，校验失败回退内置版；所有更新（核心/App/geodata/订阅）走临时 SOCKS
+- 本地/WebDAV 备份恢复（设置→备份与恢复，含节点密码勿分享）
 - 保活：前台服务、核心异常自动重启、开机自启（默认关）
 - App 更新提示，跳浏览器下载 APK
 - 切节点并行预启动新栈，只杀 TUN 子进程重建，断流短
+- 手动开启自动清旧缓存防旧配置污染，节点/规则/设置保留
+- Streams 默认开（TCP 绕 FEC 走 streams 重传，服务端须对齐）
 
 ## tsubasa 协议服务端安装教程
 
@@ -63,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 
 仓库不放大二进制核心和 geodata，构建脚本自动下载：
 
-- 隧道核心：[bigcow666/yamabiko](https://github.com/bigcow666/yamabiko) 最新 release 的 `yamabiko-android-arm64`（上游 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) + [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)）
+- 隧道核心：集成 gomobile 核心（本仓库 fork 固定版本）
 - Xray 核心与 geoip.dat / geosite.dat：[XTLS/Xray-core](https://github.com/XTLS/Xray-core) 官方安卓 arm64 版
 - hev-socks5-tunnel 库：heiher/hev-socks5-tunnel release
 
