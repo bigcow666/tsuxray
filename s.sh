@@ -23,7 +23,7 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.3
+SCRIPT_VERSION=9.4
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -126,17 +126,30 @@ urlencode() {
 show_link() {
     load_conf
     local ip; ip=$(public_ip)
-    echo "导入链接（复制到 TsuXray 节点页粘贴导入）:"
-    local adv="" link
-    [ -n "$HOP" ] && [ "$HOP" != "off" ] && adv="\"hop\":\"$HOP\""
-    if [ -n "$LOOK" ]; then
-        [ -n "$adv" ] && adv="$adv,"
-        adv="$adv\"look\":\"$LOOK\",\"look-name\":\"${LOOKSITE%:*} \""
-        adv=${adv// /}
+    echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
+    # 官方格式 (yamabiko subscribe.go): tsubasa://密码@host:port?transport/obfs/look/sni/via
+    # 密码进 userinfo; 缺 transport=udp, 缺 obfs=关, look 与 obfs 不共用。
+    # 官方链接没有的 (x-transport/fec/cc/streams/hop/max-rate) 作顶层扩展参附后,
+    # 官方客户端忽略未知参, TsuXray 导入识别生效。
+    local q="" link
+    add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
+    if [ "$FAKETCP" = "1" ]; then
+        add_q "transport=faketcp-auto"
+    else
+        add_q "x-transport=auto"
     fi
-    local obfs_link=$OBFS; [ -n "$LOOK" ] && obfs_link=0
-    link="tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=$FEC&obfs=$obfs_link&cc=$CC&streams=$STREAMS&transport=auto"
-    [ -n "$adv" ] && link="$link&adv=$(urlencode "{$adv}")"
+    if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
+        add_q "look=$(urlencode "$LOOK")"
+        add_q "sni=$(urlencode "${LOOKSITE%:*}")"
+    elif [ "$OBFS" = "1" ]; then
+        add_q "obfs=tls"
+    fi
+    add_q "fec=$FEC"
+    add_q "cc=$CC"
+    add_q "streams=$STREAMS"
+    [ -n "$HOP" ] && [ "$HOP" != "off" ] && add_q "hop=$(urlencode "$HOP")"
+    [ -n "$MAXRATE" ] && add_q "max-rate=$(urlencode "$MAXRATE")"
+    link="tsubasa://$(urlencode "$PASSWORD")@$ip:$PORT?$q"
     echo "$link#tsubasa"
     if [ "$PORTS" -gt 1 ] 2>/dev/null; then
         echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT (多端口 $PORTS 个, 客户端自动试流)"
