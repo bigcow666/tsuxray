@@ -12,7 +12,18 @@ PORT=20000
 PASSWORD=""
 MIGRATED=""
 STREAMS=1
-SCRIPT_VERSION=8
+PORTS=8
+MAXRATE=""
+LOOK=""
+LOOKSITE=""
+HOP=""
+TAILREPAIR=1
+FEC=1
+OBFS=1
+CC=0
+IDLE=""
+FAKETCP=0
+SCRIPT_VERSION=9
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -41,7 +52,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=""; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -50,7 +61,7 @@ load_conf() {
 
 save_conf() {
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\n' "$PORT" "$PASSWORD" "$STREAMS" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" > "$CONF"
     [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
@@ -105,8 +116,21 @@ show_link() {
     load_conf
     local ip; ip=$(public_ip)
     echo "导入链接（复制到 TsuXray 节点页粘贴导入）:"
-    echo "tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=1&obfs=1&streams=$STREAMS&transport=auto#tsubasa"
-    echo "安全组放行 UDP + TCP $PORT"
+    local adv="" link
+    [ -n "$HOP" ] && adv="\"hop\":\"$HOP\""
+    if [ -n "$LOOK" ]; then
+        [ -n "$adv" ] && adv="$adv,"
+        adv="$adv\"look\":\"$LOOK\",\"look-name\":\"${LOOKSITE%:*} \""
+        adv=${adv// /}
+    fi
+    link="tsubasa://$ip:$PORT?password=$(urlencode "$PASSWORD")&fec=$FEC&obfs=$OBFS&cc=$CC&streams=$STREAMS&transport=auto"
+    [ -n "$adv" ] && link="$link&adv=$(urlencode "{$adv}")"
+    echo "$link#tsubasa"
+    if [ "$PORTS" -gt 1 ] 2>/dev/null; then
+        echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT (多端口 $PORTS 个, 客户端自动试流)"
+    else
+        echo "安全组放行 UDP + TCP $PORT"
+    fi
 }
 
 gen_password() {
@@ -194,8 +218,22 @@ enable_bbr() {
 
 write_service() {
     load_conf
-    local args="-mode server -listen :$PORT -tcp-listen :$PORT -tun-addr 10.9.0.1/24 -gateway -fec -obfs"
+    local listen=":$PORT"
+    [ "$PORTS" -gt 1 ] 2>/dev/null && listen=":$PORT-$((PORT+PORTS-1))"
+    local args="-mode server -listen $listen -tun-addr 10.9.0.1/24 -gateway"
+    [ "$FAKETCP" = "1" ] && args="$args -transport faketcp" || args="$args -tcp-listen :$PORT"
+    [ "$FEC" = "1" ] && args="$args -fec"
+    if [ -n "$LOOK" ]; then
+        args="$args -look $LOOK"
+        [ -n "$LOOKSITE" ] && args="$args -look-site $LOOKSITE"
+    elif [ "$OBFS" = "1" ]; then
+        args="$args -obfs"
+    fi
+    [ "$CC" = "1" ] && args="$args -cc"
     [ "$STREAMS" = "1" ] && args="$args -streams"
+    [ "$TAILREPAIR" = "0" ] && args="$args -tail-repair=false"
+    [ -n "$MAXRATE" ] && args="$args -max-rate $MAXRATE"
+    [ -n "$IDLE" ] && args="$args -idle $IDLE"
     # 旧版密码可能含特殊字符，进双引号前转义
     local pw_esc=${PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
     local memlimit=""
@@ -264,21 +302,42 @@ svc_running() { # 优先问服务管理器，兜底查进程
     [ -n "$(tun_pid)" ]
 }
 
+bin_version() { "$BIN" -version 2>/dev/null | head -n1; }
+
+# 旧版 (rc2.5 及以前/旧手动安装) 迁移提示: 默认新功能全开 (多端口8等)
+do_migrate_prompt() {
+    local ver; ver=$(bin_version)
+    case "$ver" in *rc.3*) return 0;; esac
+    echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
+    echo "rc3 新功能: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、hop、tail-repair"
+    echo "注意: 新 streams 须 App 核心同为 rc3; 旧 App 连 rc3 服务端自动退包模式不断连。"
+    echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) + TCP $PORT, 不放行则只有首端口可用。"
+    ask "是否从旧版迁移至 rc3 并启用新功能? (Y/n)" "Y"
+    case "$REPLY" in n|N) echo "已取消迁移, 保持旧版"; return 1;; esac
+    PORTS=8
+    echo "迁移至 rc3, 新功能默认启用 (菜单 [9] 可改)"
+    return 0
+}
+
 do_install() {
     load_conf
     local old_port="$PORT"
     if installed; then
+        do_migrate_prompt || return
         echo "已安装，将更新二进制，沿用旧端口 $old_port 和旧密码"
     elif extract_legacy; then
         PORT="$LEGACY_PORT"; PASSWORD="$LEGACY_PASSWORD"; MIGRATED=1
+        do_migrate_prompt || return
         save_conf
         echo "检测到旧版安装，沿用旧端口 $PORT 和旧密码，配置已迁移到 $CONF"
     else
         ask "端口" "20000"; PORT="$REPLY"
         case "$PORT" in ''|*[!0-9]*) die "端口无效"; return;; esac
         PASSWORD=$(gen_password)
+        PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
+        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT), 菜单 [9] 可改"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -307,6 +366,8 @@ do_status() {
     load_conf
     echo "端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
+    echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look: ${LOOK:-关} ${LOOKSITE}  hop(链接): ${HOP:-关}"
+    echo "tail-repair: $TAILREPAIR  fec: $FEC  obfs: $OBFS  cc: $CC  idle: ${IDLE:-官方2m}  faketcp: $FAKETCP"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -360,6 +421,53 @@ do_toggle_streams() {
         echo "Streams 已关: datagrams 包模式 TCP 进 FEC 一起补偿，App 节点开关须同步关"
     fi
     show_link
+}
+
+apply_rc3() { save_conf; write_service && svc restart; sleep 1; svc_running && echo "已生效, 运行中" || echo "未运行, 看日志 [6]"; show_link; }
+
+do_rc3_menu() {
+    installed || { echo "未安装，先选 [1]"; return; }
+    while true; do
+        load_conf
+        echo
+        echo "----- rc3 新功能 (服务端) -----"
+        echo " 1. 多端口数量 (当前 $PORTS, 默认8, 1=单端口, 最多64; 安全组放行 UDP 范围)"
+        echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
+        echo " 3. look QUIC伪装 (当前 ${LOOK:-关} ${LOOKSITE}, 须 App 同开 look+look-name)"
+        echo " 4. hop 换会话 (当前 ${HOP:-关}, 客户端功能经链接下发, 如 10m, 空=关)"
+        echo " 5. tail-repair 尾修补 (当前 $TAILREPAIR, 官方默认开)"
+        echo " 6. FEC (当前 $FEC)  7. obfs (当前 $OBFS, look开时不用)  8. cc Copa (当前 $CC)"
+        echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, 空=官方)"
+        echo "10. fake-TCP (当前 $FAKETCP, 开则无 TCP/TLS 回退监听)"
+        echo " 0. 返回"
+        ask "选择" "0"
+        case "$REPLY" in
+            1) ask "端口数量 1-64" "$PORTS"
+               case "$REPLY" in ''|*[!0-9]*) die "无效"; continue;; esac
+               [ "$REPLY" -ge 1 ] && [ "$REPLY" -le 64 ] && [ $((PORT+REPLY-1)) -le 65535 ] || { die "范围无效"; continue; }
+               PORTS="$REPLY"; apply_rc3;;
+            2) ask "max-rate 如 100M (空=不限)" "$MAXRATE"
+               case "$REPLY" in ''|[0-9]*[kMG]|[0-9]*) MAXRATE="$REPLY";; *) die "格式无效"; continue;; esac
+               apply_rc3;;
+            3) if [ -n "$LOOK" ]; then LOOK=""; LOOKSITE=""; echo "look 已关"
+               else ask "look-site 真站点 host:port (如 example.com:443)" ""
+                    case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY";; *) die "须 host:port"; continue;; esac
+               fi; apply_rc3;;
+            4) ask "hop 如 10m (空=关)" "$HOP"
+               case "$REPLY" in ''|[0-9]*[smh]) HOP="$REPLY";; *) die "格式无效"; continue;; esac
+               apply_rc3;;
+            5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_rc3;;
+            6) [ "$FEC" = "1" ] && FEC=0 || FEC=1; apply_rc3;;
+            7) [ "$OBFS" = "1" ] && OBFS=0 || OBFS=1; apply_rc3;;
+            8) [ "$CC" = "1" ] && CC=0 || CC=1; apply_rc3;;
+            9) ask "idle 如 5m (空=官方)" "$IDLE"
+               case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
+               apply_rc3;;
+            10) [ "$FAKETCP" = "1" ] && FAKETCP=0 || FAKETCP=1; apply_rc3;;
+            0) return;;
+            *) echo "无效选择";;
+        esac
+    done
 }
 
 do_restart() {
@@ -460,6 +568,7 @@ menu() {
         echo " 7. 卸载"
         load_conf
         [ "$STREAMS" = "1" ] && echo " 8. Streams 切换 (当前开, TCP 走 streams)" || echo " 8. Streams 切换 (当前关, TCP 进 FEC)"
+        echo " 9. rc3 新功能 (多端口/max-rate/look/hop 等)"
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
@@ -471,6 +580,7 @@ menu() {
             6) do_log; pause;;
             7) do_uninstall; pause;;
             8) do_toggle_streams; pause;;
+            9) do_rc3_menu;;
             0) exit 0;;
             *) echo "无效选择";;
         esac
