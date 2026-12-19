@@ -23,7 +23,7 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.1
+SCRIPT_VERSION=9.2
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 
 # ---------- 基础 ----------
@@ -321,7 +321,7 @@ do_migrate_prompt() {
     ask "是否从旧版迁移至 rc3 并启用新功能? (Y/n)" "Y"
     case "$REPLY" in n|N) echo "已取消迁移, 保持旧版"; return 1;; esac
     PORTS=8
-    echo "迁移至 rc3, 新功能默认启用 (菜单 [9] 可改)"
+    echo "迁移至 rc3, 新功能默认启用 (菜单 [3] 可改)"
     return 0
 }
 
@@ -343,7 +343,7 @@ do_install() {
         PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
-        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT), 菜单 [9] 可改"
+        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT), 菜单 [3] 可改"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -356,7 +356,7 @@ do_install() {
     if svc_running; then
         echo "安装完成，服务运行中"
     else
-        echo "服务未起来，看日志菜单 [6]"
+        echo "服务未起来，看日志菜单 [8]"
     fi
     show_link
 }
@@ -429,7 +429,7 @@ do_toggle_streams() {
     show_link
 }
 
-apply_rc3() { save_conf; write_service && svc restart; sleep 1; svc_running && echo "已生效, 运行中" || echo "未运行, 看日志 [6]"; show_link; }
+apply_rc3() { save_conf; write_service && svc restart; sleep 1; svc_running && echo "已生效, 运行中" || echo "未运行, 看日志 [8]"; show_link; }
 
 do_rc3_menu() {
     installed || { echo "未安装，先选 [1]"; return; }
@@ -442,7 +442,9 @@ do_rc3_menu() {
         echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 与 obfs 不共用, 须 App 同开 look+look-name)"
         echo " 4. hop 换会话 (当前 ${HOP:-关}, 客户端功能经链接下发, 如 10m, 空=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
-        echo " 6. FEC (当前 $(onoff "$FEC"))  7. obfs (当前 $(obfs_eff))  8. cc Copa (当前 $(onoff "$CC"))"
+        echo " 6. FEC (当前 $(onoff "$FEC"))"
+        echo " 7. obfs (当前 $(obfs_eff))"
+        echo " 8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, 空=官方)"
         echo "10. fake-TCP (当前 $(onoff "$FAKETCP"), 开则无 TCP/TLS 回退监听)"
         echo " 0. 返回"
@@ -490,7 +492,7 @@ do_restart() {
     installed || { echo "未安装，先选 [1]"; return; }
     svc restart
     sleep 1
-    svc_running && echo "已重启，运行中" || echo "重启后未运行，看日志 [6]"
+    svc_running && echo "已重启，运行中" || echo "重启后未运行，看日志 [8]"
 }
 
 do_log() {
@@ -568,7 +570,7 @@ self_update() {
 menu() {
     while true; do
         echo
-        echo "===== tsubasa 协议服务端 管理菜单 ====="
+        echo "===== tsubasa 协议服务端 管理菜单 v$SCRIPT_VERSION ====="
         echo "https://github.com/bigcow666/tsuxray"
         if installed; then
             load_conf
@@ -577,26 +579,26 @@ menu() {
         else echo "状态: 未安装"; fi
         echo " 1. 安装/更新"
         echo " 2. 查看状态与导入链接"
-        echo " 3. 换密码"
-        echo " 4. 换端口"
-        echo " 5. 重启"
-        echo " 6. 日志"
-        echo " 7. 卸载"
+        echo " 3. rc3 新功能 (多端口/max-rate/look/hop 等)"
         load_conf
-        [ "$STREAMS" = "1" ] && echo " 8. Streams 切换 (当前开, TCP 走 streams)" || echo " 8. Streams 切换 (当前关, TCP 进 FEC)"
-        echo " 9. rc3 新功能 (多端口/max-rate/look/hop 等)"
+        [ "$STREAMS" = "1" ] && echo " 4. Streams 切换 (当前开, TCP 走 streams)" || echo " 4. Streams 切换 (当前关, TCP 进 FEC)"
+        echo " 5. 换密码"
+        echo " 6. 换端口"
+        echo " 7. 重启"
+        echo " 8. 日志"
+        echo " 9. 卸载"
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
             1) do_install; pause;;
             2) do_status; pause;;
-            3) do_change_password; pause;;
-            4) do_change_port; pause;;
-            5) do_restart; pause;;
-            6) do_log; pause;;
-            7) do_uninstall; pause;;
-            8) do_toggle_streams; pause;;
-            9) do_rc3_menu;;
+            3) do_rc3_menu;;
+            4) do_toggle_streams; pause;;
+            5) do_change_password; pause;;
+            6) do_change_port; pause;;
+            7) do_restart; pause;;
+            8) do_log; pause;;
+            9) do_uninstall; pause;;
             0) exit 0;;
             *) echo "无效选择";;
         esac
