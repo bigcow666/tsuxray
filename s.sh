@@ -25,7 +25,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=rc3
-SCRIPT_VERSION=9.7.4
+SCRIPT_VERSION=9.7.5
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -439,6 +439,7 @@ do_status() {
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
     echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  端口跳跃时间(链接): $(hop_disp)"
     echo "客户端互通: $(onoff "$CLIENT2CLIENT") (仅300.04)  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
+    [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 客户端互通已开启, 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -553,7 +554,7 @@ do_rc3_menu() {
                case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
             10) if [ "$PROFILE" != "300.04" ]; then echo "当前 $PROFILE 不支持客户端互通, 先选 [1] 切 300.04"; continue; fi
-               [ "$CLIENT2CLIENT" = "1" ] && CLIENT2CLIENT=0 || CLIENT2CLIENT=1; echo "客户端互通已$(onoff "$CLIENT2CLIENT")"; apply_rc3;;
+               [ "$CLIENT2CLIENT" = "1" ] && CLIENT2CLIENT=0 || CLIENT2CLIENT=1; echo "客户端互通已$(onoff "$CLIENT2CLIENT")"; [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"; apply_rc3;;
             0) return;;
             *) echo "无效选择";;
         esac
