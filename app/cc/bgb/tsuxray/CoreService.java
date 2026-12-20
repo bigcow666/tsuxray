@@ -2056,6 +2056,9 @@ public class CoreService extends Service {
         ti.putExtra("port", s.xrayPort);
         ti.putExtra("bypass", s.bypass);
         ti.putExtra("appMode", s.appMode);
+        LogBus.add("CoreService 拉 TUN: appMode=" + s.appMode
+                + ", 名单 " + (s.bypass == null || s.bypass.isEmpty()
+                        ? 0 : s.bypass.split(",").length) + " 个");
         ti.putExtra("token", token);
         ti.putExtra("heartbeatMs", heartbeatMs());
         // TUN 集成核心选中值/hash 经 intent 传 :tun 子进程:

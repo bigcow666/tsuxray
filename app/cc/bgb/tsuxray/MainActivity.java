@@ -67,6 +67,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -298,7 +299,8 @@ public class MainActivity extends Activity {
     // apps page
     private ListView appListView;
     private EditText appSearch;
-    private Spinner appModeSpinner2;
+    private Switch appEnableSwitch, appBypassSwitch;
+    private boolean appModeSyncing;
     private final List<AppItem> allApps = new ArrayList<>();
     private final List<AppItem> shownApps = new ArrayList<>();
     private final Set<String> checkedPkgs = new HashSet<>();
@@ -369,6 +371,7 @@ public class MainActivity extends Activity {
     private static class AppItem {
         String name, pkg;
         Drawable icon;
+        boolean system;
     }
 
     // 老用户直连 DNS 旧默认 223.5.5.5 一次性迁移到 DoH 新默认;
@@ -1148,13 +1151,67 @@ public class MainActivity extends Activity {
         head.addView(back);
         TextView t = text("分应用代理", 20, TXT, true);
         t.setPadding(dp(10), 0, 0, 0);
-        head.addView(t);
+        head.addView(t, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button more = new Button(this);
+        more.setText("⋮");
+        more.setTextSize(24);
+        more.setTextColor(TXT);
+        more.setAllCaps(false);
+        more.setBackground(rippleBg(FIELD, dp(16)));
+        more.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        more.setOnClickListener(v -> showThemedMenu(v,
+                new String[]{"自动选中需代理应用", "反选", "清理",
+                        "从剪贴板导入", "导出至剪贴板",
+                        "显示系统应用" + (prefs.getBoolean(
+                                "showSystemApps", false) ? "  \u2713" : "")},
+                -1, pick -> {
+                    if (pick == 0) autoSelectForeignApps();
+                    else if (pick == 1) invertCheckedApps();
+                    else if (pick == 2) clearCheckedApps();
+                    else if (pick == 3) importCheckedFromClipboard();
+                    else if (pick == 4) exportCheckedToClipboard();
+                    else {
+                        boolean show = !prefs.getBoolean(
+                                "showSystemApps", false);
+                        prefs.edit().putBoolean("showSystemApps", show)
+                                .apply();
+                        filterApps();
+                        toast(show ? "已显示系统应用" : "已隐藏系统应用");
+                    }
+                }));
+        head.addView(more);
         head.setPadding(0, 0, 0, dp(10));
         page.addView(head);
 
-        appModeSpinner2 = spinner(APP_MODES, prefs.getInt("appMode", 0));
-        appModeSpinner2.setOnItemSelectedListener(new AppModeListener(this));
-        page.addView(appModeSpinner2);
+        // 双开关代替模式下拉 (同 v2rayNG): 关开启=全部应用(0),
+        // 开开启+关绕过=白名单只代理选中(1), 开开启+开绕过=绕过选中(2)。
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRow.setGravity(Gravity.CENTER_VERTICAL);
+        modeRow.setBackground(rounded(CARD, dp(20)));
+        modeRow.setElevation(dp(2));
+        modeRow.setPadding(dp(18), dp(6), dp(18), dp(6));
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeLp.bottomMargin = dp(10);
+        modeRow.setLayoutParams(modeLp);
+        appEnableSwitch = modeSwitch("开启分应用");
+        appBypassSwitch = modeSwitch("绕过模式");
+        // 两开关左右对称: 等宽各占一半, 中间细分隔线, 内边距镜像。
+        appEnableSwitch.setPadding(0, dp(8), dp(14), dp(8));
+        appBypassSwitch.setPadding(dp(14), dp(8), 0, dp(8));
+        modeRow.addView(appEnableSwitch, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        View modeDiv = new View(this);
+        modeDiv.setBackgroundColor(FIELD);
+        modeDiv.setLayoutParams(new LinearLayout.LayoutParams(dp(1), dp(28)));
+        modeRow.addView(modeDiv);
+        modeRow.addView(appBypassSwitch, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        page.addView(modeRow);
+        syncAppModeSwitches();
         appSearch = input("", "搜索应用名或包名");
         page.addView(appSearch);
         appSearch.addTextChangedListener(new SearchWatcher(this));
@@ -1170,9 +1227,79 @@ public class MainActivity extends Activity {
         return page;
     }
 
+
+    // 全 App 开关统一配色, 按主题反色, 不跟动态色走:
+    // 浅色背景: 中等深色钮 (不太深) + 浅一档轨道;
+    // 深色背景: 浅色钮 (不黑不纯白) + 深一档轨道。
+    // darkTheme 由 applyThemeColors 按 themeMode/系统夜间赋值,
+    // 切换主题 recreate 后开关按新主题重绘。
+    private void styleSwitchColors(Switch sw) {
+        int onTrack = darkTheme ? Color.rgb(25, 115, 88)
+                : Color.rgb(110, 185, 155);
+        int onThumb = darkTheme ? Color.rgb(170, 235, 205)
+                : Color.rgb(0, 120, 90);
+        int offTrack = darkTheme ? Color.rgb(82, 96, 89)
+                : Color.rgb(190, 180, 160);
+        int offThumb = darkTheme ? Color.rgb(185, 198, 190)
+                : Color.rgb(110, 102, 86);
+        int disTrack = darkTheme ? Color.rgb(52, 62, 57)
+                : Color.rgb(216, 208, 192);
+        int disThumb = darkTheme ? Color.rgb(120, 132, 124)
+                : Color.rgb(150, 142, 126);
+        int[][] states = {
+                {android.R.attr.state_checked, android.R.attr.state_enabled},
+                {android.R.attr.state_enabled},
+                {android.R.attr.state_checked},
+                {}};
+        sw.setTrackTintList(new android.content.res.ColorStateList(
+                states, new int[]{onTrack, offTrack, disTrack, disTrack}));
+        sw.setThumbTintList(new android.content.res.ColorStateList(
+                states, new int[]{onThumb, offThumb,
+                        disThumb, disThumb}));
+    }
+
+    private Switch modeSwitch(String label) {
+        Switch sw = new Switch(this);
+        sw.setText(label);
+        sw.setTextSize(15);
+        sw.setTextColor(TXT);
+        sw.setMinHeight(dp(48));
+        sw.setGravity(Gravity.CENTER_VERTICAL);
+        styleSwitchColors(sw);
+        sw.setPadding(0, dp(8), dp(8), dp(8));
+        sw.setOnCheckedChangeListener((b, checked) -> {
+            if (appModeSyncing) return;
+            int mode = appModeFromSwitches();
+            if (mode != prefs.getInt("appMode", 0)) {
+                prefs.edit().putInt("appMode", mode).apply();
+                refreshAppEntry();
+                scheduleAutoRestart("分应用模式变更");
+            }
+            syncAppModeSwitches();
+        });
+        return sw;
+    }
+
+    private int appModeFromSwitches() {
+        if (appEnableSwitch == null || !appEnableSwitch.isChecked()) return 0;
+        return appBypassSwitch != null && appBypassSwitch.isChecked() ? 2 : 1;
+    }
+
+    private void syncAppModeSwitches() {
+        if (appEnableSwitch == null) return;
+        int mode = prefs.getInt("appMode", 0);
+        appModeSyncing = true;
+        appEnableSwitch.setChecked(mode != 0);
+        // 关开启时绕过开关保留原勾选只禁用变灰, 再开开启恢复。
+        if (mode != 0) appBypassSwitch.setChecked(mode == 2);
+        appBypassSwitch.setEnabled(mode != 0);
+        appBypassSwitch.setAlpha(mode != 0 ? 1f : 0.4f);
+        appModeSyncing = false;
+    }
+
     private void showAppsPage() {
         showTab(4);
-        appModeSpinner2.setSelection(prefs.getInt("appMode", 0));
+        syncAppModeSwitches();
         if (allApps.isEmpty()) loadAppsAsync();
         else filterApps();
     }
@@ -1187,6 +1314,11 @@ public class MainActivity extends Activity {
                 if (ai.packageName.equals(getPackageName())) continue;
                 AppItem it = new AppItem();
                 it.pkg = ai.packageName;
+                // 纯系统应用默认隐藏; 更新过的系统应用 (Chrome 等)
+                // 按普通应用显示。
+                it.system = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                        && (ai.flags
+                            & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
                 CharSequence label = pm.getApplicationLabel(ai);
                 it.name = label == null ? ai.packageName : label.toString();
                 try { it.icon = pm.getApplicationIcon(ai); } catch (Exception ignored) {}
@@ -1204,11 +1336,440 @@ public class MainActivity extends Activity {
     private void filterApps() {
         String q = appSearch.getText().toString().trim().toLowerCase();
         shownApps.clear();
+        boolean showSystem = prefs.getBoolean("showSystemApps", false);
         for (AppItem it : allApps) {
+            if (it.system && !showSystem) continue;
             if (q.isEmpty() || it.name.toLowerCase().contains(q)
                     || it.pkg.toLowerCase().contains(q)) shownApps.add(it);
         }
         appAdapter.notifyDataSetChanged();
+    }
+
+    // 自动选中需代理应用: 三份名单合并 (用户 2026-12-20 定):
+    // 2dust androidpackagenamelist proxy.txt (413 条) +
+    // hiddify/Android-GFW-Apps proxy_cn (383 条) + 下面补充
+    // 名单 141 条, 去重合并后 468 条 (国内/系统排除后
+    // 实际可勾约 451 条)。两份在线名单各有内置快照
+    // (assets/proxy_package_name 与 _hiddify) 与独立缓存,
+    // 点时先用缓存/快照立刻勾不等待, 后台分别下载最新版
+    // 原子替换缓存, 下次用新名单; 一份失败不影响另一份。
+    // 两份在线名单都缺 Claude/GitHub/Grok/Perplexity
+    // (hiddify 仓库 issue 里有提交未合并), 靠补充名单补齐。
+    private static final String PROXY_PKG_LIST_URL =
+            "https://raw.githubusercontent.com/2dust/"
+            + "androidpackagenamelist/master/proxy.txt";
+    private static final String PROXY_PKG_LIST_HIDDIFY_URL =
+            "https://raw.githubusercontent.com/hiddify/"
+            + "Android-GFW-Apps/main/proxy_cn";
+
+    // Google 系按 v2rayNG 逻辑强制勾 (com.google 开头), 但排除
+    // 系统辅助/系统组件 (开关控制/webview/providers 等不走代理);
+    // Play 商店 com.android.vending 在官方名单里。Gmail/Google/
+    // YouTube/Play 服务/翻译/身份验证器不受排除影响。
+    private static final String[] AUTO_SELECT_EXCLUDE_PREFIXES = {
+        "com.google.android.accessibility.",
+        "com.google.android.marvin.talkback",
+        "com.google.android.webview",
+        "com.android.webview",
+        "com.google.android.providers.",
+        "com.android.providers.",
+        "com.google.android.ext.services",
+        "com.google.android.packageinstaller",
+        "com.google.android.documentsui",
+        "com.google.android.captiveportallogin",
+        "com.google.android.modulemetadata",
+        "com.google.android.partnersetup",
+        "com.google.android.printservice",
+        "com.google.android.feedback",
+        "com.google.android.onetimeinitializer",
+        "com.google.android.setupwizard",
+        "com.google.android.overlay",
+        "com.google.android.networkstack",
+        "com.google.android.permissioncontroller",
+        "com.google.android.tts",
+        "com.google.android.apps.restore",
+        "com.google.android.ext.shared",
+        "com.google.android.cellbroadcastreceiver.overlay.",
+        "com.google.android.cellbroadcastservice.overlay.",
+        "com.google.android.wifi.resources.overlay.",
+        "com.google.android.configupdater",
+        "com.google.android.gms.location.history",
+        "com.google.android.gsf",
+        "com.android.se",
+    };
+
+
+    // 官方 413 名单太旧不全 (GitHub/Claude/Bybit/Snapchat 等
+    // 都没有, 用户 2026-12-20 实测大部分国外应用没勾):
+    // 补充名单叠加, 自动选中时与官方名单一起勾。精确包名
+    // 匹配 (非子串, 防误勾); 抖音 com.ss.android.ugc.aweme
+    // 不在名单不勾, TikTok 两包名都勾。
+    private static final String[] AUTO_SELECT_EXTRA_PKGS = {
+        // AI
+        "com.anthropic.claude", "ai.perplexity.app", "ai.perplexity.app.android", "ai.x.grok",
+        "com.google.android.apps.bard", "com.meta.ai",
+        "ai.character.app", "com.openai.chatgpt",
+        "com.microsoft.copilot", "com.poe.android",
+        "com.deepseek.chat", "ai.mistral.chat",
+        "com.huggingface.android", "ai.nousresearch.hermes",
+        "com.replika.app", "ai.cici.app", "com.ciciai.app",
+        "com.grammarly.android.keyboard", "com.deepl.mobiletranslator",
+        // 开发/工具
+        "com.github.android", "com.gitlab.android",
+        "com.termux", "org.fdroid.fdroid", "com.aurora.store",
+        "com.tailscale.ipn", "com.zerotier.one",
+        "org.torproject.torbrowser", "org.torproject.android",
+        "com.v2ray.ang", "io.nekohasekai.sagernet",
+        "com.github.kr328.clash", "com.github.metacubex.clash.meta",
+        "me.hd.wauxv", "com.topjohnwu.magisk",
+        // 社交/通讯
+        "com.snapchat.android", "org.thoughtcrime.securesms",
+        "com.viber.voip", "com.kakao.talk", "com.skype.raider",
+        "com.microsoft.teams", "com.zhiliaoapp.musically",
+        "com.ss.android.ugc.trill", "com.instagram.barcelona",
+        "com.twitter.android", "com.discord", "com.slack",
+        "us.zoom.videomeetings", "com.google.android.apps.meetings",
+        "org.telegram.messenger", "org.thunderdog.challegram",
+        "com.whatsapp", "com.facebook.katana", "com.facebook.orca",
+        "com.instagram.android", "com.reddit.frontpage",
+        "com.pinterest", "com.linkedin.android", "jp.naver.line.android",
+        "com.tumblr", "com.quora.android", "tv.twitch.android.app",
+        // 交易所/金融
+        "com.bybit.app", "com.okinc.okex.gp", "com.binance.dev",
+        "com.coinbase.android", "com.kraken.trade",
+        "com.huobi.pro", "com.gateio.gateio", "com.kucoin.exchange",
+        "com.bitget.exchange", "com.mexc.exchange",
+        "com.paypal.android.p2pmobile", "com.wise.android",
+        "com.revolut.revolut", "com.tradingview.tradingviewapp",
+        "com.robinhood.android", "com.etoro.openbook",
+        // 媒体/购物/出行
+        "com.netflix.mediaclient", "com.spotify.music",
+        "com.amazon.mshop.android.shopping", "com.ebay.mobile",
+        "com.airbnb.android", "com.booking", "com.ubercab",
+        "com.ubercab.eats", "com.lyft.android",
+        "com.google.android.youtube", "com.vimeo.android.videoapp",
+        "com.hulu.plus", "com.disney.disneyplus",
+        "com.hbo.hbonow", "com.wbd.stream",
+        "com.apple.android.music", "com.amazon.avod.thirdpartyclient",
+        "com.crunchyroll.crunchyroid", "org.wikipedia",
+        "com.nytimes.android", "com.bbc.mobile.news.ww",
+        "com.cnn.mobile.android.phone", "com.guardian",
+        "com.duolingo", "org.coursera.android", "com.udemy.android",
+        // 浏览器/生产力/云
+        "com.android.chrome", "com.brave.browser",
+        "org.mozilla.firefox", "com.opera.browser",
+        "com.microsoft.emmx", "com.duckduckgo.mobile.android",
+        "com.vivaldi.browser", "com.kiwibrowser.browser",
+        "com.dropbox.android", "com.google.android.apps.docs",
+        "com.microsoft.office.outlook", "com.microsoft.skydrive",
+        "com.notion.id", "md.obsidian", "com.todoist",
+        "com.evernote", "ch.protonmail.android",
+        "me.proton.android.drive", "com.protonvpn.android",
+        "com.lastpass.lpandroid", "com.onepassword.android",
+        "com.authy.authy", "com.google.android.apps.authenticator2",
+        "com.microsoft.bing", "com.google.android.gm",
+        "com.google.android.apps.maps", "com.google.android.apps.photos",
+        "com.android.vending", "com.google.android.gms",
+        "com.google.android.googlequicksearchbox",
+        "com.google.android.apps.cloudconsole",
+        "com.google.android.apps.translate",
+        "com.fongmi.android.tv", "org.zwanoo.android.speedtest",
+        "com.server.auditor.ssh.client",
+        "com.facebook.aura", "ai.manus.agents", "tech.butterfly.app",
+        // 用户第一串名单补齐 (2026-12-20)
+        "com.giffgaffmobile.controller", "by.green.tuber",
+        "com.kastfinance.app", "com.mojang.minecraftpe",
+        "com.pikcloud.pikpak", "com.redotpay",
+        "com.talkatone.android",
+        // 核查补漏: 常见国外应用
+        "com.cloudflare.onedotonedotonedotone",
+        "com.nordvpn.android", "com.expressvpn.vpn",
+        "com.surfshark.vpnclient.android", "net.mullvad.mullvadvpn",
+        "com.windscribe.vpn", "com.whatsapp.w4b",
+        "com.facebook.lite", "com.roblox.client",
+        "com.valvesoftware.android.steam.community",
+        "com.supercell.clashofclans", "com.supercell.brawlstars",
+        "com.nianticlabs.pokemongo", "com.tencent.ig",
+        "com.mihoyo.genshinimpact", "com.soundcloud.android",
+        "com.shazam.android", "com.deezer.android.app",
+        "com.canva.editor", "com.lemon.lvoverseas",
+        "com.alibaba.aliexpresshd", "com.zzkko",
+        "com.einnovation.temu", "com.grabtaxi.passenger",
+        "com.agoda.mobile.consumer", "com.expedia.bookings",
+        "io.metamask", "com.wallet.crypto.trustapp", "app.phantom",
+        "com.squareup.cash", "com.venmo",
+    };
+    private static final java.util.Set<String> AUTO_SELECT_EXTRA_SET =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    AUTO_SELECT_EXTRA_PKGS));
+
+    private boolean autoSelectShouldProxy(String pkg, String proxyList) {
+        for (String pre : AUTO_SELECT_EXCLUDE_PREFIXES)
+            if (pkg.startsWith(pre)) return false;
+        // 补充名单精确匹配优先于国内前缀排除 (PUBG 国际服
+        // com.tencent.ig 是腾讯包名但需代理)。
+        if (AUTO_SELECT_EXTRA_SET.contains(pkg)) return true;
+        // 国内/系统应用永不勾 (主名单含 android/settings 等)。
+        if (pkg.equals("android")
+                || pkg.startsWith("com.android.settings")
+                || pkg.startsWith("com.tencent.")
+                || pkg.startsWith("com.miui.")
+                || pkg.startsWith("com.xiaomi.")
+                || pkg.startsWith("com.huawei.")
+                || pkg.startsWith("com.heytap.")
+                || pkg.startsWith("com.oplus.")
+                || pkg.equals("com.ss.android.ugc.aweme"))
+            return false;
+        if (pkg.startsWith("com.google")) return true;
+        // 与 v2rayNG 一致: 全文子串匹配, 非整行精确匹配。
+        return proxyList.contains(pkg);
+    }
+
+    // 名单校验: 长度够且含 Play 商店包名才算像官方名单,
+    // 读缓存与下载落盘共用, 防错误页/半截文件覆盖好名单。
+    private static boolean validProxyList(String text) {
+        return text != null && text.length() >= 1000
+                && text.contains("com.android.vending");
+    }
+
+    // 读一份在线名单: 缓存校验合格用缓存, 否则内置快照。
+    // 返回 {内容, 来源说明}, 都读不到返回 null。
+    private String[] loadProxyList(String cacheName,
+            String assetName, String label) {
+        File cache = new File(getFilesDir(), cacheName);
+        try {
+            if (cache.exists() && cache.length() > 0) {
+                String cached = new String(readAllBytes(cache),
+                        StandardCharsets.UTF_8);
+                if (validProxyList(cached))
+                    return new String[]{cached, label + "缓存"};
+                LogBus.add(label + "缓存校验不合格, 回退内置快照");
+            }
+        } catch (Exception ignored) {
+        }
+        try (InputStream in = getAssets().open(assetName)) {
+            return new String[]{new String(readAllBytes(in),
+                    StandardCharsets.UTF_8), label + "内置快照"};
+        } catch (Exception e) {
+            LogBus.add(label + "内置快照读取失败: " + errText(e));
+            return null;
+        }
+    }
+
+    // 后台更新一份名单缓存: 下载校验后写同目录临时文件
+    // flush+sync 再 renameTo 原子替换, 失败旧缓存不动。
+    private void updateProxyListCache(int socksPort, String url,
+            String cacheName, String label) {
+        try {
+            File tmp = new File(getCacheDir(),
+                    cacheName + ".download");
+            String via = downloadViaRoutes(url, tmp, null,
+                    socksPort);
+            String text = new String(readAllBytes(tmp),
+                    StandardCharsets.UTF_8);
+            if (!validProxyList(text))
+                throw new Exception("名单内容异常");
+            File tmpCache = new File(getFilesDir(),
+                    cacheName + ".tmp");
+            try (FileOutputStream out =
+                    new FileOutputStream(tmpCache)) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                out.getFD().sync();
+            }
+            File cache = new File(getFilesDir(), cacheName);
+            if (!tmpCache.renameTo(cache)) {
+                tmpCache.delete();
+                throw new Exception("名单缓存替换失败");
+            }
+            LogBus.add(label + "已后台更新缓存(" + via
+                    + "), 下次自动选中用新名单");
+        } catch (Exception e) {
+            LogBus.add(label + "后台更新失败, 继续用缓存/内置: "
+                    + errText(e));
+        }
+    }
+
+    private void autoSelectForeignApps() {
+        if (allApps.isEmpty()) {
+            toast("应用列表加载中, 稍后再点");
+            loadAppsAsync();
+            return;
+        }
+        // 两份在线名单各读缓存/内置快照合并立刻勾, 不等
+        // 下载; 后台分别拉最新版更新各自缓存, 下次用新名单。
+        String[] listA = loadProxyList("proxy_package_name.txt",
+                "proxy_package_name", "2dust名单");
+        String[] listB = loadProxyList(
+                "proxy_package_name_hiddify.txt",
+                "proxy_package_name_hiddify", "hiddify名单");
+        if (listA == null && listB == null) {
+            toast("名单读取失败");
+            return;
+        }
+        String content = (listA == null ? "" : listA[0]) + "\n"
+                + (listB == null ? "" : listB[0]);
+        String source = (listA == null ? "" : listA[1])
+                + (listA != null && listB != null ? "+" : "")
+                + (listB == null ? "" : listB[1]);
+        // 合并去重条数 (两份在线名单行 + 补充名单)。
+        java.util.Set<String> merged = new java.util.HashSet<>();
+        for (String line : content.split("\n")) {
+            String t = line.trim().toLowerCase(Locale.ROOT);
+            if (!t.isEmpty()) merged.add(t);
+        }
+        merged.addAll(AUTO_SELECT_EXTRA_SET);
+        int mergedCount = merged.size();
+        // 绕过模式语义与 v2rayNG 一致: 勾不需要代理的;
+        // 常规/未开启勾需代理的。
+        int mode = prefs.getInt("appMode", 0);
+        boolean bypass = mode == 2;
+        checkedPkgs.clear();
+        int extraHit = 0;
+        for (AppItem it : allApps) {
+            String pkg = it.pkg.toLowerCase(Locale.ROOT);
+            boolean shouldProxy = autoSelectShouldProxy(pkg, content);
+            if (shouldProxy && AUTO_SELECT_EXTRA_SET.contains(pkg))
+                extraHit++;
+            if (bypass ? !shouldProxy : shouldProxy)
+                checkedPkgs.add(it.pkg);
+        }
+        saveChecked();
+        // 名单没变时 saveChecked 不重启, 但运行中 TUN 可能还是
+        // 旧名单/旧模式建的 (AI 没代理排查): 自动选中后强制
+        // 重建一次, 确保勾选真进 TUN 白名单/绕过名单。
+        if (CoreService.running)
+            scheduleAutoRestart("自动选中分应用");
+        appAdapter.notifyDataSetChanged();
+        LogBus.add("自动选中需代理应用: 名单来源=" + source
+                + "+补充名单" + AUTO_SELECT_EXTRA_PKGS.length + "条"
+                + ", 三份合并去重=" + mergedCount + "条"
+                + " (补充命中已装 " + extraHit + " 个)"
+                + ", 模式=" + APP_MODES[mode]
+                + ", 勾选=" + checkedPkgs.size() + " 个"
+                + (bypass ? " (不需要代理)" : " (需代理)")
+                + ", ChatGPT=" + checkedPkgs.contains(
+                        "com.openai.chatgpt")
+                + ", Claude=" + checkedPkgs.contains(
+                        "com.anthropic.claude")
+                + ", GitHub=" + checkedPkgs.contains(
+                        "com.github.android"));
+        toast("已自动选中 "
+                + checkedPkgs.size()
+                + (bypass ? " 个不需要代理应用" : " 个需代理应用")
+                + ", 可再手动改");
+        new Thread(() -> {
+            try (UpdateSession sess = acquireUpdateSocks()) {
+                updateProxyListCache(sess.port, PROXY_PKG_LIST_URL,
+                        "proxy_package_name.txt", "2dust名单");
+                updateProxyListCache(sess.port,
+                        PROXY_PKG_LIST_HIDDIFY_URL,
+                        "proxy_package_name_hiddify.txt",
+                        "hiddify名单");
+            } catch (Exception e) {
+                LogBus.add("包名名单后台更新失败, 继续用缓存/内置: "
+                        + errText(e));
+            }
+        }, "proxy-list-update").start();
+    }
+
+    private static byte[] readAllBytes(File f) throws Exception {
+        try (InputStream in = new FileInputStream(f)) {
+            return readAllBytes(in);
+        }
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    private void invertCheckedApps() {
+        if (allApps.isEmpty()) {
+            toast("应用列表加载中, 稍后再点");
+            loadAppsAsync();
+            return;
+        }
+        Set<String> next = new HashSet<>();
+        for (AppItem it : allApps)
+            if (!checkedPkgs.contains(it.pkg)) next.add(it.pkg);
+        checkedPkgs.clear();
+        checkedPkgs.addAll(next);
+        saveChecked();
+        appAdapter.notifyDataSetChanged();
+        toast("已反选, 现在选中 " + checkedPkgs.size() + " 个");
+    }
+
+    private void clearCheckedApps() {
+        checkedPkgs.clear();
+        saveChecked();
+        appAdapter.notifyDataSetChanged();
+        toast("已清理勾选");
+    }
+
+    // 剪贴板导入勾选名单: 包名一行一个, 兼容逗号/空格分隔;
+    // 只认已装应用, 导入替换当前勾选。
+    private void importCheckedFromClipboard() {
+        if (allApps.isEmpty()) {
+            toast("应用列表加载中, 稍后再点");
+            loadAppsAsync();
+            return;
+        }
+        ClipboardManager cm = (ClipboardManager)
+                getSystemService(Context.CLIPBOARD_SERVICE);
+        CharSequence cs = cm != null && cm.hasPrimaryClip()
+                ? cm.getPrimaryClip().getItemAt(0).coerceToText(this) : null;
+        if (cs == null || cs.toString().trim().isEmpty()) {
+            toast("剪贴板是空的");
+            return;
+        }
+        Set<String> installed = new HashSet<>();
+        for (AppItem it : allApps) installed.add(it.pkg);
+        Set<String> next = new HashSet<>();
+        for (String p : cs.toString().split("[,\\s]+")) {
+            p = p.trim();
+            if (installed.contains(p)) next.add(p);
+        }
+        if (next.isEmpty()) {
+            toast("剪贴板里没有已装应用的包名");
+            return;
+        }
+        checkedPkgs.clear();
+        checkedPkgs.addAll(next);
+        saveChecked();
+        appAdapter.notifyDataSetChanged();
+        toast("已导入 " + checkedPkgs.size() + " 个勾选应用");
+    }
+
+    private void exportCheckedToClipboard() {
+        if (checkedPkgs.isEmpty()) {
+            toast("还没有勾选应用");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (AppItem it : allApps) {
+            if (checkedPkgs.contains(it.pkg)) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(it.pkg);
+            }
+        }
+        // 名单里有已卸载残留时也一并导出, 不丢。
+        for (String p : checkedPkgs) {
+            boolean seen = false;
+            for (AppItem it : allApps) if (it.pkg.equals(p)) { seen = true; break; }
+            if (!seen) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(p);
+            }
+        }
+        ClipboardManager cm = (ClipboardManager)
+                getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(
+                ClipData.newPlainText("分应用勾选名单", sb.toString()));
+        toast("已导出 " + checkedPkgs.size() + " 个包名到剪贴板");
     }
 
     // d8 对非静态匿名类会 NPE, 监听器用静态类持 Activity 引用。
@@ -1316,21 +1877,6 @@ public class MainActivity extends Activity {
         @Override public void onItemSelected(AdapterView<?> p, View v,
                                              int pos, long id) {
             act.saveSettings();
-        }
-        @Override public void onNothingSelected(AdapterView<?> p) {}
-    }
-
-    private static class AppModeListener
-            implements AdapterView.OnItemSelectedListener {
-        private final MainActivity act;
-        AppModeListener(MainActivity act) { this.act = act; }
-        @Override public void onItemSelected(AdapterView<?> p, View v,
-                                             int pos, long id) {
-            if (pos != act.prefs.getInt("appMode", 0)) {
-                act.prefs.edit().putInt("appMode", pos).apply();
-                act.refreshAppEntry();
-                act.scheduleAutoRestart("分应用模式变更");
-            }
         }
         @Override public void onNothingSelected(AdapterView<?> p) {}
     }
@@ -1995,14 +2541,14 @@ public class MainActivity extends Activity {
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
         styleEditSwitch(nodeFecSwitch);
         editDivider(tunnelForm);
-        // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 obfs,
-        // 同旧版混淆默认开)。look-name 只在选 QUIC/TLS 时露。
+        // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 Chrome
+        // QUIC + www.bing.com, 同脚本默认 look)。look-name 只在选 QUIC/TLS 时露。
         Spinner nodeDisguiseSpinner = spinner(DISGUISE_LABELS,
                 nodeDisguise(old));
         styleEditSpinner(nodeDisguiseSpinner);
         editRow(tunnelForm, "握手伪装", nodeDisguiseSpinner);
-        EditText nodeLookNameEdit = input(old == null ? ""
-                : nodeLookName(old), "www.google.com");
+        EditText nodeLookNameEdit = input(old == null ? "www.bing.com"
+                : nodeLookName(old), "www.bing.com");
         styleEditInput(nodeLookNameEdit);
         LinearLayout disguiseNameBox = editRow(tunnelForm,
                 "伪装域名", nodeLookNameEdit);
@@ -2101,12 +2647,15 @@ public class MainActivity extends Activity {
                         int d = nodeDisguiseSpinner
                                 .getSelectedItemPosition();
                         if ((pos == 2 || pos == 3) && d == 1) {
+                            // QUIC 只配 UDP 向; 切 tcp/fake-tcp 自动
+                            // 跳 TLS (同服务端 look 一套, TCP 形状);
+                            // 脚本默认 look quic 必应, obfs 手动选。
                             lastDisguise[0] = 2;
-                            nodeDisguiseSpinner.setSelection(2);
+                            nodeDisguiseSpinner.setSelection(3);
                             syncDisguiseName.run();
                             toast(TRANSPORT_LABELS[pos]
-                                    + " 须配 TLS 伪装, 已自动切换, "
-                                    + "请确认伪装域名");
+                                    + " 不能配 Chrome QUIC 伪装, "
+                                    + "已自动切换 TLS 伪装, 请确认伪装域名");
                         } else if (pos != 2 && pos != 3 && d == 2) {
                             lastDisguise[0] = 1;
                             nodeDisguiseSpinner.setSelection(1);
@@ -2241,9 +2790,11 @@ public class MainActivity extends Activity {
                             prefs.getInt("ruleMode", 0)));
                     initial = old == null
                             ? "# 当前默认配置, 改完保存以这里为准\n"
-                                    + "transport = \"auto\"\npaths = 4\n\n"
+                                    + "transport = \"auto\"\npaths = 4\n"
+                                    + "look = \"quic\"\n"
+                                    + "look-name = \"www.bing.com\"\n\n"
                                     + "[fec]\nenabled = true\n\n[obfs]\n"
-                                    + "enabled = true\nprefix = \"tls\"\n"
+                                    + "enabled = false\n"
                             : "# 当前生效配置 (密码/服务器等身份字段已省略, 保存时自动忽略)\n"
                                     + buildConfigToml(old,
                                             old.optString("server", ""),
@@ -3847,8 +4398,8 @@ public class MainActivity extends Activity {
                 && (heartbeatSpinner == null
                     || heartbeatSpinner.getSelectedItemPosition()
                         == prefs.getInt("heartbeatMode", 0))
-                && (appModeSpinner2 == null
-                    || appModeSpinner2.getSelectedItemPosition()
+                && (appEnableSwitch == null
+                    || appModeFromSwitches()
                         == prefs.getInt("appMode", 0))
                 && (smartDnsSwitch == null
                     || smartDnsSwitch.isChecked()
@@ -3875,9 +4426,9 @@ public class MainActivity extends Activity {
                 .putInt("heartbeatMode", heartbeatSpinner == null
                         ? prefs.getInt("heartbeatMode", 0)
                         : heartbeatSpinner.getSelectedItemPosition())
-                .putInt("appMode", appModeSpinner2 == null
-                        ? prefs.getInt("appMode", 0)
-                        : appModeSpinner2.getSelectedItemPosition())
+                // appMode 只由分应用双开关监听器落盘, saveSettings
+                // 不覆写 (开关未同步/页面重建时曾把白名单模式冲成 0)。
+                .putInt("appMode", prefs.getInt("appMode", 0))
                 .putBoolean("smartDns", smartDnsSwitch == null
                         ? prefs.getBoolean("smartDns", false)
                         : smartDnsSwitch.isChecked())
@@ -4227,8 +4778,14 @@ public class MainActivity extends Activity {
         i.putExtra("noYamabiko",
                 sel != null && !"tsubasa".equals(nodeType(sel)));
 i.putExtra("integrated", tsu);
-        i.putExtra("bypass", prefs.getString("bypass", ""));
-        i.putExtra("appMode", prefs.getInt("appMode", 0));
+        String bypassList = prefs.getString("bypass", "");
+        int appModeVal = prefs.getInt("appMode", 0);
+        i.putExtra("bypass", bypassList);
+        i.putExtra("appMode", appModeVal);
+        LogBus.add("分应用传参: appMode=" + appModeVal
+                + " (" + APP_MODES[Math.max(0, Math.min(2, appModeVal))]
+                + "), 名单 " + (bypassList == null || bypassList.isEmpty()
+                        ? 0 : bypassList.split(",").length) + " 个");
         i.putExtra("specSet", specSet);
         i.putExtra("coreSocksPort", specCoreSocksPort);
         i.putExtra("xrayPort", specXrayPort);
@@ -5026,7 +5583,7 @@ i.putExtra("integrated", tsu);
     // look 与 obfs 不共用: look 开时 obfs 有效值恒关 (显示/配置/链接
     // 都按有效值, 不出现两边都开)。
     private static boolean nodeObfs(JSONObject n) {
-        if (n == null) return true;
+        if (n == null) return false;
         String look = nodeLook(n);
         if (!look.isEmpty() && !"none".equals(look)) return false;
         Boolean b = advTomlBool(n, "obfs.enabled");
@@ -5059,8 +5616,9 @@ i.putExtra("integrated", tsu);
 
     // 伪装单选下标: 0 关闭 1 QUIC 2 TLS 3 obfs (互斥)。
     // 按实际生效值判 (粘贴优先): look 开优先于 obfs; 无 look 看
-    // obfs 有效值; 新建 (null) 默认 obfs 同旧版混淆默认开。
+    // obfs 有效值; 新建 (null) 默认 Chrome QUIC 同脚本默认 look。
     private static int nodeDisguise(JSONObject n) {
+        if (n == null) return 1;
         String look = nodeLook(n).trim().toLowerCase(Locale.ROOT);
         if ("quic".equals(look)) return 1;
         if ("tls".equals(look)) return 2;
@@ -7282,7 +7840,8 @@ i.putExtra("integrated", tsu);
                     ? "临时SOCKS隧道" : "SOCKS代理", url, socks));
         }
         boolean github = url.startsWith("https://github.com/")
-                || url.startsWith("https://api.github.com/");
+                || url.startsWith("https://api.github.com/")
+                || url.startsWith("https://raw.githubusercontent.com/");
         // 线路顺序统一: 隧道 (临时 SOCKS) > 直连 > 镜像。镜像是
         // 第三方, 只作最后兜底 (其来源的 digest 未独立验证, 下载
         // 完成日志/状态会标注)。直连被墙时靠 connectTimeoutFor
@@ -8491,11 +9050,7 @@ i.putExtra("integrated", tsu);
         sw.setFocusable(true);
         // 开/关状态色分明: 开轨道 accent, 关轨道灰; 以前两态同色
         // 只靠滑块位置, 点了也看不出变没变。
-        int[][] states = {{android.R.attr.state_checked}, {}};
-        sw.setTrackTintList(new android.content.res.ColorStateList(
-                states, new int[]{ACCENT, SWITCHOFF}));
-        sw.setThumbTintList(new android.content.res.ColorStateList(
-                states, new int[]{Color.WHITE, SWITCHOFF}));
+        styleSwitchColors(sw);
         sw.setPadding(0, dp(8), 0, dp(8));
         parent.addView(sw);
         return sw;

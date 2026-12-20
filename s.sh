@@ -23,7 +23,7 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.5
+SCRIPT_VERSION=9.6
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -356,13 +356,16 @@ do_install() {
         save_conf
         echo "检测到旧版安装，沿用旧端口 $PORT 和旧密码，配置已迁移到 $CONF"
     else
+        # 新装默认 look quic + 必应 (国内可连/支持 HTTP3), obfs 关 (互斥);
+        # 老安装/旧版迁移走上面分支继承原配置, 不强制改。
+        LOOK=quic; LOOKSITE=www.bing.com:443; OBFS=0
         ask "端口" "20000"; PORT="$REPLY"
         case "$PORT" in ''|*[!0-9]*) die "端口无效"; return;; esac
         PASSWORD=$(gen_password)
         PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
-        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、端口跳跃时间 10m, 菜单 [3] 可改"
+        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、端口跳跃时间 10m、look QUIC伪装 www.bing.com:443 (obfs 关), 菜单 [3] 可改站点/关"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -458,7 +461,7 @@ do_rc3_menu() {
         echo "----- rc3 新功能 (服务端) -----"
         echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 手动输入如 20000-20007, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
-        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 与 obfs 不共用, 须 App 同开 look+look-name)"
+        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 新装默认开 www.bing.com:443, 可改站点/off关, 与 obfs 不共用, 须 App 同开 look+look-name)"
         echo " 4. 端口跳跃时间 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
         echo " 6. FEC (当前 $(onoff "$FEC"))"
@@ -485,10 +488,12 @@ do_rc3_menu() {
             2) ask "max-rate 如 100M (空=不限)" "$MAXRATE"
                case "$REPLY" in ''|[0-9]*[kMG]|[0-9]*) MAXRATE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
-            3) if [ -n "$LOOK" ]; then LOOK=""; LOOKSITE=""; echo "look 已关 (obfs 保持关, 要开选 7)"
-               else ask "look-site 真站点 host:port (如 example.com:443)" ""
-                    case "$REPLY" in *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开, obfs 已自动关 (不共用)";; *) die "须 host:port"; continue;; esac
-               fi; apply_rc3;;
+            3) ask "look-site 真站点 host:port (off=关, 回车保持)" "${LOOKSITE:-www.bing.com:443}"
+               case "$REPLY" in
+                   off|0) LOOK=""; LOOKSITE=""; echo "look 已关 (obfs 保持关, 要开选 7)";;
+                   *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开 $LOOKSITE, obfs 已自动关 (不共用)";;
+                   *) die "须 host:port 或 off"; continue;;
+               esac; apply_rc3;;
             4) ask "端口跳跃时间 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
                case "$REPLY" in off|0) HOP=off;; [0-9]*[smh]) HOP="$REPLY";; *) die "格式无效, 如 10m 或 off"; continue;; esac
                apply_rc3;;

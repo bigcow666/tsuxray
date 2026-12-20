@@ -147,6 +147,9 @@ public class TunService extends VpnService {
         int port = intent != null ? intent.getIntExtra("port", -1) : -1;
         String bypass = intent != null ? intent.getStringExtra("bypass") : "";
         int appMode = intent != null ? intent.getIntExtra("appMode", 0) : 0;
+        log("TunService 收到: appMode=" + appMode + ", 名单 "
+                + (bypass == null || bypass.isEmpty()
+                        ? 0 : bypass.split(",").length) + " 个");
         boolean integrated = intent != null
                 && "integrated".equals(intent.getStringExtra("mode"));
         intentGojniSelected = intent != null
@@ -231,20 +234,26 @@ public class TunService extends VpnService {
                     log("TUN 白名单包名无效: " + pkg);
                 }
             }
+            log("TUN 白名单个数: " + added + " 个应用进 TUN");
             if (added == 0) log("警告: 白名单为空, 没有应用走 TUN");
         } else {
             builder.addDisallowedApplication(getPackageName());
             if (appMode == 2) {
+                int bypassed = 0;
                 for (String pkg : bypass.split("[,，\\s]+")) {
                     pkg = pkg.trim();
                     if (pkg.isEmpty() || pkg.equals(getPackageName())) continue;
                     try {
                         builder.addDisallowedApplication(pkg);
+                        bypassed++;
                         log("TUN 绕过: " + pkg);
                     } catch (Exception e) {
                         log("TUN 绕过包名无效: " + pkg);
                     }
                 }
+                log("TUN 绕过个数: " + bypassed + " 个应用不进 TUN");
+            } else {
+                log("TUN 全部应用模式: 除本应用外全部进 TUN");
             }
         }
         return builder.establish();
