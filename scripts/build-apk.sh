@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build TsuXray APK (arm64). Tunnel core is built-in only: the gomobile
-# integrated core (mobile.aar, tsubasa/yamabiko v1.0.0-rc.3 + Android TUN)
+# integrated core (mobile.aar, tsubasa/yamabiko 300.04 + Android TUN)
 # must be supplied locally, it is not downloaded and not stored in git.
 # Xray core, hev-socks5-tunnel and geodata are downloaded at build time.
 set -euo pipefail

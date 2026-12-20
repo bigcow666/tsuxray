@@ -147,6 +147,11 @@ public class TunService extends VpnService {
         int port = intent != null ? intent.getIntExtra("port", -1) : -1;
         String bypass = intent != null ? intent.getStringExtra("bypass") : "";
         int appMode = intent != null ? intent.getIntExtra("appMode", 0) : 0;
+        String tunAddr = intent != null
+                ? intent.getStringExtra("tunAddr") : null;
+        if (tunAddr == null || tunAddr.isEmpty()) tunAddr = "10.9.0.2";
+        boolean ipv6Tunnel = intent != null
+                && intent.getBooleanExtra("ipv6Tunnel", false);
         log("TunService 收到: appMode=" + appMode + ", 名单 "
                 + (bypass == null || bypass.isEmpty()
                         ? 0 : bypass.split(",").length) + " 个");
@@ -166,7 +171,8 @@ public class TunService extends VpnService {
         }
         if (integrated) {
             startTunIntegrated(configFile == null ? "config.toml" : configFile,
-                    bypass == null ? "" : bypass, appMode);
+                    bypass == null ? "" : bypass, appMode,
+                    tunAddr, ipv6Tunnel);
         } else if (port <= 0) {
             log("TUN 启动失败: 未收到 Xray 入站端口");
             event("failed", "");
@@ -184,7 +190,9 @@ public class TunService extends VpnService {
     // 只有 MTU 不同: hev 1500, 集成核心 1380 与配置 tun-mtu=1380
     // 对齐 (隧道封装开销后不分片, 核心 netstack 按 1380 建栈)。
     private ParcelFileDescriptor establishTun(int mtu, String bypass,
-                                          int appMode, boolean integrated)
+                                          int appMode, boolean integrated,
+                                          String tunAddr,
+                                          boolean ipv6Tunnel)
             throws Exception {
         Builder builder = new Builder();
         builder.setSession("TsuXray");
@@ -202,11 +210,27 @@ public class TunService extends VpnService {
         // 回不来, 表现为只有走 stream 的 TG 能连、DNS 全死。hev
         // 路径包不进隧道, 保持 172.19.0.1 与 hev.yml 对齐。
         if (integrated) {
-            builder.addAddress("10.9.0.2", 24);
+            // 节点隧道地址 (默认 10.9.0.2, 互通各设备不同),
+            // 与配置 tun-addr 一致。
+            builder.addAddress(tunAddr, 24);
         } else {
             builder.addAddress("172.19.0.1", 30);
         }
-        builder.addAddress("fd00::2", 128);
+        // IPv6 允许档 (300.04 走隧道): 地址 fd09::<末段> 与配置
+        // tun-addr 双地址一致, ::/0 路由进 TUN 走隧道; 其余
+        // 档保持 fd00::2/128 只收不漏 (核心 block)。
+        if (integrated && ipv6Tunnel) {
+            int last = 2;
+            try {
+                last = Integer.parseInt(
+                        tunAddr.substring(tunAddr.lastIndexOf('.') + 1));
+            } catch (Exception ignored) {}
+            builder.addAddress("fd09::" + Integer.toHexString(last), 64);
+            log("TUN IPv6 允许档: " + tunAddr + " + fd09::"
+                    + Integer.toHexString(last) + "/64, ::/0 走隧道");
+        } else {
+            builder.addAddress("fd00::2", 128);
+        }
         for (String route : PUBLIC_ROUTES) {
             int slash = route.indexOf('/');
             builder.addRoute(route.substring(0, slash),
@@ -262,7 +286,7 @@ public class TunService extends VpnService {
     private synchronized void startTun(int port, String bypass, int appMode) {
         integratedMode = false;
         try {
-            tunFd = establishTun(1500, bypass, appMode, false);
+            tunFd = establishTun(1500, bypass, appMode, false, "10.9.0.2", false);
             if (tunFd == null) {
                 log("TUN 建立失败: establish 返回 null");
                 event("failed", "");
@@ -364,7 +388,7 @@ public class TunService extends VpnService {
     // (auto 回退最长约 8 秒 + Argon2), 放工作线程, 主线程不卡,
     // 心跳线程照常广播供 CoreService 判活。
     private void startTunIntegrated(String configFile, String bypass,
-                                    int appMode) {
+            int appMode, String tunAddr, boolean ipv6Tunnel) {
         integratedMode = true;
         integratedStarted = false;
         integratedStopping = false;
@@ -377,7 +401,7 @@ public class TunService extends VpnService {
                 File cfgFile = new File(getFilesDir(), configFile);
                 String config = new String(Files.readAllBytes(cfgFile.toPath()),
                         StandardCharsets.UTF_8);
-                tunFd = establishTun(1380, bypass, appMode, true);
+                tunFd = establishTun(1380, bypass, appMode, true, tunAddr, ipv6Tunnel);
                 if (tunFd == null) {
                     log("TUN 建立失败: establish 返回 null (集成模式)");
                     event("failed", "");

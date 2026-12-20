@@ -48,6 +48,8 @@ final class ControlPort {
             if (used != null && used.contains(p)) continue;
             if (isFree(p)) return p;
         }
-        return 9301;
+        // 全段被占的极端兜底也不写死固定口 (分身必撞): 随机返一个,
+        // 绑定失败由调用方启动失败/复查路径处理。
+        return RANGE_LO + RNG.nextInt(RANGE_HI - RANGE_LO);
     }
 }

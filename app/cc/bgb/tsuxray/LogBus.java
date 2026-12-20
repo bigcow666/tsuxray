@@ -71,6 +71,7 @@ public final class LogBus {
     private static int heldNormal = 0;
     private static int heldPriority = 0;
     private static int heldNoise = 0;
+    private static int v6Conns = 0; // 期间 IPv6 连接数 (聚合行报)
     private static long lastSummary = 0;
 
     private LogBus() {}
@@ -225,6 +226,38 @@ public final class LogBus {
         return 0;
     }
 
+    // 目标是 IPv6 的连接行: [conn] 建立/断开/拨号失败 (集成核心)
+    // 与 Xray accepted/rejected (普通节点)。目标含至少两个冒号的
+    // 十六进制段即 v6 字面 (域名/IPv4 只有一个端口冒号)。
+    static boolean isV6ConnLine(String line) {
+        if (line == null) return false;
+        boolean conn = line.contains("[conn] 建立")
+                || line.contains("[conn] 断开")
+                || line.contains("[conn] 拨号失败")
+                || line.contains("accepted tcp:")
+                || line.contains("accepted udp:")
+                || line.contains("rejected tcp:")
+                || line.contains("rejected udp:");
+        if (!conn) return false;
+        for (String tok : line.split("[\\s()]+")) {
+            int colons = 0;
+            for (int i = 0; i < tok.length(); i++) {
+                if (tok.charAt(i) == ':') colons++;
+            }
+            // tcp:[v6]:443 / [v6]:443 / name 后的 [v6]:443 都 >=3 个冒号;
+            // 裸 v6:port 也 >=3。IPv4/域名目标只有 1-2 个 (含 tcp: 前缀)。
+            if (colons >= 3 && tok.matches(".*[0-9a-fA-F]*:[0-9a-fA-F]*:.*")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String markV6(String line) {
+        return isV6ConnLine(line) && !line.contains("[IPv6]")
+                ? line + " [IPv6]" : line;
+    }
+
     private static void flushWriterLocked() {
         if (writer == null || pendingFlush == 0) return;
         try {
@@ -268,10 +301,12 @@ public final class LogBus {
         if (held == 0 || now - lastSummary < SUMMARY_EVERY_MS) return;
         appendLocked(emit, stamp("连接日志限流聚合: 省略普通连接 " + heldNormal
                 + " 条, 异常连接 " + heldPriority + " 条, Xray 逐连接噪声 "
-                + heldNoise + " 条"));
+                + heldNoise + " 条"
+                + (v6Conns > 0 ? ", 期间 IPv6 连接 " + v6Conns + " 条" : "")));
         heldNormal = 0;
         heldPriority = 0;
         heldNoise = 0;
+        v6Conns = 0;
         lastSummary = now;
     }
 
@@ -289,6 +324,10 @@ public final class LogBus {
             }
             flushSummaryLocked(emit, now);
             int kind = classify(line);
+            boolean v6 = isV6ConnLine(line);
+            if (v6 && (line.contains("[conn] 建立")
+                    || line.contains(" accepted "))) v6Conns++;
+            line = markV6(line);
             boolean allow;
             if (kind == 3) {
                 heldNoise++;
@@ -337,6 +376,7 @@ public final class LogBus {
         heldNormal = 0;
         heldPriority = 0;
         heldNoise = 0;
+        v6Conns = 0;
         lastSummary = 0;
         pendingFlush = 0;
         flushScheduled = false;

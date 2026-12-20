@@ -76,6 +76,8 @@ public class CoreService extends Service {
         volatile boolean integratedRestartScheduled;
         String bypass = "";
         int appMode = 0;
+        String tunAddr = "10.9.0.2";
+        boolean ipv6Tunnel = false;
         volatile Process process;
         volatile Process xrayProcess;
         volatile boolean listening;
@@ -752,6 +754,9 @@ public class CoreService extends Service {
         String b = intent.getStringExtra("bypass");
         s.bypass = b == null ? "" : b;
         s.appMode = intent.getIntExtra("appMode", 0);
+        String ta = intent.getStringExtra("tunAddr");
+        s.tunAddr = ta == null || ta.isEmpty() ? "10.9.0.2" : ta;
+        s.ipv6Tunnel = intent.getBooleanExtra("ipv6Tunnel", false);
         return s;
     }
 
@@ -768,6 +773,8 @@ public class CoreService extends Service {
                 .putInt("runtimePort", s.userPort)
                 .putString("runtimeBypass", s.bypass)
                 .putInt("runtimeAppMode", s.appMode)
+                .putString("runtimeTunAddr", s.tunAddr)
+                .putBoolean("runtimeIpv6Tunnel", s.ipv6Tunnel)
                 .putBoolean("runtimeNoYamabiko", s.noYamabiko)
                 .putBoolean("runtimeIntegrated", s.integrated)
                 .putInt("activePortSet", s.set)
@@ -798,6 +805,9 @@ public class CoreService extends Service {
         if (s.integrated) s.tunEnabled = true;
         s.bypass = prefs.getString("runtimeBypass", "");
         s.appMode = prefs.getInt("runtimeAppMode", 0);
+        String rta = prefs.getString("runtimeTunAddr", "10.9.0.2");
+        s.tunAddr = rta == null || rta.isEmpty() ? "10.9.0.2" : rta;
+        s.ipv6Tunnel = prefs.getBoolean("runtimeIpv6Tunnel", false);
         return s;
     }
 
@@ -2056,6 +2066,8 @@ public class CoreService extends Service {
         ti.putExtra("port", s.xrayPort);
         ti.putExtra("bypass", s.bypass);
         ti.putExtra("appMode", s.appMode);
+        ti.putExtra("tunAddr", s.tunAddr);
+        ti.putExtra("ipv6Tunnel", s.ipv6Tunnel);
         LogBus.add("CoreService 拉 TUN: appMode=" + s.appMode
                 + ", 名单 " + (s.bypass == null || s.bypass.isEmpty()
                         ? 0 : s.bypass.split(",").length) + " 个");

@@ -165,9 +165,24 @@ public class MainActivity extends Activity {
     // IPv6 三档: 0 自动 (全部禁走代理的 IPv6 逼回 IPv4, 对齐
     // v2rayNG 默认关 IPv6; 普通节点放行时 TG 等硬编码 IPv6 DC
     // 经代理拨 IPv6 易卡住预加载/自动播)
-    // 1 禁止 (全部公网 IPv6 拒绝, 逼回 IPv4) 2 允许 (不拦截)
+    // 1 禁止 (全部公网 IPv6 拒绝, 逼回 IPv4)
+    // 2 允许 (300.04: route.ipv6=tunnel, IPv6 走隧道, 服务端须
+    // 300.04 且带隧道 IPv6; 普通节点真允许走代理, 纯 v6 可连)
+    // 旧 2 允许直连 (direct) 与旧 3 隧道都迁到新 2 允许。
     private static final String[] IPV6_MODES =
-            {"自动 (逼回 IPv4)", "禁止 (全部逼回 IPv4)", "允许"};
+            {"自动 (逼回 IPv4)", "禁止 (全部逼回 IPv4)",
+                    "允许 (IPv6 走代理/隧道)"};
+
+    static int migrateIpv6Mode(int v) {
+        return v == 1 ? 1 : (v == 2 || v == 3) ? 2 : 0;
+    }
+
+    private int ipv6ModePref() {
+        int v = prefs.getInt("ipv6Mode", 0);
+        int m = migrateIpv6Mode(v);
+        if (m != v) prefs.edit().putInt("ipv6Mode", m).apply();
+        return m;
+    }
     private static final String[] APP_MODES = {"全部应用", "白名单只代理选中", "绕过选中"};
     private static final String[] LOG_LEVELS = {"info", "warning", "error"};
     // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
@@ -927,7 +942,7 @@ public class MainActivity extends Activity {
         ruleSpinner = spinner(RULE_MODES, prefs.getInt("ruleMode", 0));
         ruleCard.addView(ruleSpinner);
         ruleCard.addView(label("IPv6"));
-        ipv6Spinner = spinner(IPV6_MODES, prefs.getInt("ipv6Mode", 0));
+        ipv6Spinner = spinner(IPV6_MODES, ipv6ModePref());
         ruleCard.addView(ipv6Spinner);
         smartDnsSwitch = switchRow(ruleCard,
                 "智能判断 / 智能 DNS (默认关, 连接失败请关闭此项; 优先级 ③ 最低, 只在国内直连档兜底: 国内域名国内解析、未知域名隧道探针分类)",
@@ -2531,7 +2546,21 @@ public class MainActivity extends Activity {
         int typeIdx = Math.max(0, indexOf(NODE_TYPES, oldType));
         Spinner typeSpinner = spinner(NODE_TYPE_LABELS, typeIdx);
         EditText remark = input(old == null ? "" : old.optString("remark", ""), "如 新加坡");
-        EditText server = input(old == null ? "" : old.optString("server", ""), "IP:端口 或 域名:端口");
+        // 地址/端口分开填: 地址框不带端口, IPv6 不带括号;
+        // 存量节点 server 拆开回填, 保存拼回原格式 (v6 加括号)。
+        String initHost = "", initPort = "";
+        if (old != null) {
+            try {
+                String[] hp0 = splitHostPort(
+                        old.optString("server", ""));
+                initHost = hp0[0]; initPort = hp0[1];
+            } catch (Exception ignored) {
+                initHost = old.optString("server", "");
+            }
+        }
+        EditText server = input(initHost, "IP、域名或 IPv6");
+        EditText serverPort = input(initPort, "端口");
+        serverPort.setInputType(InputType.TYPE_CLASS_NUMBER);
         EditText password = input(old == null ? "" : old.optString("password", ""), "密码 / UUID");
 
         // 隧道节点表单: FEC/混淆/传输, 新建默认开/开/auto。
@@ -2732,6 +2761,15 @@ public class MainActivity extends Activity {
         tunnelForm.addView(pathsRow);
         editDivider(tunnelForm);
         editNote(tunnelForm, "1–8 路, 默认 4 路。");
+        // 隧道地址自定义: 空=10.9.0.2 不变; 客户端互通时各设备
+        // 填不同 (如 10.9.0.3), IPv6 地址随之 fd09::3。旧服务端
+        // (rc2.5/rc3) 填非默认地址也能连 (网关 NAT 整个 /24)。
+        EditText nodeTunAddrEdit = input(old == null ? ""
+                : old.optString("tunAddr", ""), "空=10.9.0.2");
+        styleEditInput(nodeTunAddrEdit);
+        editRow(tunnelForm, "隧道地址", nodeTunAddrEdit);
+        editNote(tunnelForm,
+                "空=10.9.0.2; 互通时各设备填不同, 如 10.9.0.3。");
 
         // 常用参数 + 高级 TOML 粘贴: 高级表单堆已删, 常用只留
         // max-rate/hop (paths/伪装在上面隧道参数区下拉调);
@@ -2909,6 +2947,8 @@ public class MainActivity extends Activity {
         editRow(basicCard, "节点名称", remark);
         styleEditInput(server);
         editRow(basicCard, "服务器地址", server);
+        styleEditInput(serverPort);
+        editRow(basicCard, "服务器端口", serverPort);
         styleEditInput(password);
         editRow(basicCard, "连接密钥", password);
         LinearLayout tunnelCard = editCard(form, "高级网络选项");
@@ -2994,14 +3034,32 @@ public class MainActivity extends Activity {
             dw.setWindowAnimations(android.R.style.Animation_Translucent);
         }
         saveBtn.setOnClickListener(v -> {
-                    String srv = server.getText().toString().trim();
+                    String hostIn = server.getText().toString().trim();
+                    if (hostIn.startsWith("[") && hostIn.endsWith("]"))
+                        hostIn = hostIn.substring(1,
+                                hostIn.length() - 1).trim();
+                    String portIn = serverPort.getText().toString().trim();
+                    String srv = hostPortText(hostIn, portIn);
                     String type = NODE_TYPES[typeSpinner.getSelectedItemPosition()];
                     try {
+                        if (hostIn.isEmpty())
+                            throw new Exception("服务器地址为空");
+                        int portNum;
+                        try {
+                            portNum = Integer.parseInt(portIn);
+                        } catch (Exception e2) {
+                            throw new Exception("服务器端口不对: "
+                                    + portIn);
+                        }
+                        if (portNum < 1 || portNum > 65535)
+                            throw new Exception("服务器端口须 1-65535");
+                        srv = hostPortText(hostIn,
+                                String.valueOf(portNum));
                         splitHostPort(srv);
                         JSONObject n = new JSONObject();
                         String r = remark.getText().toString().trim();
                         n.put("type", type);
-                        n.put("remark", r.isEmpty() ? hostOf(srv) : r);
+                        n.put("remark", r.isEmpty() ? hostIn : r);
                         n.put("server", srv);
                         n.put("password", password.getText().toString());
                         if ("tsubasa".equals(type)) {
@@ -3074,6 +3132,11 @@ public class MainActivity extends Activity {
                         n.put("streamsUdp", nodeStreamsUdpSwitch.isChecked());
                         n.put("transport", TRANSPORTS[
                                 nodeTransportSpinner.getSelectedItemPosition()]);
+                        String tunAddr = nodeTunAddrEdit.getText()
+                                .toString().trim();
+                        if (!tunAddr.isEmpty())
+                            parseTunAddr(tunAddr); // 坏值保存时就报
+                        n.put("tunAddr", tunAddr);
                         JSONObject adv = new JSONObject();
                         // 界面已删的高级键保留旧值不丢; 旧 TOML-only
                         // 节点的过期表单 adv 不带入 (以 TOML 为准)。
@@ -4240,7 +4303,7 @@ public class MainActivity extends Activity {
             // (下次切普通节点/手动重启时自然生效)。
             return "integrated|"
                     + prefs.getInt("ruleMode", 0) + "|"
-                    + prefs.getInt("ipv6Mode", 0) + "|"
+                    + ipv6ModePref() + "|"
                     + prefs.getInt("heartbeatMode", 0) + "|"
                     + fecTargetText() + "|"
                     + prefs.getBoolean("smartDns", false) + "|"
@@ -4252,7 +4315,7 @@ public class MainActivity extends Activity {
                 + prefs.getString("port", "1080") + "|"
                 + prefs.getBoolean("tun", true) + "|"
                 + prefs.getInt("ruleMode", 0) + "|"
-                + prefs.getInt("ipv6Mode", 0) + "|"
+                + ipv6ModePref() + "|"
                 + prefs.getInt("logLevel", 0) + "|"
                 + prefs.getInt("heartbeatMode", 0) + "|"
                 + prefs.getString("manualRules", "") + "|"
@@ -4390,7 +4453,7 @@ public class MainActivity extends Activity {
                     == prefs.getInt("ruleMode", 0)
                 && (ipv6Spinner == null
                     || ipv6Spinner.getSelectedItemPosition()
-                        == prefs.getInt("ipv6Mode", 0))
+                        == ipv6ModePref())
                 && (logSpinner == null
                     || logSpinner.getSelectedItemPosition()
                         == prefs.getInt("logLevel", 0))
@@ -4417,7 +4480,7 @@ public class MainActivity extends Activity {
                 .putBoolean("tun", tunSwitch.isChecked())
                 .putInt("ruleMode", ruleSpinner.getSelectedItemPosition())
                 .putInt("ipv6Mode", ipv6Spinner == null
-                        ? prefs.getInt("ipv6Mode", 0)
+                        ? ipv6ModePref()
                         : ipv6Spinner.getSelectedItemPosition())
                 .putInt("logLevel", logSpinner == null
                         ? prefs.getInt("logLevel", 0)
@@ -4708,7 +4771,7 @@ public class MainActivity extends Activity {
                     + new String[]{"split", "global", "direct"}[ruleMode]
                     + "), control=127.0.0.1:" + specControlPort
                     + ", MTU 1380, 更新走临时 SOCKS");
-            int ipv6Mode = prefs.getInt("ipv6Mode", 0);
+            int ipv6Mode = ipv6ModePref();
             try {
                 LogBus.add("手动分流规则 " + parseManualRules(
                         prefs.getString("manualRules", "")).size()
@@ -4716,10 +4779,11 @@ public class MainActivity extends Activity {
                         + (prefs.getBoolean("smartDns", false) ? "开" : "关"));
             } catch (Exception ignored) {}
             LogBus.add("IPv6: 集成配置 route.ipv6="
-                    + (ipv6Mode == 2 ? "direct (允许, 绕隧道直连)"
+                    + (ipv6Mode == 2
+                            ? "tunnel (允许, 走隧道, 须 300.04 服务端)"
                             : "block (自动/禁止, 隧道内拒绝逼回 IPv4)"));
         } else {
-            LogBus.add(ipv6LogLine(prefs.getInt("ipv6Mode", 0),
+            LogBus.add(ipv6LogLine(ipv6ModePref(),
                     "tsubasa".equals(type)));
             LogBus.add("普通节点内部端口随机: Xray 入站 " + specXrayPort
                     + ", IPv6 改写 " + specV6Port
@@ -4790,6 +4854,9 @@ i.putExtra("integrated", tsu);
         int appModeVal = prefs.getInt("appMode", 0);
         i.putExtra("bypass", bypassList);
         i.putExtra("appMode", appModeVal);
+        i.putExtra("tunAddr", tsu ? nodeTunAddr(sel) : "10.9.0.2");
+        i.putExtra("ipv6Tunnel", tsu
+                && "tunnel".equals(effectiveRouteIpv6(sel)));
         LogBus.add("分应用传参: appMode=" + appModeVal
                 + " (" + APP_MODES[Math.max(0, Math.min(2, appModeVal))]
                 + "), 名单 " + (bypassList == null || bypassList.isEmpty()
@@ -5186,7 +5253,10 @@ i.putExtra("integrated", tsu);
         return (forDisplay ? "" : "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
                 + "password = \"" + tomlEscape(password) + "\"\n"
                 + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
-                + "tun-addr = \"10.9.0.2/24\"\n")
+                + "tun-addr = \"" + nodeTunAddr(node) + "/24"
+                + (integrated && "tunnel".equals(effectiveRouteIpv6(node))
+                        ? "," + nodeTunAddr6(node) + "/64" : "")
+                + "\"\n")
                 + (integrated && advVal(node, "tun-mtu").isEmpty()
                         && !advTomlHasKey(node, "tun-mtu")
                         ? "tun-mtu = 1380\n" : "")
@@ -5245,15 +5315,16 @@ i.putExtra("integrated", tsu);
                         : "tcp = " + nodeStreams(node) + "\n")
                 + (advTomlHasKey(node, "streams.udp") ? ""
                         : "udp = " + nodeStreamsUdp(node) + "\n")
-                // IPv6 三档映射: 允许=direct (绕隧道直连), 自动/
-                // 禁止=block (隧道内拒绝逼回 IPv4); 改档保留重启。
+                // IPv6 档位映射: 允许=tunnel (300.04 走隧道),
+                // 自动/禁止=block (隧道内拒绝逼回 IPv4);
+                // 改档保留重启。
                 + (integrated
                         ? "\n[route]\n"
                                 + (advVal(node, "route.ipv6").isEmpty()
                         && !advTomlHasKey(node, "route.ipv6")
                                         ? "ipv6 = \""
-                                                + (prefs.getInt("ipv6Mode", 0) == 2
-                                                        ? "direct" : "block")
+                                                + (ipv6ModePref() == 2
+                                                        ? "tunnel" : "block")
                                                 + "\"\n"
                                         : "")
                                 + advLines(node, "route")
@@ -5338,6 +5409,8 @@ i.putExtra("integrated", tsu);
         // v6loop 回第二入站 (routeOnly:false 目标改域名) 再 v4rewrite
         // 本地解析 IPv4 经 dialerProxy 交 proxy。IPv4 来源连接不解析、
         // 直达 proxy (最初行为), 避免所有国外域名都等 DoH 解析拖慢建连。
+        // 允许档真允许: 不改写、不 block IPv6, 字面 v6 与
+        // AAAA 域名按规则走 proxy (国内分流仍 direct)。
         boolean rewrite = mode != 2 && ipv6Mode != 2;
         boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
         rules.append("{\"type\":\"field\",\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},");
@@ -5401,8 +5474,9 @@ i.putExtra("integrated", tsu);
     }
 
     static String ipv6LogLine(int ipv6Mode, boolean tsubasa) {
+        ipv6Mode = migrateIpv6Mode(ipv6Mode);
         if (ipv6Mode == 1) return "IPv6: 禁止, 域名底层改写 IPv4, 字面 IPv6 拒绝";
-        if (ipv6Mode == 2) return "IPv6: 允许, 不拦截";
+        if (ipv6Mode == 2) return "IPv6: 允许, 普通节点 IPv6 走代理 (纯 v6 站可连)";
         return "IPv6: 自动, 域名底层改写 IPv4, 字面 IPv6 拒绝 (对齐 v2rayNG 默认关 IPv6)";
     }
 
@@ -5415,9 +5489,11 @@ i.putExtra("integrated", tsu);
         if (dnsDirect.isEmpty()) dnsDirect = DEFAULT_DNS_DIRECT;
         String dnsProxy = dnsProxyInput.getText().toString().trim();
         if (dnsProxy.isEmpty()) dnsProxy = "https://1.1.1.1/dns-query";
-        int ipv6Mode = ipv6Spinner == null ? prefs.getInt("ipv6Mode", 0)
+        int ipv6Mode = ipv6Spinner == null ? ipv6ModePref()
                 : ipv6Spinner.getSelectedItemPosition();
         String rules = buildRules(mode, ipv6Mode, tsubasa, manualRules());
+        // 允许档真允许: 不改写、不 block IPv6, 字面 v6 与
+        // AAAA 域名按规则走 proxy (国内分流仍 direct)。
         boolean rewrite = mode != 2 && ipv6Mode != 2;
         boolean v6loop = rewrite || (ipv6Mode == 1 && mode == 2);
         // 主入站 routeOnly:true 同时看域名与原始 IP, 只把 IPv6 来源送
@@ -5476,7 +5552,7 @@ i.putExtra("integrated", tsu);
             dnsServers.append(",").append(dnsServerJson(dnsProxy2, null, null, "dns-proxy", false));
         }
         String cfg = "{\"log\":{\"loglevel\":\"" + logLevel + "\"},"
-                + "\"dns\":{\"queryStrategy\":\"UseIPv4\",\"serveStale\":true,"
+                + "\"dns\":{\"queryStrategy\":\"" + (ipv6Mode == 2 ? "UseIP" : "UseIPv4") + "\",\"serveStale\":true,"
                 + "\"serveExpiredTTL\":3600,\"enableParallelQuery\":true,"
                 + "\"disableFallbackIfMatch\":true,\"servers\":["
                 + dnsServers + "]},"
@@ -5491,7 +5567,7 @@ i.putExtra("integrated", tsu);
                 + "],"
                 + "\"outbounds\":["
                 + proxyOutboundJson(node, socksPort) + ","
-                + "{\"tag\":\"direct\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"UseIPv4\"}}},"
+                + "{\"tag\":\"direct\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"" + (ipv6Mode == 2 ? "UseIP" : "UseIPv4") + "\"}}},"
                 + "{\"tag\":\"dns-out\",\"protocol\":\"dns\"},"
                 // block 不能用 blackhole: 它接住连接吞数据挂等超时, App 不回退
                 // IPv4 (真机 YouTube 连不上反复重试 IPv6)。freedom finalRules
@@ -5521,8 +5597,14 @@ i.putExtra("integrated", tsu);
     }
 
     private static String sniLine(String server) {
-        String host = hostOf(server);
-        return host.matches(".*[a-zA-Z].*")
+        String host = hostOf(server).trim();
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+        // IP 字面量不写 tcp-sni: v6 含 a-f 字母会被误判成域名生成假 SNI。
+        boolean ipLiteral = host.contains(":")
+                || host.matches("[0-9]+(\\.[0-9]+){3}");
+        return !ipLiteral && host.matches(".*[a-zA-Z].*")
                 ? "tcp-sni = \"" + tomlEscape(host) + "\"\n" : "";
     }
 
@@ -5705,7 +5787,7 @@ i.putExtra("integrated", tsu);
         {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
         {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
         {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},
-        {"route.ipv6", "route.ipv6 block/direct (空=按 App 设置)", "s"},
+        {"route.ipv6", "route.ipv6 block/direct/tunnel (空=按 App 设置)", "s"},
         {"route.split", "route.split system/client (官方 system, 慎改) [安卓不生效-桌面参数]", "s"},
         {"names.enabled", "names.enabled true/false (官方 true) [安卓不生效-桌面参数]", "b"},
         {"names.auto", "names.auto true/false (官方 true) [安卓不生效-桌面参数]", "b"},
@@ -5962,6 +6044,39 @@ i.putExtra("integrated", tsu);
             if (full.equals(fullKey)) return true;
         }
         return false;
+    }
+
+    // TOML 粘贴段内键的值 (fullKey 如 route.ipv6), 无则空串;
+    // 同键最后一遍为准 (粘贴优先口径)。
+    private static String advTomlSectionValue(JSONObject n,
+            String fullKey) {
+        if (!advTomlMode(n)) return "";
+        String section = "";
+        String out = "";
+        int depth = 0;
+        for (String raw : normalizeAdvToml(
+                n.optString("advToml", ""), false).split("\n")) {
+            String line = raw.trim();
+            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String secName = tomlSectionName(line);
+            if (secName != null) { section = secName; continue; }
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            depth = Math.max(0, tomlBracketDelta(
+                    line.substring(eq + 1)));
+            String key = line.substring(0, eq).trim();
+            String full = section.isEmpty() ? key : section + "." + key;
+            if (!full.equals(fullKey)) continue;
+            String v = line.substring(eq + 1).trim();
+            int hash = v.indexOf(" #");
+            if (hash >= 0) v = v.substring(0, hash).trim();
+            if (v.length() >= 2 && v.startsWith("\"")
+                    && v.endsWith("\""))
+                v = v.substring(1, v.length() - 1);
+            out = v.trim();
+        }
+        return out;
     }
 
     // TOML 粘贴顶层键的值 (去引号), 无则空串; 同键最后一遍为准。
@@ -6350,6 +6465,51 @@ i.putExtra("integrated", tsu);
 
     // 节点摘要: VLESS · xhttp+reality · host:port; SS 显示加密方式。
     // 节点摘要里的高级参数实际值 (链接导入后一眼能核对是否生效)。
+    // 隧道地址: 节点 tunAddr 空=10.9.0.2 (默认不变); 互通时各
+    // 设备填不同 (10.9.0.3...), 只认 10.9.0.2-254 (.1 是服务端)。
+    // IPv6 随之对应 fd09::<末段十六进制> (.3->fd09::3)。
+    private static int parseTunAddr(String addr) throws Exception {
+        String a = addr == null ? "" : addr.trim();
+        if (a.isEmpty()) return 2;
+        String[] parts = a.split("\\.");
+        if (parts.length != 4 || !"10".equals(parts[0])
+                || !"9".equals(parts[1]) || !"0".equals(parts[2]))
+            throw new Exception("隧道地址须 10.9.0.2-254, 当前 " + a);
+        int last;
+        try { last = Integer.parseInt(parts[3]); }
+        catch (Exception e) {
+            throw new Exception("隧道地址须 10.9.0.2-254, 当前 " + a);
+        }
+        if (last < 2 || last > 254)
+            throw new Exception("隧道地址须 10.9.0.2-254 (.1 是服务端), 当前 " + a);
+        return last;
+    }
+
+    private static String nodeTunAddr(JSONObject n) {
+        String a = n == null ? "" : n.optString("tunAddr", "").trim();
+        return a.isEmpty() ? "10.9.0.2" : a;
+    }
+
+    private static String nodeTunAddr6(JSONObject n) {
+        int last = 2;
+        try { last = parseTunAddr(nodeTunAddr(n)); }
+        catch (Exception ignored) {}
+        return "fd09::" + Integer.toHexString(last);
+    }
+
+    // 实际生效 route.ipv6: 粘贴/adv 优先, 没写按 App 档位。
+    // tun-addr 是否带 IPv6 以此为准, 防配置校验互相打架
+    // (tunnel 须双地址, 双地址须 tunnel)。
+    private String effectiveRouteIpv6(JSONObject node) {
+        String v = advTomlMode(node) ? advTomlSectionValue(
+                node, "route.ipv6") : "";
+        if (v.isEmpty() && !advLegacyTomlOnly(node))
+            v = advVal(node, "route.ipv6");
+        v = v.trim().toLowerCase();
+        if (!v.isEmpty()) return v;
+        return ipv6ModePref() == 2 ? "tunnel" : "block";
+    }
+
     private static String advSummaryBits(JSONObject n) {
         StringBuilder sb = new StringBuilder();
         for (String k : new String[]{"hop", "max-rate", "paths"}) {
@@ -6363,6 +6523,9 @@ i.putExtra("integrated", tsu);
                     .append("hop".equals(k) ? "端口跳跃时间" : k)
                     .append("=").append(v);
         }
+        String tunAddr = n.optString("tunAddr", "").trim();
+        if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
+            sb.append(" · 隧道地址=").append(tunAddr);
         if (!n.optString("advToml", "").trim().isEmpty())
             sb.append(" · TOML");
         if (!nodeParams(n).optString("via", "").trim().isEmpty())
@@ -6952,6 +7115,9 @@ i.putExtra("integrated", tsu);
                             + " fake-TCP 保持关)");
                     transport = conv;
                 }
+                String tunAddr = p.optString("x-tun-addr", "").trim();
+                if (!tunAddr.isEmpty()) parseTunAddr(tunAddr);
+                p.remove("x-tun-addr");
                 p.remove("x-transport");
                 p.remove("password");
                 p.remove("fec");
@@ -6974,6 +7140,7 @@ i.putExtra("integrated", tsu);
                 n.put("streams", streams);
                 n.put("streamsUdp", streamsUdp);
                 n.put("transport", transport);
+                n.put("tunAddr", tunAddr);
                 JSONObject advObj = new JSONObject();
                 if (!advJson.isEmpty()) {
                     // 解析失败必须报错, 不能静默吞掉装没高级参数。
@@ -7614,6 +7781,9 @@ i.putExtra("integrated", tsu);
         if (nodeCc(n)) q.add("cc=1");
         if (!nodeStreams(n)) q.add("streams=0");
         if (nodeStreamsUdp(n)) q.add("streams_udp=1");
+        String tunAddr = n.optString("tunAddr", "").trim();
+        if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
+            q.add("x-tun-addr=" + urlEncode(tunAddr));
         advOut.remove("look");
         advOut.remove("look-name");
         advOut.remove("obfs.prefix");
@@ -7628,6 +7798,7 @@ i.putExtra("integrated", tsu);
         }
         String extra = queryText(params, "password", "fec", "obfs",
                 "cc", "streams", "streams_udp", "transport", "x-transport",
+                "x-tun-addr",
                 "adv", "adv_mode", "adv_toml", "look", "sni", "via");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
@@ -9620,9 +9791,11 @@ i.putExtra("integrated", tsu);
                             throw new Exception("备份损坏: nodeSel 超范围");
                         }
                         nodeSelVal = (int) iv;
-                    } else if (expect == 'i' && (iv < 0 || iv > 2)) {
+                    } else if (expect == 'i' && (iv < 0 || iv > 2)
+                            && !("ipv6Mode".equals(k) && iv == 3)) {
                         // ruleMode/appMode/ipv6Mode/heartbeatMode/
-                        // themeMode/logLevel 均为三档 0..2。
+                        // themeMode/logLevel 均为三档 0..2; 旧备份
+                        // ipv6Mode=3 (旧隧道档) 放行, 读时迁到 2。
                         throw new Exception("备份损坏: " + k
                                 + " 超范围 (应 0..2)");
                     }
