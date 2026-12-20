@@ -23,8 +23,9 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
+CLIENT2CLIENT=0
 PROFILE=rc3
-SCRIPT_VERSION=9.7.3
+SCRIPT_VERSION=9.7.4
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -62,7 +63,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; PROFILE=rc3
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; PROFILE=rc3
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -76,7 +77,7 @@ load_conf() {
 
 save_conf() {
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nPROFILE=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$PROFILE" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nPROFILE=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$PROFILE" > "$CONF"
     [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
@@ -265,7 +266,9 @@ write_service() {
     load_conf
     local listen=":$PORT"
     [ "$PROFILE" != "rc2.5" ] && [ "$PORTS" -gt 1 ] 2>/dev/null && listen=":$PORT-$((PORT+PORTS-1))"
-    local args="-mode server -listen $listen -tun-addr 10.9.0.1/24 -gateway"
+    local tunaddr="10.9.0.1/24"
+    [ "$PROFILE" = "300.04" ] && tunaddr="10.9.0.1/24,fd09::1/64"
+    local args="-mode server -listen $listen -tun-addr $tunaddr -gateway"
     args="$args -tcp-listen :$PORT"
     [ "$FEC" = "1" ] && args="$args -fec"
     if [ "$PROFILE" != "rc2.5" ] && [ -n "$LOOK" ]; then
@@ -278,6 +281,7 @@ write_service() {
     [ "$STREAMS" = "1" ] && args="$args -streams"
     [ "$TAILREPAIR" = "0" ] && args="$args -tail-repair=false"
     [ "$PROFILE" != "rc2.5" ] && [ -n "$MAXRATE" ] && args="$args -max-rate $MAXRATE"
+    [ "$PROFILE" = "300.04" ] && [ "$CLIENT2CLIENT" = "1" ] && args="$args -client-to-client"
     [ -n "$IDLE" ] && args="$args -idle $IDLE"
     # 旧版密码可能含特殊字符，进双引号前转义
     local pw_esc=${PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
@@ -368,16 +372,17 @@ choose_profile() {
     echo "请选择内核版本:"
     echo " 1. 配置 rc.2.5 测试版 (obfs混淆+单端口+FEC+Streams, 稳定旧版)"
     echo " 2. 配置 rc.3 测试版 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
-    echo " 3. 配置 300.04 正式版 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams, 与rc3互通)"
+    echo " 3. 配置 300.04 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams, 与rc3互通)"
+    echo "    备注: 300.04 支持隧道内 IPv6、客户端互通, 空闲断线自动重连"
     echo " 0. 返回"
     ask "选择" "2"
     case "$REPLY" in
         0) return 1;;
-        1) PROFILE=rc2.5; LOOK=""; LOOKSITE=""; OBFS=1; PORTS=1; HOP=off; MAXRATE=""; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+        1) PROFILE=rc2.5; CLIENT2CLIENT=0; LOOK=""; LOOKSITE=""; OBFS=1; PORTS=1; HOP=off; MAXRATE=""; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
            echo "已选 配置 rc.2.5";;
         3) PROFILE=300.04; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
-           echo "已选 配置 300.04 正式版";;
-        *) PROFILE=rc3; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+           echo "已选 配置 300.04";;
+        *) PROFILE=rc3; CLIENT2CLIENT=0; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
            echo "已选 配置 rc.3";;
     esac
 }
@@ -433,7 +438,7 @@ do_status() {
     echo "版本配置: $PROFILE  端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
     echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  端口跳跃时间(链接): $(hop_disp)"
-    echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
+    echo "客户端互通: $(onoff "$CLIENT2CLIENT") (仅300.04)  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -506,10 +511,11 @@ do_rc3_menu() {
         echo " 7. obfs (当前 $(obfs_eff))"
         echo " 8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, 空=官方)"
+        echo " 10. 客户端互通 (当前 $(onoff "$CLIENT2CLIENT"), 同一服务器的客户端互通, 仅300.04支持)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
-            1) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+            1) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04"; continue; fi
                ask "多端口范围 如 20000-20007 (单个端口只填一个数)" "$PORT-$((PORT+PORTS-1))"
                case "$REPLY" in
                    *-*) _lo=${REPLY%%-*}; _hi=${REPLY##*-};;
@@ -523,18 +529,18 @@ do_rc3_menu() {
                PORT="$_lo"; PORTS=$((_hi-_lo+1))
                echo "多端口已设 $PORT-$((PORT+PORTS-1)) (共 $PORTS 个, 首端口 $PORT 为主端口/链接端口)"
                apply_rc3;;
-            2) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+            2) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04"; continue; fi
                ask "max-rate 如 100M (空=不限)" "$MAXRATE"
                case "$REPLY" in ''|[0-9]*[kMG]|[0-9]*) MAXRATE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
-            3) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+            3) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04"; continue; fi
                ask "look-site 真站点 host:port (off=关, 回车保持)" "${LOOKSITE:-www.bing.com:443}"
                case "$REPLY" in
                    off|0) LOOK=""; LOOKSITE=""; echo "look 已关 (obfs 保持关, 要开选 7)";;
                    *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开 $LOOKSITE, obfs 已自动关 (不共用)";;
                    *) die "须 host:port 或 off"; continue;;
                esac; apply_rc3;;
-            4) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+            4) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04"; continue; fi
                ask "端口跳跃时间 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
                case "$REPLY" in off|0) HOP=off;; [0-9]*[smh]) HOP="$REPLY";; *) die "格式无效, 如 10m 或 off"; continue;; esac
                apply_rc3;;
@@ -546,6 +552,8 @@ do_rc3_menu() {
             9) ask "idle 如 5m (空=官方)" "$IDLE"
                case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
+            10) if [ "$PROFILE" != "300.04" ]; then echo "当前 $PROFILE 不支持客户端互通, 先选 [1] 切 300.04"; continue; fi
+               [ "$CLIENT2CLIENT" = "1" ] && CLIENT2CLIENT=0 || CLIENT2CLIENT=1; echo "客户端互通已$(onoff "$CLIENT2CLIENT")"; apply_rc3;;
             0) return;;
             *) echo "无效选择";;
         esac
