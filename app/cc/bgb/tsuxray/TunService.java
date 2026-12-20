@@ -49,31 +49,36 @@ public class TunService extends VpnService {
     private volatile String intentGojniSelected = null;
     private volatile String intentGojniHash = null;
 
-    private void event(String kind, String line) {
+    // token 必须由会话 final 捕获传入, 不读实例字段: 旧会话线程
+    // 迟到的 started/failed/stopped 广播带旧 token, 主进程按 token
+    // 守卫丢弃, 不会误杀/误报新会话。
+    private void event(String kind, String line, long sessionToken) {
         try {
             Intent i = new Intent(ACTION_EVENT);
             i.setPackage(getPackageName());
             i.putExtra("kind", kind);
             i.putExtra("line", line == null ? "" : line);
             i.putExtra("pid", Process.myPid());
-            i.putExtra("token", token);
+            i.putExtra("token", sessionToken);
             sendBroadcast(i);
         } catch (Exception ignored) {}
     }
 
-    private void log(String line) { event("log", line); }
+    private void log(String line, long sessionToken) {
+        event("log", line, sessionToken);
+    }
 
     // 心跳: 主进程靠它判活。安卓 SELinux/hidepid 下主进程看不到
     // 子进程 /proc, 用 /proc 判活会恒误判死亡、循环重建 TUN。
     private static volatile boolean heartbeatRunning = false;
     private static volatile long heartbeatMs = 10000;
 
-    private void startHeartbeat() {
+    private void startHeartbeat(long sessionToken) {
         if (heartbeatRunning) return;
         heartbeatRunning = true;
         Thread t = new Thread(() -> {
             while (heartbeatRunning) {
-                event("heartbeat", "");
+                event("heartbeat", "", sessionToken);
                 try { Thread.sleep(heartbeatMs); } catch (Exception ignored) {}
             }
         }, "tun-heartbeat");
@@ -125,16 +130,17 @@ public class TunService extends VpnService {
         instance = this;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             heartbeatRunning = false;
-            stopTun();
+            stopTun(token);
             stopSelf();
             return START_NOT_STICKY;
         }
         token = intent != null ? intent.getLongExtra("token", 0) : 0;
+        final long sessionToken = token;
         // 先上报 pid: 主进程切换时靠它杀子进程清 hev native 状态。
         long hb = intent != null ? intent.getLongExtra("heartbeatMs", 10000) : 10000;
         if (hb == 2000 || hb == 5000 || hb == 10000) heartbeatMs = hb;
-        event("starting", "");
-        startHeartbeat();
+        event("starting", "", sessionToken);
+        startHeartbeat(sessionToken);
         try {
             File pf = new File(getFilesDir(), "tun.pid");
             try (FileOutputStream out = new FileOutputStream(pf)) {
@@ -154,7 +160,8 @@ public class TunService extends VpnService {
                 && intent.getBooleanExtra("ipv6Tunnel", false);
         log("TunService 收到: appMode=" + appMode + ", 名单 "
                 + (bypass == null || bypass.isEmpty()
-                        ? 0 : bypass.split(",").length) + " 个");
+                        ? 0 : bypass.split(",").length) + " 个",
+                sessionToken);
         boolean integrated = intent != null
                 && "integrated".equals(intent.getStringExtra("mode"));
         intentGojniSelected = intent != null
@@ -166,19 +173,19 @@ public class TunService extends VpnService {
         // 旧实例残留时先强制停干净再按新参数启动, 不许因
         // running=true 忽略新启动 (hev 幂等, 旧会话会一直残留)。
         if (running || tunFd != null) {
-            log("TUN 旧实例残留, 先强制停止再按新参数启动");
-            stopTun();
+            log("TUN 旧实例残留, 先强制停止再按新参数启动", sessionToken);
+            stopTun(sessionToken);
         }
         if (integrated) {
             startTunIntegrated(configFile == null ? "config.toml" : configFile,
                     bypass == null ? "" : bypass, appMode,
-                    tunAddr, ipv6Tunnel);
+                    tunAddr, ipv6Tunnel, sessionToken);
         } else if (port <= 0) {
-            log("TUN 启动失败: 未收到 Xray 入站端口");
-            event("failed", "");
+            log("TUN 启动失败: 未收到 Xray 入站端口", sessionToken);
+            event("failed", "", sessionToken);
             stopSelf();
         } else {
-            startTun(port, bypass == null ? "" : bypass, appMode);
+            startTun(port, bypass == null ? "" : bypass, appMode, sessionToken);
         }
         // NOT_STICKY: 子进程被主进程主动杀掉清 hev 状态时, 系统不能
         // 以 null intent 自动拉起旧 TUN 与新 TUN 抢 VPN 接口。
@@ -192,7 +199,8 @@ public class TunService extends VpnService {
     private ParcelFileDescriptor establishTun(int mtu, String bypass,
                                           int appMode, boolean integrated,
                                           String tunAddr,
-                                          boolean ipv6Tunnel)
+                                          boolean ipv6Tunnel,
+                                          long sessionToken)
             throws Exception {
         Builder builder = new Builder();
         builder.setSession("TsuXray");
@@ -227,7 +235,8 @@ public class TunService extends VpnService {
             } catch (Exception ignored) {}
             builder.addAddress("fd09::" + Integer.toHexString(last), 64);
             log("TUN IPv6 允许档: " + tunAddr + " + fd09::"
-                    + Integer.toHexString(last) + "/64, ::/0 走隧道");
+                    + Integer.toHexString(last) + "/64, ::/0 走隧道",
+                    sessionToken);
         } else {
             builder.addAddress("fd00::2", 128);
         }
@@ -253,13 +262,13 @@ public class TunService extends VpnService {
                 try {
                     builder.addAllowedApplication(pkg);
                     added++;
-                    log("TUN 白名单: " + pkg);
+                    log("TUN 白名单: " + pkg, sessionToken);
                 } catch (Exception e) {
-                    log("TUN 白名单包名无效: " + pkg);
+                    log("TUN 白名单包名无效: " + pkg, sessionToken);
                 }
             }
-            log("TUN 白名单个数: " + added + " 个应用进 TUN");
-            if (added == 0) log("警告: 白名单为空, 没有应用走 TUN");
+            log("TUN 白名单个数: " + added + " 个应用进 TUN", sessionToken);
+            if (added == 0) log("警告: 白名单为空, 没有应用走 TUN", sessionToken);
         } else {
             builder.addDisallowedApplication(getPackageName());
             if (appMode == 2) {
@@ -270,26 +279,28 @@ public class TunService extends VpnService {
                     try {
                         builder.addDisallowedApplication(pkg);
                         bypassed++;
-                        log("TUN 绕过: " + pkg);
+                        log("TUN 绕过: " + pkg, sessionToken);
                     } catch (Exception e) {
-                        log("TUN 绕过包名无效: " + pkg);
+                        log("TUN 绕过包名无效: " + pkg, sessionToken);
                     }
                 }
-                log("TUN 绕过个数: " + bypassed + " 个应用不进 TUN");
+                log("TUN 绕过个数: " + bypassed + " 个应用不进 TUN", sessionToken);
             } else {
-                log("TUN 全部应用模式: 除本应用外全部进 TUN");
+                log("TUN 全部应用模式: 除本应用外全部进 TUN", sessionToken);
             }
         }
         return builder.establish();
     }
 
-    private synchronized void startTun(int port, String bypass, int appMode) {
+    private synchronized void startTun(int port, String bypass, int appMode,
+                                       long sessionToken) {
         integratedMode = false;
         try {
-            tunFd = establishTun(1500, bypass, appMode, false, "10.9.0.2", false);
+            tunFd = establishTun(1500, bypass, appMode, false, "10.9.0.2", false,
+                    sessionToken);
             if (tunFd == null) {
-                log("TUN 建立失败: establish 返回 null");
-                event("failed", "");
+                log("TUN 建立失败: establish 返回 null", sessionToken);
+                event("failed", "", sessionToken);
                 stopSelf();
                 return;
             }
@@ -312,15 +323,15 @@ public class TunService extends VpnService {
             running = ok;
             log(ok ? "TUN 已启动, 规则分流生效 (局域网直连), 子进程 pid="
                     + Process.myPid() + ", hev 指向 127.0.0.1:" + port
-                    : "TUN 启动失败: hev 返回 false");
-            event(ok ? "started" : "failed", "");
+                    : "TUN 启动失败: hev 返回 false", sessionToken);
+            event(ok ? "started" : "failed", "", sessionToken);
             if (!ok) {
-                stopTun();
+                stopTun(sessionToken);
                 stopSelf();
             }
         } catch (Throwable e) {
-            log("TUN 启动失败: " + e);
-            event("failed", "");
+            log("TUN 启动失败: " + e, sessionToken);
+            event("failed", "", sessionToken);
             running = false;
             if (tunFd != null) {
                 try { tunFd.close(); } catch (Exception ignored) {}
@@ -337,22 +348,23 @@ public class TunService extends VpnService {
     // (无 SONAME, 真机以 /proc/<pid>/maps 路径验收)。
     // 返回 false = 本进程已加载与当前选中不一致, 已上报 failed,
     // 调用方直接放弃本次启动等 CoreService 杀进程重建。
-    private boolean preloadGojni() {
+    private boolean preloadGojni(long sessionToken) {
         // 隧道核心只用内置: 不读 intent/prefs 选中值, 不 System.load
         // 已下载 .so; 本进程若已加载下载版 (旧版残留), 上报 mismatch
         // 让 CoreService 杀 :tun 以内置重建。
         String loaded = loadedGojniName;
         if (loaded != null && !"builtin".equals(loaded)) {
             log("集成核心本进程已加载下载版 " + loaded
-                    + "，只用内置，上报 failed 让 CoreService 杀 :tun 重建");
-            event("failed", "gojni-mismatch");
+                    + "，只用内置，上报 failed 让 CoreService 杀 :tun 重建",
+                    sessionToken);
+            event("failed", "gojni-mismatch", sessionToken);
             stopSelf();
             return false;
         }
         loadedGojniName = "builtin";
         intentGojniSelected = "builtin";
         intentGojniHash = "";
-        log("集成核心使用内置版 (只用内置，忽略已下载核心文件)");
+        log("集成核心使用内置版 (只用内置，忽略已下载核心文件)", sessionToken);
         return true;
     }
 
@@ -388,7 +400,8 @@ public class TunService extends VpnService {
     // (auto 回退最长约 8 秒 + Argon2), 放工作线程, 主线程不卡,
     // 心跳线程照常广播供 CoreService 判活。
     private void startTunIntegrated(String configFile, String bypass,
-            int appMode, String tunAddr, boolean ipv6Tunnel) {
+            int appMode, String tunAddr, boolean ipv6Tunnel,
+            long sessionToken) {
         integratedMode = true;
         integratedStarted = false;
         integratedStopping = false;
@@ -397,22 +410,24 @@ public class TunService extends VpnService {
             try {
                 // 首次触碰 Mobile 之前预加载选中集成核心;
                 // 不一致已上报 failed, 不建 TUN 等杀进程重建。
-                if (!preloadGojni()) return;
+                if (!preloadGojni(sessionToken)) return;
                 File cfgFile = new File(getFilesDir(), configFile);
                 String config = new String(Files.readAllBytes(cfgFile.toPath()),
                         StandardCharsets.UTF_8);
-                tunFd = establishTun(1380, bypass, appMode, true, tunAddr, ipv6Tunnel);
+                tunFd = establishTun(1380, bypass, appMode, true, tunAddr,
+                        ipv6Tunnel, sessionToken);
                 if (tunFd == null) {
-                    log("TUN 建立失败: establish 返回 null (集成模式)");
-                    event("failed", "");
+                    log("TUN 建立失败: establish 返回 null (集成模式)", sessionToken);
+                    event("failed", "", sessionToken);
                     stopSelf();
                     return;
                 }
                 // 丢弃上一会话残留日志, 免得旧 transport 行误报本会话。
                 try { Mobile.logs(); } catch (Throwable ignored) {}
-                startLogPoller(gen);
+                startLogPoller(gen, sessionToken);
                 log("集成核心启动中 (gomobile TUN 直喂, MTU 1380, 配置 "
-                        + configFile + ", 子进程 pid=" + Process.myPid() + ")");
+                        + configFile + ", 子进程 pid=" + Process.myPid() + ")",
+                        sessionToken);
                 Mobile.startTun(config, tunFd.getFd(), new Protector() {
                     @Override
                     public boolean protect(long fd) {
@@ -428,14 +443,14 @@ public class TunService extends VpnService {
                 integratedStarted = true;
                 running = true;
                 log("TUN 已启动, tsubasa 集成核心直喂 (局域网直连), 子进程 pid="
-                        + Process.myPid());
-                event("started", "");
+                        + Process.myPid(), sessionToken);
+                event("started", "", sessionToken);
             } catch (Throwable e) {
                 // UnsatisfiedLinkError 等 Error 也要上报 failed,
                 // 不能卡到 CoreService 25 秒超时。
                 if (gen != integratedGen || integratedStopping) return;
-                log("集成核心启动失败: " + e);
-                drainMobileLogs();
+                log("集成核心启动失败: " + e, sessionToken);
+                drainMobileLogs(sessionToken);
                 running = false;
                 integratedStarted = false;
                 logPollerRunning = false;
@@ -450,9 +465,11 @@ public class TunService extends VpnService {
                         && !"builtin".equals(loadedGojniName);
                 if (downloadedLoaded) {
                     log("下载版集成核心 " + loadedGojniName
-                            + " 运行失败, 上报 CoreService 回退内置");
+                            + " 运行失败, 上报 CoreService 回退内置",
+                            sessionToken);
                 }
-                event("failed", downloadedLoaded ? "gojni-run-failed" : "");
+                event("failed", downloadedLoaded ? "gojni-run-failed" : "",
+                        sessionToken);
                 stopSelf();
             }
         }, "integrated-core-start");
@@ -460,14 +477,14 @@ public class TunService extends VpnService {
         t.start();
     }
 
-    private void drainMobileLogs() {
+    private void drainMobileLogs(long sessionToken) {
         try {
             String text = Mobile.logs();
             if (text == null || text.isEmpty()) return;
             for (String line : text.split("\n")) {
                 // Go 核心日志统一 [gojni] 前缀, 与 Java 侧日志分清;
                 // CoreService 按 contains 解析 transport 不受影响。
-                if (!line.trim().isEmpty()) log("[gojni] " + line);
+                if (!line.trim().isEmpty()) log("[gojni] " + line, sessionToken);
             }
         } catch (Throwable ignored) {}
     }
@@ -477,13 +494,13 @@ public class TunService extends VpnService {
     // 同时监视核心存活: 已启动后 tunRunning 连续两次 false =
     // 核心异常退出 (进程/心跳还在, 靠心跳判不出来), 上报 failed
     // 让 CoreService 杀子进程重建, 不留黑洞 TUN。
-    private void startLogPoller(long gen) {
+    private void startLogPoller(long gen, long sessionToken) {
         if (logPollerRunning) return;
         logPollerRunning = true;
         Thread t = new Thread(() -> {
             int deadChecks = 0;
             while (logPollerRunning && gen == integratedGen) {
-                drainMobileLogs();
+                drainMobileLogs(sessionToken);
                 if (integratedStarted && !integratedStopping) {
                     boolean alive;
                     try {
@@ -492,23 +509,23 @@ public class TunService extends VpnService {
                         // 链接错误等 Error 是真死亡, 按 dead 走 failed 重建;
                         // 普通查询异常不误判。
                         alive = e instanceof Exception;
-                        if (!alive) log("集成核心 tunRunning 查询失败: " + e);
+                        if (!alive) log("集成核心 tunRunning 查询失败: " + e, sessionToken);
                     }
                     if (alive) {
                         deadChecks = 0;
                     } else if (++deadChecks >= 2) {
                         // 死亡判定后再 final drain 一次, 把核心临死前
                         // 最后几行日志捞回来再上报重建。
-                        drainMobileLogs();
+                        drainMobileLogs(sessionToken);
                         // panic/运行错误的原因在 lastError (Go 侧
                         // recover 后写入), 一并上报别只报"已退出"。
                         try {
                             String le = Mobile.lastError();
                             if (le != null && !le.isEmpty()) {
-                                log("集成核心退出原因 lastError=" + le);
+                                log("集成核心退出原因 lastError=" + le, sessionToken);
                             }
                         } catch (Throwable ignored) {}
-                        log("集成核心异常退出 (tunRunning=false), 上报重建");
+                        log("集成核心异常退出 (tunRunning=false), 上报重建", sessionToken);
                         integratedStarted = false;
                         running = false;
                         logPollerRunning = false;
@@ -516,7 +533,7 @@ public class TunService extends VpnService {
                             try { tunFd.close(); } catch (Exception ignored) {}
                             tunFd = null;
                         }
-                        event("failed", "");
+                        event("failed", "", sessionToken);
                         stopSelf();
                         return;
                     }
@@ -528,7 +545,7 @@ public class TunService extends VpnService {
         t.start();
     }
 
-    private synchronized void stopTun() {
+    private synchronized void stopTun(long sessionToken) {
         boolean wasActive = running || tunFd != null || integratedStarted;
         if (integratedMode) {
             integratedStopping = true;
@@ -537,7 +554,7 @@ public class TunService extends VpnService {
             if (wasActive) {
                 // 先停核心再关 fd: 核心还在读 fd 时关 fd 会让它报错退出。
                 try { Mobile.stopTun(); } catch (Throwable ignored) {}
-                drainMobileLogs();
+                drainMobileLogs(sessionToken);
             }
             logPollerRunning = false;
         } else if (running) {
@@ -552,8 +569,8 @@ public class TunService extends VpnService {
         if (wasActive) {
             log(integratedMode
                     ? "TUN 已停止确认 (集成核心已停, fd 已关闭)"
-                    : "TUN 已停止确认 (hev 已停, fd 已关闭)");
-            event("stopped", "");
+                    : "TUN 已停止确认 (hev 已停, fd 已关闭)", sessionToken);
+            event("stopped", "", sessionToken);
         }
         integratedMode = false;
     }
@@ -563,17 +580,17 @@ public class TunService extends VpnService {
         // 先上报撤销: CoreService 据此改非运行状态/通知并清期望
         // 状态防自动重启抢 VPN; 只停 TUN 不上报会让主页/通知
         // 一直显示已连接 (stale)。
-        log("VPN 权限被系统撤销 (onRevoke)");
-        event("revoked", "");
+        log("VPN 权限被系统撤销 (onRevoke)", token);
+        event("revoked", "", token);
         heartbeatRunning = false;
-        stopTun();
+        stopTun(token);
         super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
         heartbeatRunning = false;
-        stopTun();
+        stopTun(token);
         if (instance == this) instance = null;
         super.onDestroy();
     }

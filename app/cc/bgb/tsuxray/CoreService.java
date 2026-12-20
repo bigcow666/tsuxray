@@ -57,6 +57,32 @@ public class CoreService extends Service {
     public static volatile boolean smartDnsAutoOffPending = false;
     public static volatile boolean switchSuccess = false;
     public static volatile long switchDoneAt = 0;
+    // 切换代次: 每次发 RESTART intent 前由 MainActivity 取新代次,
+    // 收尾只认本代次的完成标记, 连改两次设置不串判定 (旧完成
+    // 时间戳/失败状态不再被下一次轮询读到误报)。
+    private static final java.util.concurrent.atomic.AtomicLong
+            switchGenSeq = new java.util.concurrent.atomic.AtomicLong(0);
+    public static volatile long switchDoneGen = 0;
+    public static volatile String switchFailReason = "";
+    // 收尾复核用镜像: TUN 实际 started / 当前活动栈所属切换代次。
+    public static volatile boolean tunStartedMirror = false;
+    public static volatile long activeSwitchGen = 0;
+    private volatile long currentSwitchGen = 0;
+
+    public static long beginSwitchRequest() {
+        long gen = switchGenSeq.incrementAndGet();
+        switchSuccess = false;
+        switchFailReason = "";
+        return gen;
+    }
+
+    private void markSwitchDone(boolean success, String reason) {
+        switchSuccess = success;
+        switchFailReason = reason == null ? "" : reason;
+        switchDoneAt = System.currentTimeMillis();
+        // doneGen 最后写: 轮询看到本代次完成时 success/reason 已落定。
+        switchDoneGen = currentSwitchGen;
+    }
 
     // 一套核心栈: yamabiko (可无) + Xray + 各自端口/配置文件。
     private static final class Stack {
@@ -137,6 +163,11 @@ public class CoreService extends Service {
     private volatile int tunPid = 0;
     private volatile long tunToken = 0;
     private volatile String tunState = "";   // starting/started/stopped/failed
+
+    private void setTunState(String state) {
+        tunState = state;
+        tunStartedMirror = "started".equals(state);
+    }
     private volatile long tunStartUptime = 0; // 醒时, 见 Stack 计时注释
     private volatile boolean tunIntentionalKill = false;
     // 本次 TUN 启动因集成核心已加载旧版上报 failed (gojni-mismatch):
@@ -304,15 +335,16 @@ public class CoreService extends Service {
                 onTunLogLine(line);
             }
         } else if ("starting".equals(kind)) {
-            if (token == tunToken) tunState = "starting";
+            if (token == tunToken) setTunState("starting");
         } else if ("started".equals(kind)) {
             if (token == tunToken) {
-                tunState = "started";
+                setTunState("started");
                 tunStartUptime = SystemClock.uptimeMillis();
                 onTunStarted();
             }
         } else if ("stopped".equals(kind)) {
-            tunState = "stopped";
+            // 旧会话迟到的 stopped 不许打掉新会话状态。
+            if (token == tunToken) setTunState("stopped");
         } else if ("revoked".equals(kind)) {
             if (token == tunToken) onVpnRevoked();
         } else if ("failed".equals(kind)) {
@@ -323,7 +355,7 @@ public class CoreService extends Service {
                         && line.contains("gojni-run-failed");
                 if (mismatch) tunFailedGojniMismatch = true;
                 if (runFailed) tunFailedGojniRunFailed = true;
-                tunState = "failed";
+                setTunState("failed");
                 onTunFailed(mismatch, runFailed);
             }
         }
@@ -571,7 +603,7 @@ public class CoreService extends Service {
             a.transport = "";
         }
         stopAll();
-        tunState = "stopped";
+        setTunState("stopped");
         updateNotificationText("TsuXray 未连接",
                 "VPN 权限已被撤销, 请重新连接");
     }
@@ -602,7 +634,7 @@ public class CoreService extends Service {
                                 >= heartbeatFreshMs()) {
                     LogBus.add("集成核心启动超时且 TUN 子进程无心跳, 自动重启");
                     logExitReasons(this, "TUN启动超时判死");
-                    tunState = "failed";
+                    setTunState("failed");
                     a.ready = false;
                     // 下载版启动挂死也算启动失败: 退避重启改走内置。
                     armGojniBuiltinFallback(a);
@@ -653,7 +685,7 @@ public class CoreService extends Service {
                         + tunRebuildCount + " 次)");
                 logExitReasons(this, "TUN子进程判死");
                 tunPid = 0;
-                tunState = "";
+                setTunState("");
                 // 拉起 TUN 前最后复查, 手动停止后不复活。
                 if (stopRequested || epoch != stopEpoch || a != active
                         || !desiredRunning() || switchInProgress) continue;
@@ -939,8 +971,12 @@ public class CoreService extends Service {
     }
 
     private void doSwitch(Intent intent) {
+        currentSwitchGen = intent.getLongExtra("switchGen", 0);
         Stack old = active;
-        if (old == null) return;
+        if (old == null) {
+            markSwitchDone(false, "无活动栈");
+            return;
+        }
         Stack ns = stackFromIntent(intent);
         // 端口冲突只看真绑定的端口: 集成栈只绑 control (顺序切换,
         // 旧 TUN 先停, 不冲突); 普通栈只绑 Xray 入站; tsubasa 纯
@@ -956,8 +992,7 @@ public class CoreService extends Service {
                 || (!ns.noYamabiko && ns.controlPort == old.controlPort));
         if (portConflict) {
             LogBus.add("新栈端口与旧栈冲突, 取消切换保留旧栈");
-            switchSuccess = false;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "端口冲突, 已取消切换");
             return;
         }
         ns.gen = ++nextGen;
@@ -968,6 +1003,7 @@ public class CoreService extends Service {
         int epoch = stopEpoch;
         switchInProgress = true;
         switchSuccess = false;
+        switchFailReason = "";
         ensureWakeLock(true);
         long t0 = System.currentTimeMillis();
         LogBus.add("新栈并行预启动 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
@@ -984,8 +1020,17 @@ public class CoreService extends Service {
         if (stopRequested || epoch != stopEpoch) {
             killStack(ns, "切换被手动停止取消");
             if (next == ns) next = null;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
+        }
+        if (!ready && !ns.failed && !stopRequested
+                && epoch == stopEpoch) {
+            // 容错复核: ready 信号迟到时再等 3 秒, 实际就绪不误杀。
+            try {
+                ready = ns.readyLatch.await(3, TimeUnit.SECONDS)
+                        && ns.ready;
+            } catch (Exception ignored) {}
+            if (ready) LogBus.add("复核(预启动): 新栈实际已就绪, 继续切换");
         }
         if (!ready) {
             LogBus.add("新栈预启动失败 (gen=" + ns.gen + "), 保留旧栈不断流");
@@ -1009,8 +1054,9 @@ public class CoreService extends Service {
                 LogBus.add("旧栈 Xray 已退出, 退避重启旧栈 Xray");
                 scheduleXrayRestart(old);
             }
-            switchSuccess = false;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, ns.failed
+                    ? "新栈预启动失败(failed), 已保留旧栈"
+                    : "新栈预启动超时, 已保留旧栈");
             return;
         }
         LogBus.add("新栈预启动就绪 (gen=" + ns.gen + ", 耗时 "
@@ -1026,11 +1072,12 @@ public class CoreService extends Service {
             killStack(ns, "切换被手动停止取消");
             killStack(old, "切换被手动停止取消");
             if (next == ns) next = null;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
         }
         synchronized (this) {
             active = ns;
+            activeSwitchGen = currentSwitchGen;
             next = null;
             tunnelTransport = ns.transport;
         }
@@ -1045,9 +1092,10 @@ public class CoreService extends Service {
                 synchronized (this) {
                     if (active == ns) active = null;
                 }
-                switchDoneAt = System.currentTimeMillis();
+                markSwitchDone(false, "手动停止取消");
                 return;
             }
+            if (!tunOk && recheckTunUp(ns, "TUN 重建")) tunOk = true;
             if (!tunOk) {
                 // 重建失败且旧栈还在: 回滚 TUN 到旧栈, 杀新栈。
                 LogBus.add("TUN 重建失败, 回滚到旧栈 (gen=" + old.gen + ")");
@@ -1055,11 +1103,12 @@ public class CoreService extends Service {
                 if (stopRequested || epoch != stopEpoch) {
                     killStack(ns, "切换被手动停止取消");
                     killStack(old, "切换被手动停止取消");
-                    switchDoneAt = System.currentTimeMillis();
+                    markSwitchDone(false, "手动停止取消");
                     return;
                 }
                 synchronized (this) {
                     active = old;
+                    activeSwitchGen = 0;
                     tunnelTransport = old.transport;
                 }
                 persistActive(old);
@@ -1077,8 +1126,9 @@ public class CoreService extends Service {
                     }
                 }
                 killStack(ns, "TUN 重建失败回滚");
-                switchSuccess = false;
-                switchDoneAt = System.currentTimeMillis();
+                markSwitchDone(false, tunStartTimedOut
+                        ? "TUN 重建超时, 已回滚旧栈"
+                        : "TUN 重建失败(failed), 已回滚旧栈");
                 return;
             }
             LogBus.add("TUN 已重建指向新 Xray 入站 " + ns.xrayPort
@@ -1095,7 +1145,7 @@ public class CoreService extends Service {
             synchronized (this) {
                 if (active == ns) active = null;
             }
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
         }
         // 杀旧核心 + 旧转发器, 再起新转发器占用户 SOCKS 端口。
@@ -1103,8 +1153,7 @@ public class CoreService extends Service {
         stopForwarder();
         startForwarderIfNeeded(ns);
         updateNotification(ns);
-        switchSuccess = true;
-        switchDoneAt = System.currentTimeMillis();
+        markSwitchDone(true, "");
         LogBus.add("切换完成 (gen=" + ns.gen + ", 总耗时 "
                 + (System.currentTimeMillis() - t0) + "ms)");
     }
@@ -1117,6 +1166,7 @@ public class CoreService extends Service {
         int epoch = stopEpoch;
         switchInProgress = true;
         switchSuccess = false;
+        switchFailReason = "";
         ensureWakeLock(true);
         long t0 = System.currentTimeMillis();
         LogBus.add("切换到集成模式 (gen=" + ns.gen + ", 旧栈 gen=" + old.gen
@@ -1137,7 +1187,7 @@ public class CoreService extends Service {
         }
         if (stopRequested || epoch != stopEpoch) {
             if (next == ns) next = null;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
         }
         // 集成核心启动含 Argon2 + auto UDP 超时回退, 等 25 秒。
@@ -1166,9 +1216,10 @@ public class CoreService extends Service {
         if (stopRequested || epoch != stopEpoch) {
             killTunProcess();
             if (next == ns) next = null;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
         }
+        if (!ok && recheckTunUp(ns, "集成切换")) ok = true;
         if (!ok) {
             LogBus.add("集成核心启动失败 (gen=" + ns.gen + "), 回滚旧栈 (gen="
                     + old.gen + ")");
@@ -1177,11 +1228,12 @@ public class CoreService extends Service {
             if (stopRequested || epoch != stopEpoch) {
                 killStack(ns, "切换被手动停止取消");
                 killStack(old, "切换被手动停止取消");
-                switchDoneAt = System.currentTimeMillis();
+                markSwitchDone(false, "手动停止取消");
                 return;
             }
             synchronized (this) {
                 active = old;
+                activeSwitchGen = 0;
                 tunnelTransport = old.transport;
             }
             persistActive(old);
@@ -1201,19 +1253,21 @@ public class CoreService extends Service {
                 }
             }
             killStack(ns, "集成切换失败回滚");
-            switchSuccess = false;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, tunStartTimedOut
+                    ? "集成核心启动超时, 已回滚旧栈"
+                    : "集成核心启动失败(failed), 已回滚旧栈");
             return;
         }
         if (stopRequested || epoch != stopEpoch) {
             killTunProcess();
             killStack(old, "切换被手动停止取消");
             if (next == ns) next = null;
-            switchDoneAt = System.currentTimeMillis();
+            markSwitchDone(false, "手动停止取消");
             return;
         }
         synchronized (this) {
             active = ns;
+            activeSwitchGen = currentSwitchGen;
             next = null;
             tunnelTransport = ns.transport;
         }
@@ -1222,8 +1276,7 @@ public class CoreService extends Service {
         stopForwarder();
         // 集成模式无 SOCKS 监听 (配置无 socks-listen), 不起转发器。
         updateNotification(ns);
-        switchSuccess = true;
-        switchDoneAt = System.currentTimeMillis();
+        markSwitchDone(true, "");
         LogBus.add("切换完成 (gen=" + ns.gen + " 集成模式, 总耗时 "
                 + (System.currentTimeMillis() - t0) + "ms)");
     }
@@ -2040,7 +2093,7 @@ public class CoreService extends Service {
         // startTunAndWait 立即返回而不是等满超时。
         if (stopRequested) {
             LogBus.add("已手动停止, 不拉起 TUN (gen=" + s.gen + ")");
-            tunState = "failed";
+            setTunState("failed");
             return;
         }
         // 每次拉 TUN 前续 WakeLock 启动窗口 (退避/monitor/
@@ -2051,7 +2104,7 @@ public class CoreService extends Service {
         tunFailedGojniMismatch = false;
         tunFailedGojniRunFailed = false;
         tunStartTimedOut = false;
-        tunState = "starting";
+        setTunState("starting");
         tunLastHeartbeat = System.currentTimeMillis();
         tunIntentionalKill = false;
         if (s.integrated) {
@@ -2082,8 +2135,52 @@ public class CoreService extends Service {
             startService(ti);
         } catch (Exception e) {
             LogBus.add("TUN 子进程拉起失败: " + e);
-            tunState = "failed";
+            setTunState("failed");
         }
+    }
+
+    // 容错复核: 判定失败先复核新栈实际状态再决定回滚。started
+    // 广播迟到/丢失时 tunState 还停在 starting, 但核心 control
+    // 已可达 + 心跳新鲜 = 实际起来了, 按成功处理不回滚不误报。
+    // failed 是明确失败信号, 不复核翻案。
+    private boolean recheckTunUp(Stack ns, String where) {
+        if ("started".equals(tunState)) {
+            LogBus.add("复核(" + where + "): TUN 实际已 started, 按成功处理");
+            return true;
+        }
+        if ("failed".equals(tunState) || stopRequested) return false;
+        long deadline = System.currentTimeMillis() + 5000;
+        boolean controlUp = false;
+        while (System.currentTimeMillis() < deadline) {
+            if ("started".equals(tunState)) {
+                LogBus.add("复核(" + where + "): 等到 TUN started, 按成功处理");
+                return true;
+            }
+            if ("failed".equals(tunState) || stopRequested) return false;
+            if (ns.integrated && ns.controlPort > 0 && !controlUp) {
+                try (Socket sock = new Socket()) {
+                    sock.connect(new InetSocketAddress(
+                            "127.0.0.1", ns.controlPort), 800);
+                    controlUp = true;
+                } catch (Exception ignored) {}
+            }
+            try { Thread.sleep(100); } catch (Exception ignored) {}
+        }
+        boolean heartbeatFresh = System.currentTimeMillis()
+                - tunLastHeartbeat < 15000;
+        if (controlUp && heartbeatFresh
+                && !"failed".equals(tunState)) {
+            LogBus.add("复核(" + where + "): control 可达且心跳新鲜, "
+                    + "started 广播未到但核心实际已起, 按成功处理");
+            setTunState("started");
+            tunStartUptime = SystemClock.uptimeMillis();
+            onTunStarted();
+            return true;
+        }
+        LogBus.add("复核(" + where + "): 新栈确实未起 (tunState="
+                + tunState + ", control=" + (controlUp ? "可达" : "不可达")
+                + "), 按失败处理");
+        return false;
     }
 
     private boolean startTunAndWait(Stack s, long timeoutMs) {
@@ -2180,7 +2277,7 @@ public class CoreService extends Service {
             sendTunStop();
         }
         tunPid = 0;
-        tunState = "stopped";
+        setTunState("stopped");
     }
 
     private void killTunProcessAsync() {

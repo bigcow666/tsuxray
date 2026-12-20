@@ -339,6 +339,7 @@ public class MainActivity extends Activity {
     private volatile int statsEpoch = 0;
     private int lastStatsPort = -1;
     private long lastSwitchDoneAt = 0;
+    private long lastSwitchGen = 0;
     // 主页丢包渐进窗口: 连接后窗口 5 秒起步, 随连接时长
     // 逐渐扩到 60 秒封顶, 之后 60 秒滑动窗。下行/已补回/残余/
     // 上行/上行TCP 同一窗口; 每轨上/下仍 Go 瞬时衰减值不进窗口。
@@ -2550,13 +2551,11 @@ public class MainActivity extends Activity {
         // 存量节点 server 拆开回填, 保存拼回原格式 (v6 加括号)。
         String initHost = "", initPort = "";
         if (old != null) {
-            try {
-                String[] hp0 = splitHostPort(
-                        old.optString("server", ""));
-                initHost = hp0[0]; initPort = hp0[1];
-            } catch (Exception ignored) {
-                initHost = old.optString("server", "");
-            }
+            // 回填只拆分不校验: 存量地址哪怕 IPv6 少一段也要拆开
+            // 显示 (地址框纯 v6、端口框数字), 合法性保存时再拦。
+            String[] hp0 = splitHostPortLenient(
+                    old.optString("server", ""));
+            initHost = hp0[0]; initPort = hp0[1];
         }
         EditText server = input(initHost, "IP、域名或 IPv6");
         EditText serverPort = input(initPort, "端口");
@@ -3035,10 +3034,17 @@ public class MainActivity extends Activity {
         }
         saveBtn.setOnClickListener(v -> {
                     String hostIn = server.getText().toString().trim();
+                    String portIn = serverPort.getText().toString().trim();
+                    // 地址框粘了 [v6]:端口 且端口框空: 自动拆开。
+                    if (portIn.isEmpty() && hostIn.startsWith("[")) {
+                        String[] hpIn = splitHostPortLenient(hostIn);
+                        if (!hpIn[1].isEmpty()) {
+                            hostIn = hpIn[0]; portIn = hpIn[1];
+                        }
+                    }
                     if (hostIn.startsWith("[") && hostIn.endsWith("]"))
                         hostIn = hostIn.substring(1,
                                 hostIn.length() - 1).trim();
-                    String portIn = serverPort.getText().toString().trim();
                     String srv = hostPortText(hostIn, portIn);
                     String type = NODE_TYPES[typeSpinner.getSelectedItemPosition()];
                     try {
@@ -4532,11 +4538,12 @@ public class MainActivity extends Activity {
             restartQueued = true;
             return;
         }
+        // 防抖合并: 每次新改动都重置计时, 连改只触发一次切换;
+        // 节点切换立即预启动新栈 (用户嫌慢), 设置连改 800ms 合并。
         statusHandler.removeCallbacks(autoRestartRunnable);
-        // 节点切换立即预启动新栈 (用户嫌慢); 设置连改保留 300ms 合并。
         boolean immediate = reason.contains("节点")
                 || reason.contains("手动切换");
-        statusHandler.postDelayed(autoRestartRunnable, immediate ? 0 : 300);
+        statusHandler.postDelayed(autoRestartRunnable, immediate ? 0 : 800);
     }
 
     private void cancelAutoRestart() {
@@ -4565,13 +4572,20 @@ public class MainActivity extends Activity {
     }
 
     private void finishAutoRestart() {
-        // 等 CoreService 切换真完成 (预启动含 auto 回退最长约 20 秒),
-        // 不靠固定延时猜成功; 预启动失败旧连接保留要明说。
+        // 等 CoreService 本代次切换真完成 (预启动含 auto 回退最长
+        // 约 20 秒), 不靠固定延时/旧时间戳猜成功; 预启动失败旧
+        // 连接保留要明说并带原因。连改两次设置时旧代次轮询直接
+        // 作废, 只认最新代次结果, 不串判定误报。
+        final long gen = lastSwitchGen;
         long startedAt = System.currentTimeMillis();
         Runnable[] poll = new Runnable[1];
         poll[0] = () -> {
-            boolean done = !CoreService.switchInProgress
-                    && CoreService.switchDoneAt >= startedAt - 1000;
+            if (gen > 0 && CoreService.switchDoneGen > gen) {
+                // 已被更新的切换取代: 本轮询作废, 不提示不收尾,
+                // restartInProgress 交新代次轮询清。
+                return;
+            }
+            boolean done = gen > 0 && CoreService.switchDoneGen == gen;
             // 集成顺序切换启动最长约 25 秒, mismatch/下载版回退
             // 重试再约 25 秒, 失败回滚再约 25 秒: 至少等 95 秒,
             // 且切换还在进行就继续等 (180 秒硬顶防标志卡死)。
@@ -4589,10 +4603,27 @@ public class MainActivity extends Activity {
                 toast("配置已更新, 已切换生效");
                 LogBus.add("配置已更新, 已切换生效");
             } else if (done && CoreService.running) {
-                toast("新栈启动失败, 已保留旧连接");
-                LogBus.add("新栈启动失败, 已保留旧连接 (看日志)");
+                String reason = CoreService.switchFailReason;
+                if (reason == null || reason.isEmpty()) reason = "启动失败";
+                toast("新栈启动失败: " + reason);
+                LogBus.add("新栈启动失败: " + reason);
+            } else if (!done && CoreService.running
+                    && CoreService.activeSwitchGen == gen
+                    && CoreService.tunStartedMirror) {
+                // 容错复核: 完成标记未到但新栈实际已活动且 TUN
+                // started, 按成功处理不误报。
+                toast("配置已更新, 已切换生效");
+                LogBus.add("复核(收尾): 新栈实际已起 (活动代次="
+                        + gen + ", TUN started), 按成功处理");
+            } else if (!done && CoreService.running) {
+                toast("新栈启动超时, 已保留旧连接");
+                LogBus.add("新栈启动超时, 已保留旧连接 (等切换完成超时 "
+                        + waited + "ms)");
             } else {
-                toast("自动重启失败, 看日志");
+                String reason = CoreService.switchFailReason;
+                toast(reason == null || reason.isEmpty()
+                        ? "自动重启失败, 看日志"
+                        : "自动重启失败: " + reason);
             }
             refreshHome();
             if (restartQueued) {
@@ -4870,6 +4901,11 @@ i.putExtra("integrated", tsu);
                 specSet == 0 ? "config.toml" : "config-next.toml");
         i.putExtra("xrayFile",
                 specSet == 0 ? "xray.json" : "xray-next.json");
+        if (restart) {
+            // 发 intent 前取新代次并清旧成功状态, 收尾只认本代次。
+            lastSwitchGen = CoreService.beginSwitchRequest();
+            i.putExtra("switchGen", lastSwitchGen);
+        }
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
         toggleButton.postDelayed(this::refreshHome, 800);
@@ -6549,6 +6585,35 @@ i.putExtra("integrated", tsu);
         return sb.toString();
     }
 
+    // 只拆分不校验 (编辑回填用): [v6]:port -> {v6, port},
+    // host:port -> {host, port}, 拆不出端口返回 {原串, ""}。
+    private static String[] splitHostPortLenient(String server) {
+        String s = server == null ? "" : server.trim();
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            if (close > 0) {
+                String host = s.substring(1, close);
+                String rest = s.substring(close + 1);
+                if (rest.startsWith(":"))
+                    return new String[]{host, rest.substring(1).trim()};
+                if (rest.isEmpty()) return new String[]{host, ""};
+            }
+            return new String[]{s, ""};
+        }
+        int c = s.lastIndexOf(':');
+        if (c > 0) {
+            String tail = s.substring(c + 1).trim();
+            // 尾段纯数字才当端口; 裸 v6 尾段含字母不当端口拆。
+            if (tail.matches("[0-9]+")
+                    && !s.substring(0, c).contains(":"))
+                return new String[]{s.substring(0, c), tail};
+            if (tail.matches("[0-9]+")
+                    && s.indexOf(':') == c)
+                return new String[]{s.substring(0, c), tail};
+        }
+        return new String[]{s, ""};
+    }
+
     // server 字段 host:port, 支持 [IPv6]:port。返回 {host, port}。
     private static String[] splitHostPort(String server) throws Exception {
         String s = server.trim();
@@ -6575,6 +6640,18 @@ i.putExtra("integrated", tsu);
         }
         if (host.isEmpty() || port < 1 || port > 65535) {
             throw new Exception("服务器地址/端口不对: " + server);
+        }
+        if (host.contains(":")) {
+            // 含冒号只能是 IPv6, 先验合法再存, 免得少一段存进去
+            // 核心启动才报 lookup no such host。
+            try {
+                java.net.InetAddress ia =
+                        java.net.InetAddress.getByName(host);
+                if (!(ia instanceof java.net.Inet6Address))
+                    throw new Exception("IPv6 地址不对: " + host);
+            } catch (java.net.UnknownHostException e) {
+                throw new Exception("IPv6 地址不对: " + host);
+            }
         }
         return new String[]{host, String.valueOf(port)};
     }
