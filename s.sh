@@ -23,7 +23,7 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.6
+SCRIPT_VERSION=9.7.1
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -126,23 +126,35 @@ urlencode() {
 show_link() {
     load_conf
     local ip; ip=$(public_ip)
-    echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
     # 官方格式 (yamabiko subscribe.go): tsubasa://密码@host:port?transport/obfs/look/sni/via
     # 密码进 userinfo; 缺 transport=udp, 缺 obfs=关, look 与 obfs 不共用。
     # 官方链接没有的 (x-transport/fec/cc/streams/hop/max-rate) 作顶层扩展参附后,
     # 官方客户端忽略未知参, TsuXray 导入识别生效。
+    # look 开时只出 TLS 伪装链接 (Chrome QUIC 实测卡顿, 不再输出):
+    # 服务端 -look quic 同接 TLS 形状; transport 按服务端配对——
+    # fake-TCP 开 (-transport faketcp) 配 faketcp, 关 (-tcp-listen) 配 tcp,
+    # 两者互斥, 配错连不上。look=tls 官方只配 tcp/faketcp。
     local q="" link
     add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
-    if [ "$FAKETCP" = "1" ]; then
-        add_q "transport=faketcp-auto"
-    else
-        add_q "x-transport=auto"
-    fi
     if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
-        add_q "look=$(urlencode "$LOOK")"
+        echo "导入链接（TLS 伪装，复制到 TsuXray 节点页粘贴导入）:"
+        if [ "$FAKETCP" = "1" ]; then
+            add_q "transport=faketcp"
+        else
+            add_q "transport=tcp"
+        fi
+        add_q "look=tls"
         add_q "sni=$(urlencode "${LOOKSITE%:*}")"
-    elif [ "$OBFS" = "1" ]; then
-        add_q "obfs=tls"
+    else
+        echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
+        if [ "$FAKETCP" = "1" ]; then
+            add_q "transport=faketcp-auto"
+        else
+            add_q "x-transport=auto"
+        fi
+        if [ "$OBFS" = "1" ]; then
+            add_q "obfs=tls"
+        fi
     fi
     add_q "fec=$FEC"
     add_q "cc=$CC"
@@ -151,6 +163,9 @@ show_link() {
     [ -n "$MAXRATE" ] && add_q "max-rate=$(urlencode "$MAXRATE")"
     link="tsubasa://$(urlencode "$PASSWORD")@$ip:$PORT?$q"
     echo "$link#tsubasa"
+    if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
+        echo "提示: 要用 Chrome QUIC 伪装, 导入后在 App 节点编辑里切伪装"
+    fi
     if [ "$PORTS" -gt 1 ] 2>/dev/null; then
         echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT (多端口 $PORTS 个, 客户端自动试流)"
     else
