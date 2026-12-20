@@ -23,7 +23,8 @@ OBFS=1
 CC=0
 IDLE=""
 FAKETCP=0
-SCRIPT_VERSION=9.6
+PROFILE=rc3
+SCRIPT_VERSION=9.7.2
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -61,18 +62,21 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; PROFILE=rc3
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
         # hop 默认开: 旧配置空值按默认 10m; 显式关存 off, 不会被重新打开
         [ -z "$HOP" ] && HOP=10m
+        # fake-TCP 安卓客户端要 root 用不了, 选项已去掉: 旧配置
+        # 开着也强制关, 下次写服务改真 TCP 监听 (-tcp-listen)。
+        FAKETCP=0
     fi
 }
 
 save_conf() {
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nPROFILE=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$PROFILE" > "$CONF"
     [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
@@ -126,23 +130,25 @@ urlencode() {
 show_link() {
     load_conf
     local ip; ip=$(public_ip)
-    echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
     # 官方格式 (yamabiko subscribe.go): tsubasa://密码@host:port?transport/obfs/look/sni/via
     # 密码进 userinfo; 缺 transport=udp, 缺 obfs=关, look 与 obfs 不共用。
     # 官方链接没有的 (x-transport/fec/cc/streams/hop/max-rate) 作顶层扩展参附后,
     # 官方客户端忽略未知参, TsuXray 导入识别生效。
+    # look 开时出自动链接 (UDP 优先 QUIC 伪装, 回退真 TCP):
+    # fake-TCP 安卓要 root 已去掉, 服务端恒 -tcp-listen。
     local q="" link
     add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
-    if [ "$FAKETCP" = "1" ]; then
-        add_q "transport=faketcp-auto"
-    else
-        add_q "x-transport=auto"
-    fi
     if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
-        add_q "look=$(urlencode "$LOOK")"
+        echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
+        add_q "x-transport=auto"
+        add_q "look=quic"
         add_q "sni=$(urlencode "${LOOKSITE%:*}")"
-    elif [ "$OBFS" = "1" ]; then
-        add_q "obfs=tls"
+    else
+        echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
+        add_q "x-transport=auto"
+        if [ "$OBFS" = "1" ]; then
+            add_q "obfs=tls"
+        fi
     fi
     add_q "fec=$FEC"
     add_q "cc=$CC"
@@ -188,12 +194,20 @@ download_bin() {
         *) die "不支持的架构 $(uname -m)"; return 1;;
     esac
     # 固定版本, 拉本仓库镜像, 不追上游最新 (保稳定)
-    tag=tsubasa-v1.0.0-rc.3
-    local ver=1.0.0-rc.3 sha
-    case "$arch" in
-        amd64) sha=805d67fd1a2d832a178c669beaa55552ecd74b44766cb70e099fe1c8d581507c;;
-        arm64) sha=5830bc3b0133cf6a37af5fc59203ecd662f327bcab0ce3ed045e2187023a0565;;
-    esac
+    local ver sha
+    if [ "$PROFILE" = "rc2.5" ]; then
+        tag=tsubasa-v1.0.0-rc.2.5; ver=1.0.0-rc.2.5
+        case "$arch" in
+            amd64) sha=749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76;;
+            arm64) sha=6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e;;
+        esac
+    else
+        tag=tsubasa-v1.0.0-rc.3; ver=1.0.0-rc.3
+        case "$arch" in
+            amd64) sha=805d67fd1a2d832a178c669beaa55552ecd74b44766cb70e099fe1c8d581507c;;
+            arm64) sha=5830bc3b0133cf6a37af5fc59203ecd662f327bcab0ce3ed045e2187023a0565;;
+        esac
+    fi
     echo "下载 tsubasa $ver (linux-$arch, 本仓库固定版)..."
     url="https://github.com/bigcow666/tsuxray/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
     tmp=$(mktemp -d)
@@ -244,11 +258,11 @@ enable_bbr() {
 write_service() {
     load_conf
     local listen=":$PORT"
-    [ "$PORTS" -gt 1 ] 2>/dev/null && listen=":$PORT-$((PORT+PORTS-1))"
+    [ "$PROFILE" != "rc2.5" ] && [ "$PORTS" -gt 1 ] 2>/dev/null && listen=":$PORT-$((PORT+PORTS-1))"
     local args="-mode server -listen $listen -tun-addr 10.9.0.1/24 -gateway"
-    [ "$FAKETCP" = "1" ] && args="$args -transport faketcp" || args="$args -tcp-listen :$PORT"
+    args="$args -tcp-listen :$PORT"
     [ "$FEC" = "1" ] && args="$args -fec"
-    if [ -n "$LOOK" ]; then
+    if [ "$PROFILE" != "rc2.5" ] && [ -n "$LOOK" ]; then
         args="$args -look $LOOK"
         [ -n "$LOOKSITE" ] && args="$args -look-site $LOOKSITE"
     elif [ "$OBFS" = "1" ]; then
@@ -257,7 +271,7 @@ write_service() {
     [ "$CC" = "1" ] && args="$args -cc"
     [ "$STREAMS" = "1" ] && args="$args -streams"
     [ "$TAILREPAIR" = "0" ] && args="$args -tail-repair=false"
-    [ -n "$MAXRATE" ] && args="$args -max-rate $MAXRATE"
+    [ "$PROFILE" != "rc2.5" ] && [ -n "$MAXRATE" ] && args="$args -max-rate $MAXRATE"
     [ -n "$IDLE" ] && args="$args -idle $IDLE"
     # 旧版密码可能含特殊字符，进双引号前转义
     local pw_esc=${PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
@@ -344,28 +358,43 @@ do_migrate_prompt() {
     return 0
 }
 
+choose_profile() {
+    echo "请选择内核版本:"
+    echo " 1. 配置 rc.2.5 (obfs混淆+单端口+FEC+Streams, 稳定旧版)"
+    echo " 2. 配置 rc.3 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams, 新版)"
+    echo " 0. 返回"
+    ask "选择" "2"
+    case "$REPLY" in
+        0) return 1;;
+        1) PROFILE=rc2.5; LOOK=""; LOOKSITE=""; OBFS=1; PORTS=1; HOP=off; MAXRATE=""; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+           echo "已选 配置 rc.2.5";;
+        *) PROFILE=rc3; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+           echo "已选 配置 rc.3";;
+    esac
+}
+
 do_install() {
     load_conf
     local old_port="$PORT"
     if installed; then
-        do_migrate_prompt || return
+        choose_profile || return
+        save_conf
         echo "已安装，将更新二进制，沿用旧端口 $old_port 和旧密码"
     elif extract_legacy; then
         PORT="$LEGACY_PORT"; PASSWORD="$LEGACY_PASSWORD"; MIGRATED=1
-        do_migrate_prompt || return
+        choose_profile || return
         save_conf
         echo "检测到旧版安装，沿用旧端口 $PORT 和旧密码，配置已迁移到 $CONF"
     else
         # 新装默认 look quic + 必应 (国内可连/支持 HTTP3), obfs 关 (互斥);
         # 老安装/旧版迁移走上面分支继承原配置, 不强制改。
-        LOOK=quic; LOOKSITE=www.bing.com:443; OBFS=0
+        choose_profile || return
         ask "端口" "20000"; PORT="$REPLY"
         case "$PORT" in ''|*[!0-9]*) die "端口无效"; return;; esac
         PASSWORD=$(gen_password)
-        PORTS=8
         save_conf
         echo "已生成随机密码并保存到 $CONF"
-        echo "默认启用 rc3 新功能: 多端口8 (安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT)、端口跳跃时间 10m、look QUIC伪装 www.bing.com:443 (obfs 关), 菜单 [3] 可改站点/关"
+        echo "配置已启用 ($PROFILE), 菜单 [3] 可改"
     fi
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
@@ -392,10 +421,10 @@ do_status() {
     fi
     if ! installed; then echo "未安装"; return; fi
     load_conf
-    echo "端口: $PORT"
+    echo "版本配置: $PROFILE  端口: $PORT"
     [ "$STREAMS" = "1" ] && echo "Streams: 开 (TCP 走 streams 条带修复, 须 App 核心同为 rc3)" || echo "Streams: 关 (datagrams 包模式, TCP 进 FEC)"
     echo "多端口: $PORTS 个 (UDP $PORT-$((PORT+PORTS-1)))  max-rate: ${MAXRATE:-不限}  look伪装: $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关")  端口跳跃时间(链接): $(hop_disp)"
-    echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}  faketcp: $(onoff "$FAKETCP")"
+    echo "tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
     if is_systemd; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine; then
@@ -468,7 +497,6 @@ do_rc3_menu() {
         echo " 7. obfs (当前 $(obfs_eff))"
         echo " 8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, 空=官方)"
-        echo "10. fake-TCP (当前 $(onoff "$FAKETCP"), 开则无 TCP/TLS 回退监听)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
@@ -505,7 +533,6 @@ do_rc3_menu() {
             9) ask "idle 如 5m (空=官方)" "$IDLE"
                case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
-            10) [ "$FAKETCP" = "1" ] && FAKETCP=0 || FAKETCP=1; apply_rc3;;
             0) return;;
             *) echo "无效选择";;
         esac
