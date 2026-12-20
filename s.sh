@@ -24,7 +24,7 @@ CC=0
 IDLE=""
 FAKETCP=0
 PROFILE=rc3
-SCRIPT_VERSION=9.7.2
+SCRIPT_VERSION=9.7.3
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -138,7 +138,7 @@ show_link() {
     # fake-TCP 安卓要 root 已去掉, 服务端恒 -tcp-listen。
     local q="" link
     add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
-    if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
+    if [ "$PROFILE" != "rc2.5" ] && [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
         echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
         add_q "x-transport=auto"
         add_q "look=quic"
@@ -153,11 +153,11 @@ show_link() {
     add_q "fec=$FEC"
     add_q "cc=$CC"
     add_q "streams=$STREAMS"
-    [ -n "$HOP" ] && [ "$HOP" != "off" ] && add_q "hop=$(urlencode "$HOP")"
-    [ -n "$MAXRATE" ] && add_q "max-rate=$(urlencode "$MAXRATE")"
+    [ "$PROFILE" != "rc2.5" ] && [ -n "$HOP" ] && [ "$HOP" != "off" ] && add_q "hop=$(urlencode "$HOP")"
+    [ "$PROFILE" != "rc2.5" ] && [ -n "$MAXRATE" ] && add_q "max-rate=$(urlencode "$MAXRATE")"
     link="tsubasa://$(urlencode "$PASSWORD")@$ip:$PORT?$q"
     echo "$link#tsubasa"
-    if [ "$PORTS" -gt 1 ] 2>/dev/null; then
+    if [ "$PROFILE" != "rc2.5" ] && [ "$PORTS" -gt 1 ] 2>/dev/null; then
         echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT (多端口 $PORTS 个, 客户端自动试流)"
     else
         echo "安全组放行 UDP + TCP $PORT"
@@ -200,6 +200,12 @@ download_bin() {
         case "$arch" in
             amd64) sha=749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76;;
             arm64) sha=6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e;;
+        esac
+    elif [ "$PROFILE" = "300.04" ]; then
+        tag=tsubasa-v300.04; ver=300.04
+        case "$arch" in
+            amd64) sha=d6d3a817e24f5a1f6e6ccf08e04dc22295f512fec466c1eb5865aa8566327be4;;
+            arm64) sha=98233a4c1b4ea56b5404854577733ce1fd262a7a5e93eae5daa35ec4dea87dfd;;
         esac
     else
         tag=tsubasa-v1.0.0-rc.3; ver=1.0.0-rc.3
@@ -360,14 +366,17 @@ do_migrate_prompt() {
 
 choose_profile() {
     echo "请选择内核版本:"
-    echo " 1. 配置 rc.2.5 (obfs混淆+单端口+FEC+Streams, 稳定旧版)"
-    echo " 2. 配置 rc.3 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams, 新版)"
+    echo " 1. 配置 rc.2.5 测试版 (obfs混淆+单端口+FEC+Streams, 稳定旧版)"
+    echo " 2. 配置 rc.3 测试版 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 3. 配置 300.04 正式版 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams, 与rc3互通)"
     echo " 0. 返回"
     ask "选择" "2"
     case "$REPLY" in
         0) return 1;;
         1) PROFILE=rc2.5; LOOK=""; LOOKSITE=""; OBFS=1; PORTS=1; HOP=off; MAXRATE=""; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
            echo "已选 配置 rc.2.5";;
+        3) PROFILE=300.04; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+           echo "已选 配置 300.04 正式版";;
         *) PROFILE=rc3; LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
            echo "已选 配置 rc.3";;
     esac
@@ -500,7 +509,8 @@ do_rc3_menu() {
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
-            1) ask "多端口范围 如 20000-20007 (单个端口只填一个数)" "$PORT-$((PORT+PORTS-1))"
+            1) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+               ask "多端口范围 如 20000-20007 (单个端口只填一个数)" "$PORT-$((PORT+PORTS-1))"
                case "$REPLY" in
                    *-*) _lo=${REPLY%%-*}; _hi=${REPLY##*-};;
                    *) _lo=$REPLY; _hi=$REPLY;;
@@ -513,16 +523,19 @@ do_rc3_menu() {
                PORT="$_lo"; PORTS=$((_hi-_lo+1))
                echo "多端口已设 $PORT-$((PORT+PORTS-1)) (共 $PORTS 个, 首端口 $PORT 为主端口/链接端口)"
                apply_rc3;;
-            2) ask "max-rate 如 100M (空=不限)" "$MAXRATE"
+            2) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+               ask "max-rate 如 100M (空=不限)" "$MAXRATE"
                case "$REPLY" in ''|[0-9]*[kMG]|[0-9]*) MAXRATE="$REPLY";; *) die "格式无效"; continue;; esac
                apply_rc3;;
-            3) ask "look-site 真站点 host:port (off=关, 回车保持)" "${LOOKSITE:-www.bing.com:443}"
+            3) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+               ask "look-site 真站点 host:port (off=关, 回车保持)" "${LOOKSITE:-www.bing.com:443}"
                case "$REPLY" in
                    off|0) LOOK=""; LOOKSITE=""; echo "look 已关 (obfs 保持关, 要开选 7)";;
                    *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开 $LOOKSITE, obfs 已自动关 (不共用)";;
                    *) die "须 host:port 或 off"; continue;;
                esac; apply_rc3;;
-            4) ask "端口跳跃时间 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
+            4) if [ "$PROFILE" = "rc2.5" ]; then echo "rc2.5 测试版不支持此项, 先选 [1] 切 rc3 测试版或 300.04 正式版"; continue; fi
+               ask "端口跳跃时间 如 10m (off=关)" "$(hop_disp | sed 's/^关$/off/')"
                case "$REPLY" in off|0) HOP=off;; [0-9]*[smh]) HOP="$REPLY";; *) die "格式无效, 如 10m 或 off"; continue;; esac
                apply_rc3;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_rc3;;
