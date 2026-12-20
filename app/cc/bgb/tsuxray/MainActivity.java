@@ -173,11 +173,12 @@ public class MainActivity extends Activity {
     // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
     private static final String[] HEARTBEAT_MODES =
             {"省电 10 秒 (默认)", "均衡 5 秒", "快速 2 秒"};
-    private static final String[] TRANSPORTS = {"auto", "udp", "tcp",
-            "faketcp", "faketcp-auto"};
+    // fake-TCP 要 raw socket (CAP_NET_RAW/root), 安卓无 root 用不了,
+    // 选项去掉; 旧节点/旧链接的 faketcp 转 tcp、faketcp-auto 转
+    // auto (auto 回退真 TCP), 见 androidTransport。
+    private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
     private static final String[] TRANSPORT_LABELS =
-            {"自动（UDP 优先）", "UDP", "TCP",
-            "fake-TCP", "fake-TCP 自动"};
+            {"自动（UDP 优先）", "UDP", "TCP"};
     // 节点伪装单选 (互斥, 四选一): 0 关闭 1 QUIC look 2 TLS look
     // 3 obfs 混淆。look 与 obfs 官方不共用, 不再两个开关各开各的。
     private static final String[] DISGUISE_LABELS =
@@ -2542,13 +2543,13 @@ public class MainActivity extends Activity {
         styleEditSwitch(nodeFecSwitch);
         editDivider(tunnelForm);
         // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 Chrome
-        // QUIC + www.bing.com, 同脚本默认 look)。look-name 只在选 QUIC/TLS 时露。
+        // QUIC, 伪装域名默认留空自己填)。look-name 只在选 QUIC/TLS 时露。
         Spinner nodeDisguiseSpinner = spinner(DISGUISE_LABELS,
                 nodeDisguise(old));
         styleEditSpinner(nodeDisguiseSpinner);
         editRow(tunnelForm, "握手伪装", nodeDisguiseSpinner);
-        EditText nodeLookNameEdit = input(old == null ? "www.bing.com"
-                : nodeLookName(old), "www.bing.com");
+        EditText nodeLookNameEdit = input(old == null ? ""
+                : nodeLookName(old), "必填，自己填域名");
         styleEditInput(nodeLookNameEdit);
         LinearLayout disguiseNameBox = editRow(tunnelForm,
                 "伪装域名", nodeLookNameEdit);
@@ -2605,7 +2606,7 @@ public class MainActivity extends Activity {
         styleEditSpinner(nodeTransportSpinner);
         editRow(tunnelForm, "传输策略", nodeTransportSpinner);
         // 传输策略 <-> 握手伪装联动 (官方耦合): QUIC 只配 UDP 向
-        // (auto/udp/faketcp-auto), TLS 只配 TCP 向 (tcp/faketcp)。
+        // (auto/udp), TLS 只配 TCP。fake-TCP 安卓要 root 已去掉。
         // 切一边配错自动改另一边并 toast 说明, 不等保存报错才发现;
         // obfs/关闭与传输无关不动。last* 记初始值, 打开编辑页的
         // 初始回调 pos==last 直接忽略 (不弹不改); 程序 setSelection
@@ -2622,16 +2623,17 @@ public class MainActivity extends Activity {
                         lastDisguise[0] = pos;
                         int t = nodeTransportSpinner
                                 .getSelectedItemPosition();
-                        if (pos == 1 && (t == 2 || t == 3)) {
+                        if (pos == 1 && t == 2) {
                             lastTransport[0] = 0;
                             nodeTransportSpinner.setSelection(0);
                             toast("Chrome QUIC 须配 UDP 向传输, "
                                     + "传输策略已自动改自动（UDP 优先）");
-                        } else if (pos == 2 && t != 2 && t != 3) {
-                            lastTransport[0] = 3;
-                            nodeTransportSpinner.setSelection(3);
-                            toast("TLS 伪装须配 TCP/fake-TCP, "
-                                    + "传输策略已自动改 fake-TCP");
+                        } else if (pos == 2 && t != 2) {
+                            // 脚本默认 tcp-listen, TLS 联动改真 TCP。
+                            lastTransport[0] = 2;
+                            nodeTransportSpinner.setSelection(2);
+                            toast("TLS 伪装须配 TCP, "
+                                    + "传输策略已自动改 TCP");
                         }
                     }
                     @Override public void onNothingSelected(
@@ -2646,17 +2648,17 @@ public class MainActivity extends Activity {
                         lastTransport[0] = pos;
                         int d = nodeDisguiseSpinner
                                 .getSelectedItemPosition();
-                        if ((pos == 2 || pos == 3) && d == 1) {
-                            // QUIC 只配 UDP 向; 切 tcp/fake-tcp 自动
+                        if (pos == 2 && d == 1) {
+                            // QUIC 只配 UDP 向; 切 tcp 自动
                             // 跳 TLS (同服务端 look 一套, TCP 形状);
                             // 脚本默认 look quic 必应, obfs 手动选。
                             lastDisguise[0] = 2;
-                            nodeDisguiseSpinner.setSelection(3);
+                            nodeDisguiseSpinner.setSelection(2);
                             syncDisguiseName.run();
                             toast(TRANSPORT_LABELS[pos]
                                     + " 不能配 Chrome QUIC 伪装, "
                                     + "已自动切换 TLS 伪装, 请确认伪装域名");
-                        } else if (pos != 2 && pos != 3 && d == 2) {
+                        } else if (pos != 2 && d == 2) {
                             lastDisguise[0] = 1;
                             nodeDisguiseSpinner.setSelection(1);
                             syncDisguiseName.run();
@@ -2792,7 +2794,7 @@ public class MainActivity extends Activity {
                             ? "# 当前默认配置, 改完保存以这里为准\n"
                                     + "transport = \"auto\"\npaths = 4\n"
                                     + "look = \"quic\"\n"
-                                    + "look-name = \"www.bing.com\"\n\n"
+                                    + "# look-name = \"\"  # 伪装域名必填，自己填\n\n"
                                     + "[fec]\nenabled = true\n\n[obfs]\n"
                                     + "enabled = false\n"
                             : "# 当前生效配置 (密码/服务器等身份字段已省略, 保存时自动忽略)\n"
@@ -3147,26 +3149,23 @@ public class MainActivity extends Activity {
                                         "look 开时必须填 look-name");
                             // 官方耦合: QUIC 只配 UDP 向传输, TLS 只配
                             // TCP 向; 配错核心启动直接拒, 保存时就拦。
-                            String effTransport = advTomlTopValue(
-                                    advTomlText, "transport");
+                            String effTransport = androidTransport(
+                                    advTomlTopValue(
+                                            advTomlText, "transport"));
                             if (effTransport.isEmpty())
                                 effTransport = TRANSPORTS[
                                         nodeTransportSpinner
                                                 .getSelectedItemPosition()];
                             if ("quic".equals(look)
                                     && !("auto".equals(effTransport)
-                                            || "udp".equals(effTransport)
-                                            || "faketcp-auto".equals(
-                                                    effTransport)))
+                                            || "udp".equals(effTransport)))
                                 throw new Exception("Chrome QUIC 伪装须传输策略 "
-                                        + "auto/udp/faketcp-auto, 当前 "
+                                        + "auto/udp, 当前 "
                                         + effTransport);
                             if ("tls".equals(look)
-                                    && !("tcp".equals(effTransport)
-                                            || "faketcp".equals(
-                                                    effTransport)))
+                                    && !"tcp".equals(effTransport))
                                 throw new Exception("TLS 伪装须传输策略 "
-                                        + "tcp/faketcp, 当前 "
+                                        + "tcp, 当前 "
                                         + effTransport);
                             if (!"quic".equals(look)
                                     && !"tls".equals(look))
@@ -4732,11 +4731,20 @@ public class MainActivity extends Activity {
                     n.optString("advToml", ""), "paths") : "";
             if (logPaths.isEmpty() && !advLegacyTomlOnly(n))
                 logPaths = advVal(n, "paths");
-            LogBus.add("隧道多路径 paths="
-                    + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
-                    + " (UDP 生效, TCP 回退时不生效;"
-                    + " control paths 数组长度可核对)"
-                    + advSummaryBits(n));
+            String effTransport = effectiveTransport(n);
+            boolean singlePath = "tcp".equals(effTransport);
+            LogBus.add(singlePath
+                    ? "隧道多路径 paths=1 (transport=" + effTransport
+                            + " 须单路, 多路径只走 UDP, 已自动降为 1;"
+                            + " 节点 paths="
+                            + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
+                            + " 保留, 切回 UDP/auto 恢复)"
+                            + advSummaryBits(n)
+                    : "隧道多路径 paths="
+                            + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
+                            + " (UDP 生效, TCP 回退时不生效;"
+                            + " control paths 数组长度可核对)"
+                            + advSummaryBits(n));
             if (!nodeParams(n).optString("via", "").trim().isEmpty())
                 LogBus.add("警告: 链接 via 中继链参数 App 暂未生效"
                         + " (只透传保留, 本次直连服务器)");
@@ -5165,6 +5173,16 @@ i.putExtra("integrated", tsu);
             String password, int port, int controlPort,
             boolean integrated, String androidMode, boolean forDisplay)
             throws Exception {
+        // tcp 核心只许单路 (several paths need the UDP
+        // transport), 生成配置强制 paths=1, 节点存的 paths 不动,
+        // 切回 udp/auto 恢复节点值。
+        boolean singlePath = singlePathTransport(node);
+        String topLines = advLines(node, "");
+        String pasteTop = advTomlTop(node);
+        if (singlePath) {
+            topLines = stripTopKeyLine(topLines, "paths");
+            pasteTop = stripTopKeyLine(pasteTop, "paths");
+        }
         return (forDisplay ? "" : "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
                 + "password = \"" + tomlEscape(password) + "\"\n"
                 + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
@@ -5177,13 +5195,15 @@ i.putExtra("integrated", tsu);
                 + (advTomlHasKey(node, "transport") ? ""
                         : "transport = \"" + nodeTransport(node) + "\"\n")
                 // 多路径默认 4: paths=1 实测慢 (只有一条承载), 改回 4
-                // (顶层字段,
-                // configvalidate 允许 1..16)。auto/tcp 在 relay 层都映射
-                // udp 校验通过; TCP 回退/显式 tcp 时 paths 不生效无害。
-                + (advVal(node, "paths").isEmpty()
-                        && !advTomlHasKey(node, "paths")
-                        ? "paths = 4\n" : "")
-                + advLines(node, "")
+                // (顶层字段, configvalidate 允许 1..16)。但显式
+                // tcp 时核心校验 paths 必须 1, 否则启动失败
+                // (several paths need the UDP transport), 强制写 1
+                // 并去掉表单/粘贴里的 paths 行防重复键。
+                + (singlePath ? "paths = 1\n"
+                        : advVal(node, "paths").isEmpty()
+                                && !advTomlHasKey(node, "paths")
+                                ? "paths = 4\n" : "")
+                + topLines
                 + (forDisplay ? "" : "control = \"127.0.0.1:" + controlPort + "\"\n"
                 + controlTokenLine())
                 + (advVal(node, "tcp-insecure").isEmpty()
@@ -5192,7 +5212,7 @@ i.putExtra("integrated", tsu);
                 + (advVal(node, "tcp-sni").isEmpty()
                         && !advTomlHasKey(node, "tcp-sni")
                         ? sniLine(server) : "")
-                + advTomlTop(node)
+                + pasteTop
                 // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
                 // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
                 // TLS 记录头, 服务端两种都能解、不需改服务端。
@@ -5881,6 +5901,19 @@ i.putExtra("integrated", tsu);
             String text = raw + "\n";
             if (obfsOff && full.equals("obfs.enabled"))
                 text = "enabled = false\n";
+            // fake-TCP 安卓要 root 用不了: 粘贴里的 faketcp 转 tcp、
+            // faketcp-auto 转 auto (回退真 TCP), 生成配置不写 fake。
+            if (full.equals("transport")) {
+                String tv = line.substring(eq + 1).trim();
+                int hash = tv.indexOf(" #");
+                if (hash >= 0) tv = tv.substring(0, hash).trim();
+                if (tv.length() >= 2 && tv.startsWith("\"")
+                        && tv.endsWith("\""))
+                    tv = tv.substring(1, tv.length() - 1);
+                String conv = androidTransport(tv.trim().toLowerCase());
+                if (!conv.equals(tv.trim().toLowerCase()))
+                    text = "transport = \"" + conv + "\"\n";
+            }
             depth = Math.max(0, tomlBracketDelta(
                     line.substring(eq + 1)));
             if (depth > 0) {
@@ -6077,11 +6110,13 @@ i.putExtra("integrated", tsu);
                 if (tv.length() >= 2 && tv.startsWith("\"")
                         && tv.endsWith("\""))
                     tv = tv.substring(1, tv.length() - 1);
+                // faketcp/faketcp-auto 已由 normalizeAdvToml 转
+                // tcp/auto (安卓要 root 用不了), 这里只认三值。
                 if (!tv.equals("udp") && !tv.equals("tcp")
-                        && !tv.equals("auto") && !tv.equals("faketcp")
-                        && !tv.equals("faketcp-auto"))
+                        && !tv.equals("auto"))
                     throw new Exception("高级 TOML transport 不合法: "
-                            + tv + " (udp/tcp/auto/faketcp/faketcp-auto)");
+                            + tv + " (udp/tcp/auto; faketcp 自动转 tcp,"
+                            + " faketcp-auto 自动转 auto)");
             }
         }
     }
@@ -6124,19 +6159,58 @@ i.putExtra("integrated", tsu);
         return sec.trim().isEmpty() ? "" : "\n" + sec;
     }
 
+    // fake-TCP 要 raw socket (CAP_NET_RAW/root), 安卓无 root 用不了:
+    // 旧节点/旧链接/TOML 粘贴里的 faketcp 转真 tcp, faketcp-auto
+    // 转 auto (UDP 优先、回退真 TCP)。其余原样返回 (空串也原样,
+    // 调用方判空决定缺省)。
+    private static String androidTransport(String t) {
+        if ("faketcp".equals(t)) return "tcp";
+        if ("faketcp-auto".equals(t)) return "auto";
+        return t == null ? "" : t;
+    }
+
     // 传输方式: 粘贴优先 (整份配置里的 transport), 其次节点表单。
+    // fake 值一律转真 TCP 向 (见 androidTransport), 存量节点不改盘
+    // 也生效, 编辑保存后落盘即 tcp/auto。
     private static String nodeTransport(JSONObject n) {
         if (advTomlMode(n)) {
-            String tv = advTomlTopValue(
-                    n.optString("advToml", ""), "transport");
-            if ("udp".equals(tv) || "tcp".equals(tv)
-                    || "faketcp".equals(tv) || "faketcp-auto".equals(tv))
+            String tv = androidTransport(advTomlTopValue(
+                    n.optString("advToml", ""), "transport"));
+            if ("udp".equals(tv) || "tcp".equals(tv))
                 return tv;
         }
-        String t = n == null ? "auto" : n.optString("transport", "auto");
-        return "udp".equals(t) || "tcp".equals(t)
-                || "faketcp".equals(t) || "faketcp-auto".equals(t)
-                ? t : "auto";
+        String t = androidTransport(
+                n == null ? "auto" : n.optString("transport", "auto"));
+        return "udp".equals(t) || "tcp".equals(t) ? t : "auto";
+    }
+
+    // 实际生效传输: 粘贴 transport (含 auto) 优先, 其次节点表单。
+    private static String effectiveTransport(JSONObject n) {
+        if (advTomlMode(n)) {
+            String tv = androidTransport(advTomlTopValue(
+                    n.optString("advToml", ""), "transport"));
+            if ("udp".equals(tv) || "tcp".equals(tv) || "auto".equals(tv))
+                return tv;
+        }
+        return nodeTransport(n);
+    }
+
+    // tcp 只许单路, paths 必须 1 (核心校验)。
+    private static boolean singlePathTransport(JSONObject n) {
+        return "tcp".equals(effectiveTransport(n));
+    }
+
+    // 去掉顶层某键的行 (tcp 时去掉 paths 行, 改写 paths=1)。
+    private static String stripTopKeyLine(String toml, String key) {
+        if (toml == null || toml.isEmpty()) return toml == null ? "" : toml;
+        StringBuilder sb = new StringBuilder();
+        for (String line : toml.split("\n", -1)) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().equals(key)) continue;
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
     }
 
     private static int transportIndex(String t) {
@@ -6279,6 +6353,8 @@ i.putExtra("integrated", tsu);
     private static String advSummaryBits(JSONObject n) {
         StringBuilder sb = new StringBuilder();
         for (String k : new String[]{"hop", "max-rate", "paths"}) {
+            // tcp 实际 paths=1, 摘要不报节点存的多路值。
+            if ("paths".equals(k) && singlePathTransport(n)) continue;
             // 粘贴优先: 摘要显示实际生效值。
             String v = advTomlMode(n) ? advTomlTopValue(
                     n.optString("advToml", ""), k) : "";
@@ -6865,6 +6941,17 @@ i.putExtra("integrated", tsu);
                         && "tcp".equals(transport))
                     throw new Exception("tsubasa 链接 via 中继不能配 "
                             + "transport=tcp (官方规则)");
+                // fake-TCP 安卓要 root 用不了: 旧链接 faketcp 转 tcp、
+                // faketcp-auto 转 auto (回退真 TCP), 日志明示。
+                if ("faketcp".equals(transport)
+                        || "faketcp-auto".equals(transport)) {
+                    String conv = androidTransport(transport);
+                    LogBus.add("导入链接 transport=" + transport
+                            + ": fake-TCP 安卓需 root 用不了, 已自动转 "
+                            + conv + " (服务端须开 TCP 监听, 脚本菜单"
+                            + " fake-TCP 保持关)");
+                    transport = conv;
+                }
                 p.remove("x-transport");
                 p.remove("password");
                 p.remove("fec");
@@ -6924,15 +7011,13 @@ i.putExtra("integrated", tsu);
                         && !"none".equals(linkLook))
                     throw new Exception("tsubasa 链接 look 只认 quic/tls, "
                             + "当前 " + linkLook);
-                if (("quic".equals(linkLook) && ("tcp".equals(transport)
-                        || "faketcp".equals(transport)))
+                if (("quic".equals(linkLook) && "tcp".equals(transport))
                         || ("tls".equals(linkLook)
-                        && !"tcp".equals(transport)
-                        && !"faketcp".equals(transport)))
+                        && !"tcp".equals(transport)))
                     throw new Exception("tsubasa 链接 look=" + linkLook
                             + " 与 transport=" + transport
-                            + " 不配 (官方: quic 配 udp/faketcp-auto, "
-                            + "tls 配 tcp/faketcp)");
+                            + " 不配 (quic 配 udp/auto, tls 配 tcp;"
+                            + " fake-TCP 安卓需 root 已自动转)");
                 if (!linkLook.isEmpty() && !"none".equals(linkLook)
                         && obfs)
                     throw new Exception("tsubasa 链接 look 与 obfs 不能"
@@ -9654,8 +9739,12 @@ i.putExtra("integrated", tsu);
             }
             if (n.has("transport")) {
                 Object tr = n.opt("transport");
+                // 旧备份里的 faketcp/faketcp-auto 放行, 生效时自动
+                // 转 tcp/auto (安卓要 root 用不了), 不整份拒绝恢复。
                 if (!(tr instanceof String)
-                        || indexOf(TRANSPORTS, (String) tr) < 0) {
+                        || (indexOf(TRANSPORTS, (String) tr) < 0
+                                && !"faketcp".equals(tr)
+                                && !"faketcp-auto".equals(tr))) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 transport 不合法");
                 }
