@@ -55,7 +55,13 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 
 ## 构建
 
-仓库不放大二进制。隧道核心只用内置：构建需要本地提供 gomobile 集成核心 `mobile.aar`（tsubasa/yamabiko 300.04 + 安卓 TUN 接口），不从网上下载。Xray 核心、hev-socks5-tunnel 与 geodata 构建时下载。
+隧道核心源码在 `core/`（`core/tsubasa` + `core/yamabiko`，300.04 含安卓 TUN 接口与本地扩展，许可证见各自 LICENSE/NOTICE）。仓库不放大二进制：核心里的图片等二进制资源未收入，`core/yamabiko/internal/countries/networks.gz` 以 base64 文本 `networks.gz.b64` 存放，构建核心前先解码还原：
+
+```bash
+base64 -d core/yamabiko/internal/countries/networks.gz.b64 > core/yamabiko/internal/countries/networks.gz
+```
+
+隧道核心只用内置：用 gomobile 从 `core/` 编出集成核心 `mobile.aar` 后再构建 App，不从网上下载隧道核心。Xray 核心、hev-socks5-tunnel 与 geodata 构建时下载。
 
 需要 JDK 17+、Android SDK build-tools 34、platform android-34：
 
