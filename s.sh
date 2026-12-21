@@ -26,7 +26,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=300.07
-SCRIPT_VERSION=9.7.11
+SCRIPT_VERSION=9.7.12
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -601,7 +601,7 @@ do_settings_menu() {
                apply_settings;;
             3) ask "look-site 真站点 host:port (off=关, 回车保持)" "${LOOKSITE:-www.bing.com:443}"
                case "$REPLY" in
-                   off|0) LOOK=""; echo "look 已关 (站点已记住, obfs 保持关, 要开选 7)";;
+                   off|0) LOOK=""; OBFS=1; echo "look 已关, obfs 已自动开 (站点已记住, 不共用)";;
                    *:*) LOOK=quic; LOOKSITE="$REPLY"; OBFS=0; echo "look 已开 $LOOKSITE, obfs 已自动关 (不共用)";;
                    *) die "须 host:port 或 off"; continue;;
                esac; apply_settings;;
