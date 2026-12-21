@@ -26,7 +26,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=300.07
-SCRIPT_VERSION=9.7.9
+SCRIPT_VERSION=9.7.10
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -610,8 +610,9 @@ do_settings_menu() {
                apply_settings;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_settings;;
             6) [ "$FEC" = "1" ] && FEC=0 || FEC=1; apply_settings;;
-            7) if [ -n "$LOOK" ]; then echo "look 伪装开着, obfs 不共用不能开; 先选 3 关 look"; continue; fi
-               [ "$OBFS" = "1" ] && OBFS=0 || OBFS=1; echo "obfs 已$(onoff "$OBFS")"; apply_settings;;
+            7) if [ -z "$LOOK" ] && [ "$OBFS" = "1" ]; then OBFS=0; echo "obfs 已关"
+               else OBFS=1; if [ -n "$LOOK" ]; then LOOK=""; LOOKSITE=""; echo "obfs 已开, look 已自动关 (不共用)"; else echo "obfs 已开"; fi; fi
+               apply_settings;;
             8) [ "$CC" = "1" ] && CC=0 || CC=1; apply_settings;;
             9) ask "idle 如 5m (空=官方)" "$IDLE"
                case "$REPLY" in ''|[0-9]*[smh]) IDLE="$REPLY";; *) die "格式无效"; continue;; esac
