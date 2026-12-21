@@ -13,6 +13,7 @@ PASSWORD=""
 MIGRATED=""
 STREAMS=1
 PORTS=8
+LAST_PORTS=8
 MAXRATE=""
 LOOK=""
 LOOKSITE=""
@@ -25,7 +26,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=300.07
-SCRIPT_VERSION=9.7.8
+SCRIPT_VERSION=9.7.9
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -63,7 +64,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; PROFILE=300.07
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; PROFILE=300.07
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -74,12 +75,19 @@ load_conf() {
         FAKETCP=0
         # 只保留最新档: 旧配置一律按 300.07
         PROFILE=300.07
+        # 记住上次多端口数量: 当前多端口就以当前为准; 旧配置没有/无效默认8
+        case "$LAST_PORTS" in ''|*[!0-9]*) LAST_PORTS=8;; esac
+        if [ "$LAST_PORTS" -lt 2 ] || [ "$LAST_PORTS" -gt 64 ]; then LAST_PORTS=8; fi
+        case "$PORTS" in ''|*[!0-9]*) PORTS=1;; esac
+        if [ "$PORTS" -gt 1 ]; then LAST_PORTS="$PORTS"; fi
     fi
 }
 
 save_conf() {
+    case "$PORTS" in ''|*[!0-9]*) ;; *) [ "$PORTS" -gt 1 ] && LAST_PORTS="$PORTS";; esac
+    case "${LAST_PORTS:-}" in ''|*[!0-9]*) LAST_PORTS=8;; esac
     mkdir -p "$CONF_DIR"
-    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nPROFILE=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$PROFILE" > "$CONF"
+    printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nPROFILE=%s\nLAST_PORTS=%s\n' "$PORT" "$PASSWORD" "$STREAMS" "$PORTS" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$PROFILE" "$LAST_PORTS" > "$CONF"
     [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED" >> "$CONF"
     chmod 600 "$CONF"
 }
@@ -384,7 +392,7 @@ choose_port_mode() {
                    if [ "$REPLY" -lt 1 ] || [ "$REPLY" -gt 64 ] || [ $((PORT+REPLY-1)) -gt 65535 ]; then
                        echo "数量无效: 1-64, 且 $PORT+数量-1 不能超过 65535"; continue
                    fi
-                   PORTS="$REPLY"; break
+                   PORTS="$REPLY"; LAST_PORTS="$PORTS"; break
                done
                HOP=10m; echo "已选 多端口$PORTS 个 (UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT)"; return 0;;
             2) PORTS=1; HOP=10m; echo "已选 单端口, 端口跳跃10m保留"; return 0;;
@@ -532,12 +540,20 @@ do_toggle_port_mode() {
     local _old_profile="$PROFILE"
     PROFILE=300.07
     if [ "$PORTS" = "1" ]; then
-        PORTS=8
-        echo "已切多端口: 内核 300.07, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃保持 $(hop_disp)"
-        echo "安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT"
+        while true; do
+            ask "多端口数量 (2-64, 回车用上次 $LAST_PORTS 个, 例如 16 就是 UDP $PORT-$((PORT+15)))" "$LAST_PORTS"
+            case "$REPLY" in ''|*[!0-9]*) echo "数量无效, 填 2-64"; continue;; esac
+            if [ "$REPLY" -lt 2 ] || [ "$REPLY" -gt 64 ] || [ $((PORT+REPLY-1)) -gt 65535 ]; then
+                echo "数量无效: 2-64, 且 $PORT+数量-1 不能超过 65535"; continue
+            fi
+            PORTS="$REPLY"; LAST_PORTS="$PORTS"; break
+        done
+        echo "已切多端口$PORTS 个: 内核 300.07, UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT, 端口跳跃保持 $(hop_disp)"
+        echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT"
     else
+        LAST_PORTS="$PORTS"
         PORTS=1
-        echo "已切单端口: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp)"
+        echo "已切单端口: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp), 上次多端口 $LAST_PORTS 个已记住"
         echo "安全组只放行 UDP+TCP $PORT"
     fi
     if [ "$_old_profile" != "300.07" ]; then
@@ -577,7 +593,7 @@ do_settings_menu() {
                if [ "$_lo" -lt 1 ] || [ "$_hi" -gt 65535 ] || [ "$_hi" -lt "$_lo" ] || [ $((_hi-_lo+1)) -gt 64 ]; then
                    die "范围无效: 起<=止, 1-65535, 最多64个"; continue
                fi
-               PORT="$_lo"; PORTS=$((_hi-_lo+1))
+               PORT="$_lo"; PORTS=$((_hi-_lo+1)); [ "$PORTS" -gt 1 ] && LAST_PORTS="$PORTS"
                echo "多端口已设 $PORT-$((PORT+PORTS-1)) (共 $PORTS 个, 首端口 $PORT 为主端口/链接端口)"
                apply_settings;;
             2) ask "max-rate 如 100M (空=不限)" "$MAXRATE"
@@ -713,7 +729,7 @@ menu() {
         echo " 8. 重启"
         echo " 9. 日志"
         echo " 10. 卸载"
-        if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后切多端口8个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
+        if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
