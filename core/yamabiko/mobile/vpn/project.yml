@@ -18,7 +18,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "300.4"
+    MARKETING_VERSION: "300.7"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
@@ -47,6 +47,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: yamabiko
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleLocalizations: [en, zh-Hans]
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
@@ -81,6 +83,8 @@ targets:
       path: Tunnel/Info.plist
       properties:
         CFBundleDisplayName: yamabiko tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider

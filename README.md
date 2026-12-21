@@ -30,7 +30,7 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 - 官方链接格式：`tsubasa://密码@服务器:端口?x-transport=auto&look=quic&sni=www.bing.com#备注`，一键脚本生成的就是官方格式，官方客户端也能导入
 - 规则：国内 IP + 私有网段直连、其余走隧道，国外黑名单强制隧道，UDP443 拒绝逼 TCP；手动分流规则优先于三档与智能 DNS（智能 DNS 默认关）；分应用全部 / 白名单 / 绕过
 - 主页显示速度、下行丢包、已补回、上行丢包、残余丢包、真实 TCP 延迟（绕 TUN 直连测），及隧道实际协商状态
-- IPv6 三档：自动（逼回 IPv4，默认）/ 禁止 / 允许（IPv6 走隧道或代理，不直连；tsubasa 节点须 300.04 服务端，普通节点纯 IPv6 站可连）；日志 IPv6 连接标 [IPv6]
+- IPv6 三档：自动（逼回 IPv4，默认）/ 禁止 / 允许（IPv6 走隧道或代理，不直连；tsubasa 节点须 300.04+ 服务端，普通节点纯 IPv6 站可连）；日志 IPv6 连接标 [IPv6]
 - 本地/WebDAV 备份恢复（设置→备份与恢复，含节点密码勿分享）
 - 保活：前台服务、核心异常自动重启、开机自启（默认关）；手动开启自动清旧缓存，节点/规则/设置保留
 - App 更新提示，跳浏览器下载 APK
@@ -43,7 +43,7 @@ tsubasa 是两台自己机器之间的 UDP 抗丢包隧道：FEC 前向纠错补
 curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 ```
 
-脚本现行版 **9.7.5**，菜单式管理：安装/更新、查看状态与导入链接、rc3 新功能（多端口/look 伪装/端口跳跃时间等）、Streams、换密码、换端口、重启、日志、卸载。安装/更新时请选择内核版本：配置 rc.2.5 测试版（obfs 混淆+单端口+FEC+Streams）、配置 rc.3 测试版（look QUIC 伪装+多端口 8+端口跳跃 10m+FEC+Streams，默认）或配置 300.04（同 rc.3 配置，协议代 300 与 rc.3 互通；支持隧道内 IPv6、客户端互通，空闲断线自动重连）。生成的导入链接是官方格式，复制到 App 导入即可。脚本拉取本仓库镜像的服务端包并校验 SHA256。
+脚本现行版 **9.7.6**，菜单式管理：安装/更新、一键更新到最新版、查看状态与导入链接、功能设置（多端口/look 伪装/端口跳跃时间等）、Streams、换密码、换端口、重启、日志、卸载。只保留最新档 300.07（look QUIC 伪装+多端口 8+端口跳跃 10m+FEC+Streams；支持隧道内 IPv6、客户端互通，空闲断线自动重连，协议代 300 与旧服务端互通）。生成的导入链接是官方格式，复制到 App 导入即可。脚本拉取本仓库镜像的服务端包并校验 SHA256。
 
 ## App 使用
 
@@ -51,11 +51,11 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 2. 服务端跑一键脚本，复制它打印的官方格式链接，在 App 节点页粘贴导入
 3. 主页点启动，日志显示协商成功就是通了
 
-注意事项：FEC、握手伪装两端必须对齐；Chrome QUIC 伪装须服务端同步开启 look 并填同名伪装域名；服务端 rc3/300.04 与客户端才能走新 streams，老服务端自动退回包模式不断连。客户端互通须服务端 300.04 手动开启，开启后连入同一服务器的设备可互相访问，请勿分享节点。
+注意事项：FEC、握手伪装两端必须对齐；Chrome QUIC 伪装须服务端同步开启 look 并填同名伪装域名；服务端 300 代与客户端才能走新 streams，老服务端自动退回包模式不断连。客户端互通须服务端 300.04+ 手动开启，开启后连入同一服务器的设备可互相访问，请勿分享节点。
 
 ## 构建
 
-隧道核心源码在 `core/`（`core/tsubasa` + `core/yamabiko`，300.04 含安卓 TUN 接口与本地扩展，许可证见各自 LICENSE/NOTICE）。仓库不放大二进制：核心里的图片等二进制资源未收入，`core/yamabiko/internal/countries/networks.gz` 以 base64 文本 `networks.gz.b64` 存放，构建核心前先解码还原：
+隧道核心源码在 `core/`（`core/tsubasa` + `core/yamabiko`，300.07 含安卓 TUN 接口与本地扩展，许可证见各自 LICENSE/NOTICE）。仓库不放大二进制：核心里的图片等二进制资源未收入，`core/yamabiko/internal/countries/networks.gz` 以 base64 文本 `networks.gz.b64` 存放，构建核心前先解码还原：
 
 ```bash
 base64 -d core/yamabiko/internal/countries/networks.gz.b64 > core/yamabiko/internal/countries/networks.gz

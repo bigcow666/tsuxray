@@ -634,8 +634,11 @@ func TestUpstreamWarm(t *testing.T) {
 	plain := udpAnswering(t, "203.0.113.53")
 	up := &Upstream{Servers: []Server{{Addr: plain}, {Addr: srv.at(), URL: srv.URL + "/dns-query"}}, TLS: srv.trust()}
 	up.Warm()
-	if !until(func() bool { return srv.conns.Load() == 1 && srv.roots.Load() == 1 }) {
-		t.Fatalf("Warm: %d connections, %d openings", srv.conns.Load(), srv.roots.Load())
+	// Until the answer is here, not only the question there: a connection
+	// closed before it has answered anything is not one to open again.
+	had := up.https(srv.URL + "/dns-query")
+	if !until(func() bool { return srv.conns.Load() == 1 && srv.roots.Load() == 1 && had.answered.Load() != 0 }) {
+		t.Fatalf("Warm: %d connections, %d openings, answered: %v", srv.conns.Load(), srv.roots.Load(), had.answered.Load() != 0)
 	}
 	srv.CloseClientConnections()
 	if !until(func() bool { return srv.conns.Load() == 2 && srv.roots.Load() == 2 }) {

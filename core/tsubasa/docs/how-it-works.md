@@ -154,8 +154,9 @@ generation-based random linear code over GF(256):
 The arithmetic, a symbol times a coefficient added to another, goes by the
 processor's vector instructions where it has them (AVX-512 or AVX2 with
 GFNI, AVX2, NEON; a table elsewhere and in builds tagged `purego`); every
-kernel gives the same bytes, and `-version` names the one in use. What is
-lost is rebuilt by solving for it alone, the packets that arrived taken out
+kernel gives the same bytes, and `-version` names the one in use. With
+AVX-512 the sources are read where they lie, once for up to four symbols. What
+is lost is rebuilt by solving for it alone, the packets that arrived taken out
 of the repairs first.
 
 Repairs are sized to dodge the same drop window and are kept under the MTU, so
@@ -764,8 +765,8 @@ packets addressed to one client go this way: nothing is sent to all of them.
 The tunnel carries IPv6 beside IPv4: a second address after a comma
 (`-tun-addr 10.9.0.2/24,fd09::2/64`, a network of the same kind at both ends)
 gives the TUN an IPv6 address, and `-routes` takes IPv6 networks, `::/0` among
-them. That has run on Linux, FreeBSD and Windows; on macOS it is written
-and not yet run. `-gateway` (Linux, FreeBSD) forwards and masquerades the
+them. That has run on Linux, FreeBSD and Windows; on macOS the address and
+the routes have passed their test on a Mac. `-gateway` (Linux, FreeBSD) forwards and masquerades the
 IPv6 network too. A Linux
 host that forwards IPv6 stops taking router advertisements, which may be
 where the server's own IPv6 route comes from; the gateway keeps them coming
