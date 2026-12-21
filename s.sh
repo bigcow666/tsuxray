@@ -25,7 +25,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=300.07
-SCRIPT_VERSION=9.7.6
+SCRIPT_VERSION=9.7.7
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -371,6 +371,20 @@ choose_profile() {
     esac
 }
 
+choose_port_mode() {
+    echo "请选择端口模式 (端口可改, 例如多端口可改 30000-30007, 单端口可改 30000):"
+    echo " 1. 多端口 (8个, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃10m, 装完功能设置可改任意范围)"
+    echo " 2. 单端口 (只用 UDP+TCP $PORT, 关端口跳跃, 装完可改任意端口)"
+    while true; do
+        ask "选择" "1"
+        case "$REPLY" in
+            1) PORTS=8; HOP=10m; echo "已选 多端口8"; return 0;;
+            2) PORTS=1; HOP=off; echo "已选 单端口, 端口跳跃已关"; return 0;;
+            *) echo "请输入 1 或 2";;
+        esac
+    done
+}
+
 do_update_latest() {
     if ! installed; then
         if extract_legacy; then
@@ -411,6 +425,7 @@ do_install() {
         choose_profile fresh || return
         ask "端口" "20000"; PORT="$REPLY"
         case "$PORT" in ''|*[!0-9]*) die "端口无效"; return;; esac
+        choose_port_mode
         PASSWORD=$(gen_password)
         save_conf
         echo "已生成随机密码并保存到 $CONF"
@@ -503,13 +518,28 @@ do_toggle_streams() {
 
 apply_settings() { save_conf; write_service && svc restart; sleep 1; svc_running && echo "已生效, 运行中" || echo "未运行, 看日志 [9]"; show_link; }
 
+do_single_port() {
+    installed || { echo "未安装，先选 [1] 安装/更新"; return; }
+    load_conf
+    local _old_profile="$PROFILE"
+    PROFILE=300.07; PORTS=1; HOP=off
+    echo "单端口模式: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃时间已关"
+    echo "安全组只放行 UDP+TCP $PORT"
+    if [ "$_old_profile" != "300.07" ]; then
+        save_conf
+        install_deps || { die "依赖安装失败"; return; }
+        download_bin || return
+    fi
+    apply_settings
+}
+
 do_settings_menu() {
     installed || { echo "未安装，先选 [1]"; return; }
     while true; do
         load_conf
         echo
         echo "----- 功能设置 (服务端) -----"
-        echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 手动输入如 20000-20007, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
+        echo " 1. 多端口范围 (当前 $PORT-$((PORT+PORTS-1)), 可改任意范围, 例如 30000-30007 或单个 30000, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, 空=不限)"
         echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK $LOOKSITE" || echo "关"), 新装默认开 www.bing.com:443, 可改站点/off关, 与 obfs 不共用, 须 App 同开 look+look-name)"
         echo " 4. 端口跳跃时间 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
@@ -522,7 +552,7 @@ do_settings_menu() {
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
-            1) ask "多端口范围 如 20000-20007 (单个端口只填一个数)" "$PORT-$((PORT+PORTS-1))"
+            1) ask "多端口范围 可改任意范围, 例如 30000-30007 (单个端口只填一个数, 例如 30000)" "$PORT-$((PORT+PORTS-1))"
                case "$REPLY" in
                    *-*) _lo=${REPLY%%-*}; _hi=${REPLY##*-};;
                    *) _lo=$REPLY; _hi=$REPLY;;
@@ -651,6 +681,7 @@ menu() {
         echo
         echo "===== tsubasa 协议服务端 管理菜单 v$SCRIPT_VERSION ====="
         echo "https://github.com/bigcow666/tsuxray"
+        echo "快捷命令: 敲 ts 打开本菜单"
         if installed; then
             load_conf
             if [ -n "$MIGRATED" ]; then echo "状态: 已安装（旧版迁移），端口 $PORT"; else echo "状态: 已安装，端口 $PORT"; fi
@@ -667,6 +698,7 @@ menu() {
         echo " 8. 重启"
         echo " 9. 日志"
         echo " 10. 卸载"
+        if [ "$PORTS" = "1" ] && [ "$HOP" = "off" ]; then echo " 11. 单端口模式一键 (300.07+单端口+关端口跳跃, 当前已是单端口)"; else echo " 11. 单端口模式一键 (300.07+单端口+关端口跳跃, 当前多端口 $PORTS 个)"; fi
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
@@ -680,7 +712,8 @@ menu() {
             8) do_restart; pause;;
             9) do_log; pause;;
             10) do_uninstall; pause;;
-            0) exit 0;;
+            11) do_single_port; pause;;
+            0) echo "下次敲 ts 打开菜单"; exit 0;;
             *) echo "无效选择";;
         esac
     done
