@@ -1,0 +1,32 @@
+# yamabiko — tsubasa TUN split-tunnel client. Linux; needs CAP_NET_ADMIN +
+# /dev/net/tun. Config: /etc/tsubasa/yamabiko.toml (PSK there or in yamabiko.env).
+[Unit]
+Description=yamabiko (tsubasa TUN split-tunnel client)
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+# Optional env file for TSUBASA_PASSWORD (the '-' makes it optional):
+EnvironmentFile=-/etc/tsubasa/yamabiko.env
+ExecStart=/usr/local/bin/yamabiko -config /etc/tsubasa/yamabiko.toml
+Restart=on-failure
+RestartSec=5s
+# Graceful: on SIGTERM yamabiko reverts its split routes and removes the TUN.
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+
+# Installs ~8800 direct routes + the tunnel default; needs route + TUN management.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
