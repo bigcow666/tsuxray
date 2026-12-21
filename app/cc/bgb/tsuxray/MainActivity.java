@@ -46,6 +46,7 @@ import android.view.View;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
@@ -235,8 +236,8 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (v1.0.0-rc.3, 2026-12-19)";
-    private static final String VER_TSUBASA = "tsubasa (v1.0.0-rc.3)";
+    private static final String VER_YAMABIKO = "yamabiko (300.07)";
+    private static final String VER_TSUBASA = "tsubasa (300.07)";
     private static final String VER_XRAY_BUILTIN = "v26.11.9";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -428,9 +429,17 @@ public class MainActivity extends Activity {
         LogBus.add("智能 DNS 已默认关闭 (设置→规则与分应用可手动打开)");
     }
 
+    // 界面整体缩放系数: 设计宽 400dp 基准, 按实际屏宽等比
+    // (边框圆角/描边/按钮/导航/字号一起缩放), 钳 0.88~1.12
+    // 防极端屏宽压扁或撑爆; 系统字体缩放 fontScale 仍叠加生效。
+    private static float uiScale = 1f;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float widthDp = dm.widthPixels / dm.density;
+        uiScale = Math.max(0.88f, Math.min(1.12f, widthDp / 400f));
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
         // 日志落盘恢复 (进程被杀后重开能看到断联前日志) + 上次进程
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
@@ -457,6 +466,25 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
+        // 界面自适应: 系统栏 insets 垫进根布局, 手势条/三键导航/
+        // 刘海机型底部导航不被系统栏压住裁切; 非全面屏 insets 为 0
+        // 不影响原布局。不锁密度, 字体缩放走系统 sp。
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout());
+                l = bars.left; t = bars.top; r = bars.right; b = bars.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(l, t, r, b);
+            return insets;
+        });
 
         FrameLayout container = new FrameLayout(this);
         container.setLayoutParams(new LinearLayout.LayoutParams(
@@ -478,11 +506,13 @@ public class MainActivity extends Activity {
         toggleBar.setBackgroundColor(BG);
         toggleBar.setPadding(dp(20), dp(4), dp(20), dp(10));
         toggleButton = new Button(this);
-        toggleButton.setTextSize(17);
+        toggleButton.setTextSize(17 * uiScale);
         toggleButton.setTypeface(Typeface.DEFAULT_BOLD);
         toggleButton.setTextColor(Color.WHITE);
+        toggleButton.setMinHeight(dp(50));
         toggleButton.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         toggleButton.setElevation(dp(4));
         toggleButton.setLetterSpacing(0.08f);
         toggleButton.setOnClickListener(v -> toggle());
@@ -498,11 +528,15 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             Button b = new Button(this);
             b.setText(tabs[i]);
-            b.setTextSize(12);
+            b.setTextSize(12 * uiScale);
             b.setLineSpacing(0, 1.15f);
             b.setAllCaps(false);
             b.setBackgroundColor(Color.TRANSPARENT);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(52), 1f);
+            // 高度随字体缩放长, 不锁死 dp(52) 裁掉第二行
+            b.setMinHeight(dp(52));
+            b.setPadding(dp(2), dp(4), dp(2), dp(4));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             tlp.leftMargin = dp(4); tlp.rightMargin = dp(4);
             b.setLayoutParams(tlp);
             final int idx = i;
@@ -602,7 +636,7 @@ public class MainActivity extends Activity {
         page.setBackgroundColor(BG);
         page.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout headRow = new LinearLayout(this);
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         headRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -667,24 +701,29 @@ public class MainActivity extends Activity {
         udpSwitchRow.addView(udpPrompt);
         udpSwitchBtn = new Button(this);
         udpSwitchBtn.setText("切换到 UDP");
-        udpSwitchBtn.setTextSize(14);
+        udpSwitchBtn.setTextSize(14 * uiScale);
         udpSwitchBtn.setTextColor(TXT);
         udpSwitchBtn.setBackground(rippleBg(CHIPBG, dp(16)));
+        udpSwitchBtn.setMinHeight(dp(38));
         udpSwitchBtn.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         udpSwitchBtn.setOnClickListener(v -> manualSwitchToUdp());
         udpSwitchRow.addView(udpSwitchBtn);
         udpSwitchRow.setVisibility(View.GONE);
         stateCard.addView(udpSwitchRow);
         Button switchBtn = new Button(this);
         switchBtn.setText("切换节点");
-        switchBtn.setTextSize(14);
+        switchBtn.setTextSize(14 * uiScale);
         switchBtn.setTextColor(TXT);
         switchBtn.setBackground(rippleBg(FIELD, dp(16)));
         switchBtn.setTextColor(ACCENT);
         switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        switchBtn.setMinHeight(dp(40));
+        switchBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
         LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
         swlp.topMargin = dp(8);
         switchBtn.setLayoutParams(swlp);
         switchBtn.setOnClickListener(v -> showNodePicker());
@@ -753,8 +792,17 @@ public class MainActivity extends Activity {
         homeDelayNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
         homeDelayNote.setPadding(dp(4), 0, dp(4), 0);
         page.addView(homeDelayNote);
-        // 主页一屏显示全, 不滚动 (内容已压缩; 断开按钮在 toggleBar)。
-        return page;
+        // 主页可滚动: 大字体/小屏/多路径卡展开时内容滚动不裁切,
+        // 断开按钮仍固定在 toggleBar。fillViewport 让内容不足一屏
+        // 时仍铺满, 原一屏观感不变。
+        ScrollView homeScroll = new ScrollView(this);
+        homeScroll.setBackgroundColor(BG);
+        homeScroll.setFillViewport(true);
+        homeScroll.addView(page);
+        homeScroll.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return homeScroll;
     }
 
     private TextView statCell(LinearLayout parent, String label, String value,
@@ -788,12 +836,13 @@ public class MainActivity extends Activity {
     private Button bigActionButton(String s) {
         Button b = new Button(this);
         b.setText(s);
-        b.setTextSize(16);
+        b.setTextSize(16 * uiScale);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(Color.WHITE);
         b.setBackground(rounded(BTNBG, dp(12)));
+        b.setMinHeight(dp(54));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, dp(54), 1f);
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.leftMargin = dp(4);
         lp.rightMargin = dp(4);
         lp.bottomMargin = dp(8);
@@ -815,7 +864,7 @@ public class MainActivity extends Activity {
         head.addView(t);
         Button menuBtn = new Button(this);
         menuBtn.setText("⋮");
-        menuBtn.setTextSize(24);
+        menuBtn.setTextSize(24 * uiScale);
         menuBtn.setTextColor(TXT);
         menuBtn.setBackground(rippleBg(FIELD, dp(16)));
         menuBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
@@ -886,7 +935,7 @@ public class MainActivity extends Activity {
         head.setPadding(0, 0, 0, dp(10));
         page.addView(head);
         logView = new TextView(this);
-        logView.setTextSize(11);
+        logView.setTextSize(11 * uiScale);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextColor(LOGTXT);
         logView.setTextIsSelectable(true);
@@ -954,7 +1003,7 @@ public class MainActivity extends Activity {
         manualRulesInput.setSingleLine(false);
         manualRulesInput.setMinLines(3);
         manualRulesInput.setGravity(Gravity.TOP | Gravity.START);
-        manualRulesInput.setTextSize(13);
+        manualRulesInput.setTextSize(13 * uiScale);
         ruleCard.addView(manualRulesInput);
         // 规则只点保存按钮才落盘生效: 不自动保存, 粘贴/编辑中途
         // 失焦不触发保存/重启弹窗打断复制粘贴。
@@ -1172,7 +1221,7 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button more = new Button(this);
         more.setText("⋮");
-        more.setTextSize(24);
+        more.setTextSize(24 * uiScale);
         more.setTextColor(TXT);
         more.setAllCaps(false);
         more.setBackground(rippleBg(FIELD, dp(16)));
@@ -1278,7 +1327,7 @@ public class MainActivity extends Activity {
     private Switch modeSwitch(String label) {
         Switch sw = new Switch(this);
         sw.setText(label);
-        sw.setTextSize(15);
+        sw.setTextSize(15 * uiScale);
         sw.setTextColor(TXT);
         sw.setMinHeight(dp(48));
         sw.setGravity(Gravity.CENTER_VERTICAL);
@@ -2146,7 +2195,7 @@ public class MainActivity extends Activity {
             // 更多操作 (编辑/复制/测速/删除), 删除隐藏防误触。
             Button more = new Button(this);
             more.setText("⋮");
-            more.setTextSize(20);
+            more.setTextSize(20 * uiScale);
             more.setTextColor(SUB);
             more.setAllCaps(false);
             more.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
@@ -2487,7 +2536,7 @@ public class MainActivity extends Activity {
     private void styleEditInput(EditText e) {
         e.setBackgroundColor(Color.TRANSPARENT);
         e.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        e.setTextSize(15);
+        e.setTextSize(15 * uiScale);
         e.setPadding(dp(8), dp(10), 0, dp(10)); // 值右边缘与开关/下拉同一线
         e.setMinHeight(dp(48));
     }
@@ -2504,7 +2553,7 @@ public class MainActivity extends Activity {
     }
 
     private void styleEditSwitch(Switch sw) {
-        sw.setTextSize(15);
+        sw.setTextSize(15 * uiScale);
         sw.setMinHeight(dp(56));
         // 开关轨道自带内缩, 右 padding 减到 10dp 后轨道右边缘
         // 才与输入框/下拉值的 16dp 右边缘同一线。
@@ -2731,7 +2780,7 @@ public class MainActivity extends Activity {
         pathsPlus.setText("+");
         for (Button b : new Button[]{pathsMinus, pathsPlus}) {
             // -/+ 行内小按钮等大 40dp, 不再撑满行高。
-            b.setTextSize(18);
+            b.setTextSize(18 * uiScale);
             b.setTextColor(TXT);
             b.setAllCaps(false);
             b.setBackground(rippleBg(FIELD, dp(10)));
@@ -2804,7 +2853,7 @@ public class MainActivity extends Activity {
         final String[] advTomlHolder = {old == null ? ""
                 : old.optString("advToml", "")};
         Button tomlEntry = new Button(this);
-        tomlEntry.setTextSize(15);
+        tomlEntry.setTextSize(15 * uiScale);
         tomlEntry.setTextColor(SUB);
         tomlEntry.setAllCaps(false);
         tomlEntry.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
@@ -2989,11 +3038,14 @@ public class MainActivity extends Activity {
         // 48dp (与 paths -/+ 同高), 保存字 16sp 同 paths。
         Button backBtn = new Button(this);
         backBtn.setText("←");
-        backBtn.setTextSize(22);
+        backBtn.setTextSize(22 * uiScale);
         backBtn.setTextColor(TXT);
         backBtn.setAllCaps(false);
         backBtn.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
-        backBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        backBtn.setMinWidth(dp(48)); backBtn.setMinHeight(dp(48));
+        backBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         backBtn.setOnClickListener(v -> dlg.dismiss());
         topBar.addView(backBtn);
         TextView editTitle = text(idx >= 0 ? "编辑节点" : "添加节点", 20, TXT, true);
@@ -3002,13 +3054,16 @@ public class MainActivity extends Activity {
         topBar.addView(editTitle);
         Button saveBtn = new Button(this);
         saveBtn.setText("保存");
-        saveBtn.setTextSize(16);
+        saveBtn.setTextSize(16 * uiScale);
         saveBtn.setTextColor(Color.WHITE);
         saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
         saveBtn.setAllCaps(false);
         saveBtn.setBackground(rippleBg(BTNBG, dp(999)));
         saveBtn.setElevation(dp(3));
-        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(48)));
+        saveBtn.setMinWidth(dp(84)); saveBtn.setMinHeight(dp(48));
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         topBar.addView(saveBtn);
         root.addView(topBar);
         // 顶栏下分隔线, 与滚动内容分界清楚。
@@ -3428,11 +3483,11 @@ public class MainActivity extends Activity {
     private void updateLossLabels() {
         if (lossLabel != null) {
             lossLabel.setText("下行丢包");
-            lossLabel.setTextSize(9);
+            lossLabel.setTextSize(9 * uiScale);
         }
         if (recoveredLabel != null) {
             recoveredLabel.setText("已补回");
-            recoveredLabel.setTextSize(9);
+            recoveredLabel.setTextSize(9 * uiScale);
         }
     }
 
@@ -3625,8 +3680,10 @@ public class MainActivity extends Activity {
         toNodes.setTypeface(Typeface.DEFAULT_BOLD);
         toNodes.setAllCaps(false);
         toNodes.setBackground(rippleBg(FIELD, dp(999)));
+        toNodes.setMinHeight(dp(50));
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = dp(6);
         toNodes.setLayoutParams(btnLp);
         toNodes.setOnClickListener(v -> { dlg.dismiss(); showTab(1); });
@@ -3803,7 +3860,7 @@ public class MainActivity extends Activity {
                     boolean wantTcp = selN == null || nodeStreams(selN);
                     boolean wantUdp = selN != null && nodeStreamsUdp(selN);
                     String line = "协商结果: streams="
-                            + (avail ? "已协商(rc3)"
+                            + (avail ? "已协商"
                                     : peerOld ? "旧版服务端 rc2~rc2.5, 已退包模式"
                                             : "未协商(服务端未开或未握手)")
                             + " datagram=" + (dg ? "已协商" : "未协商")
@@ -4811,7 +4868,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             LogBus.add("IPv6: 集成配置 route.ipv6="
                     + (ipv6Mode == 2
-                            ? "tunnel (允许, 走隧道, 须 300.04 服务端)"
+                            ? "tunnel (允许, 走隧道, 须 300.04+ 服务端)"
                             : "block (自动/禁止, 隧道内拒绝逼回 IPv4)"));
         } else {
             LogBus.add(ipv6LogLine(ipv6ModePref(),
@@ -5161,11 +5218,14 @@ i.putExtra("integrated", tsu);
         topBar.setElevation(dp(6));
         Button backBtn = new Button(this);
         backBtn.setText("←");
-        backBtn.setTextSize(22);
+        backBtn.setTextSize(22 * uiScale);
         backBtn.setTextColor(TXT);
         backBtn.setAllCaps(false);
         backBtn.setBackground(rippleBg(Color.TRANSPARENT, dp(999)));
-        backBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        backBtn.setMinWidth(dp(48)); backBtn.setMinHeight(dp(48));
+        backBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         backBtn.setOnClickListener(v -> dlg.dismiss());
         topBar.addView(backBtn);
         TextView title = text("高级 TOML", 20, TXT, true);
@@ -5174,13 +5234,16 @@ i.putExtra("integrated", tsu);
         topBar.addView(title);
         Button saveBtn = new Button(this);
         saveBtn.setText("保存");
-        saveBtn.setTextSize(16);
+        saveBtn.setTextSize(16 * uiScale);
         saveBtn.setTextColor(Color.WHITE);
         saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
         saveBtn.setAllCaps(false);
         saveBtn.setBackground(rippleBg(BTNBG, dp(999)));
         saveBtn.setElevation(dp(3));
-        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(48)));
+        saveBtn.setMinWidth(dp(84)); saveBtn.setMinHeight(dp(48));
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         // 没改动隐藏保存: 只看当前配置不会误保存覆盖菜单选择。
         saveBtn.setVisibility(View.GONE);
         topBar.addView(saveBtn);
@@ -5193,7 +5256,7 @@ i.putExtra("integrated", tsu);
         edit.setSingleLine(false);
         edit.setGravity(Gravity.TOP);
         edit.setTypeface(Typeface.MONOSPACE);
-        edit.setTextSize(13);
+        edit.setTextSize(13 * uiScale);
         edit.setBackground(rounded(CARD, dp(20)));
         edit.setPadding(dp(16), dp(14), dp(16), dp(14));
         edit.setVerticalScrollBarEnabled(true);
@@ -5219,12 +5282,14 @@ i.putExtra("integrated", tsu);
         // 清空恢复菜单: 与保存按钮同高 48dp 同字号, 全宽旧风格。
         Button clearBtn = new Button(this);
         clearBtn.setText("清空，恢复菜单选择");
-        clearBtn.setTextSize(16);
+        clearBtn.setTextSize(16 * uiScale);
         clearBtn.setTextColor(TXT);
         clearBtn.setAllCaps(false);
         clearBtn.setBackground(rippleBg(CARD, dp(12)));
+        clearBtn.setMinHeight(dp(48));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.leftMargin = dp(16);
         clp.rightMargin = dp(16);
         clp.bottomMargin = dp(16);
@@ -5793,55 +5858,9 @@ i.putExtra("integrated", tsu);
     // 键与核心 knownKeys 一致; 界面只露常用 5 项 (isCommonAdvKey),
     // 其余官方参数粘贴 TOML (几行或整份官方配置); 粘贴优先覆盖
     // 常用/开关/默认, 身份键自动去掉以节点表单为准。
-    private static final String[][] ADV_PARAMS = {
-        {"mtu", "mtu 线上最大字节 (官方 1452)", "i"},
-        {"tun-mtu", "tun-mtu (App 默认 1380)", "i"},
-        {"max-rate", "max-rate 上行 streams 限速 如 30M (空=不限, 只限上行)", "s"},
-        {"window", "window 丢包窗口 auto (官方 auto)", "s"},
-        {"policy", "policy auto/padup/split (官方 auto)", "s"},
-        {"calibrate", "calibrate 校准 true/false (官方 true)", "b"},
-        {"pmtu", "pmtu true/false (官方 true)", "b"},
-        {"keepalive", "keepalive 如 15s (官方 15s)", "s"},
-        {"report", "report 报告间隔 如 1s (空=官方)", "s"},
-        {"hop", "端口跳跃时间 如 10m (空=关, 旧服务端慎开)", "s"},
-        {"autotune", "autotune 间隔 如 30s (空=官方)", "s"},
-        {"verbose", "verbose true/false (空=官方)", "b"},
-        {"metrics", "metrics 监听 如 127.0.0.1:9302 (空=关)", "s"},
-        {"look", "look quic/tls/none (空=无, 开则自动关 obfs, 须服务端 -look)", "s"},
-        {"look-name", "look-name 伪装域名 (look 开时必填)", "s"},
-        {"tcp-sni", "tcp-sni (空=按服务器)", "s"},
-        {"tcp-insecure", "tcp-insecure true/false (App 默认 true)", "b"},
-        {"reorder", "reorder 重排 true/false (官方 true)", "b"},
-        {"paths", "paths 多路径流数 (空=默认 4, 官方 1)", "i"},
-        {"dns", "dns 列表 逗号分隔 (空=官方 1.1.1.1,8.8.8.8)", "l"},
-        {"fec.gen", "fec.gen 代大小 (官方 16)", "i"},
-        {"fec.min", "fec.min 修复下限 (rc3 官方 0)", "i"},
-        {"fec.target", "fec.target 残余预算 (App 默认见设置)", "f"},
-        {"fec.harq", "fec.harq true/false (官方 true)", "b"},
-        {"cc.compete", "cc.compete true/false (官方 false)", "b"},
-        {"obfs.prefix", "obfs.prefix tls/none (App 默认 tls)", "s"},
-        {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
-        {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
-        {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},
-        {"route.ipv6", "route.ipv6 block/direct/tunnel (空=按 App 设置)", "s"},
-        {"route.split", "route.split system/client (官方 system, 慎改) [安卓不生效-桌面参数]", "s"},
-        {"names.enabled", "names.enabled true/false (官方 true) [安卓不生效-桌面参数]", "b"},
-        {"names.auto", "names.auto true/false (官方 true) [安卓不生效-桌面参数]", "b"},
-        {"names.domestic", "names.domestic 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"names.probe", "names.probe 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"names.subnet", "names.subnet 如 101.80.0.0/24 [安卓不生效-桌面参数]", "s"},
-        {"names.remember", "names.remember true/false (官方 true) [安卓不生效-桌面参数]", "b"},
-        {"names.serve-stale", "names.serve-stale 如 1h [安卓不生效-桌面参数]", "s"},
-        {"apps.enabled", "apps.enabled true/false (官方 false) [安卓不生效-桌面参数]", "b"},
-        {"apps.smart-dns", "apps.smart-dns (官方 1.1.1.1) [安卓不生效-桌面参数]", "s"},
-        {"apps.direct", "apps.direct 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"apps.smart", "apps.smart 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"apps.proxy", "apps.proxy 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"gateway.enabled", "gateway.enabled true/false (空=关) [安卓不生效-桌面参数]", "b"},
-        {"gateway.lan", "gateway.lan 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"socks.allow", "socks.allow 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"socks.no-key", "socks.no-key 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-    };
+    // 参数表自动生成: scripts/gen-adv-params.py 从核心 knownKeys 生成
+    // AdvParams.java (标签在 scripts/labels.json), 核心加键重跑脚本即可。
+    private static final String[][] ADV_PARAMS = AdvParams.TABLE;
 
     private static JSONObject nodeAdv(JSONObject n) {
         JSONObject a = n == null ? null : n.optJSONObject("adv");
@@ -9320,7 +9339,7 @@ i.putExtra("integrated", tsu);
     private TextView text(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
-        t.setTextSize(sp);
+        t.setTextSize(sp * uiScale);
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
@@ -9359,7 +9378,7 @@ i.putExtra("integrated", tsu);
         e.setHintTextColor(HINT);
         e.setBackground(roundedStroke(FIELD, dp(14), OUTLINE, dp(1)));
         e.setPadding(dp(14), dp(12), dp(14), dp(12));
-        e.setTextSize(15);
+        e.setTextSize(15 * uiScale);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(4);
@@ -9403,7 +9422,7 @@ i.putExtra("integrated", tsu);
             if (rightValue) {
                 v.setText(getItem(pos) + "  \u203a");
                 v.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-                v.setTextSize(15);
+                v.setTextSize(15 * uiScale);
                 v.setPadding(0, 0, 0, 0);
             }
             return v;
@@ -9520,7 +9539,8 @@ i.putExtra("integrated", tsu);
     }
 
     private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+        return (int) (v * getResources().getDisplayMetrics().density
+                * uiScale + 0.5f);
     }
 
     // 日志 UI 上限与 LogBus 一致约 500 行。字符数超阈值才批量截断,

@@ -1,0 +1,190 @@
+{
+ "mtu": {
+  "label": "mtu 线上最大字节 (官方 1452)",
+  "type": "i"
+ },
+ "tun-mtu": {
+  "label": "tun-mtu (App 默认 1380)",
+  "type": "i"
+ },
+ "max-rate": {
+  "label": "max-rate 上行 streams 限速 如 30M (空=不限, 只限上行)",
+  "type": "s"
+ },
+ "window": {
+  "label": "window 丢包窗口 auto (官方 auto)",
+  "type": "s"
+ },
+ "policy": {
+  "label": "policy auto/padup/split (官方 auto)",
+  "type": "s"
+ },
+ "calibrate": {
+  "label": "calibrate 校准 true/false (官方 true)",
+  "type": "b"
+ },
+ "pmtu": {
+  "label": "pmtu true/false (官方 true)",
+  "type": "b"
+ },
+ "keepalive": {
+  "label": "keepalive 如 15s (官方 15s)",
+  "type": "s"
+ },
+ "report": {
+  "label": "report 报告间隔 如 1s (空=官方)",
+  "type": "s"
+ },
+ "hop": {
+  "label": "端口跳跃时间 如 10m (空=关, 旧服务端慎开)",
+  "type": "s"
+ },
+ "autotune": {
+  "label": "autotune 间隔 如 30s (空=官方)",
+  "type": "s"
+ },
+ "verbose": {
+  "label": "verbose true/false (空=官方)",
+  "type": "b"
+ },
+ "metrics": {
+  "label": "metrics 监听 如 127.0.0.1:9302 (空=关)",
+  "type": "s"
+ },
+ "look": {
+  "label": "look quic/tls/none (空=无, 开则自动关 obfs, 须服务端 -look)",
+  "type": "s"
+ },
+ "look-name": {
+  "label": "look-name 伪装域名 (look 开时必填)",
+  "type": "s"
+ },
+ "tcp-sni": {
+  "label": "tcp-sni (空=按服务器)",
+  "type": "s"
+ },
+ "tcp-insecure": {
+  "label": "tcp-insecure true/false (App 默认 true)",
+  "type": "b"
+ },
+ "reorder": {
+  "label": "reorder 重排 true/false (官方 true)",
+  "type": "b"
+ },
+ "paths": {
+  "label": "paths 多路径流数 (空=默认 4, 官方 1)",
+  "type": "i"
+ },
+ "dns": {
+  "label": "dns 列表 逗号分隔 (空=官方 1.1.1.1,8.8.8.8)",
+  "type": "l"
+ },
+ "fec.gen": {
+  "label": "fec.gen 代大小 (官方 16)",
+  "type": "i"
+ },
+ "fec.min": {
+  "label": "fec.min 修复下限 (官方 0)",
+  "type": "i"
+ },
+ "fec.target": {
+  "label": "fec.target 残余预算 (App 默认见设置)",
+  "type": "f"
+ },
+ "fec.harq": {
+  "label": "fec.harq true/false (官方 true)",
+  "type": "b"
+ },
+ "cc.compete": {
+  "label": "cc.compete true/false (官方 false)",
+  "type": "b"
+ },
+ "obfs.prefix": {
+  "label": "obfs.prefix tls/none (App 默认 tls)",
+  "type": "s"
+ },
+ "route.china-direct": {
+  "label": "route.china-direct true/false (官方 true)",
+  "type": "b"
+ },
+ "route.direct": {
+  "label": "route.direct 直连 CIDR 逗号分隔",
+  "type": "l"
+ },
+ "route.rules": {
+  "label": "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]",
+  "type": "r"
+ },
+ "route.ipv6": {
+  "label": "route.ipv6 block/direct/tunnel (空=按 App 设置)",
+  "type": "s"
+ },
+ "route.split": {
+  "label": "route.split system/client (官方 system, 慎改) [安卓不生效-桌面参数]",
+  "type": "s"
+ },
+ "names.enabled": {
+  "label": "names.enabled true/false (官方 true) [安卓不生效-桌面参数]",
+  "type": "b"
+ },
+ "names.auto": {
+  "label": "names.auto true/false (官方 true) [安卓不生效-桌面参数]",
+  "type": "b"
+ },
+ "names.domestic": {
+  "label": "names.domestic 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "names.probe": {
+  "label": "names.probe 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "names.subnet": {
+  "label": "names.subnet 如 101.80.0.0/24 [安卓不生效-桌面参数]",
+  "type": "s"
+ },
+ "names.remember": {
+  "label": "names.remember true/false (官方 true) [安卓不生效-桌面参数]",
+  "type": "b"
+ },
+ "names.serve-stale": {
+  "label": "names.serve-stale 如 1h [安卓不生效-桌面参数]",
+  "type": "s"
+ },
+ "apps.enabled": {
+  "label": "apps.enabled true/false (官方 false) [安卓不生效-桌面参数]",
+  "type": "b"
+ },
+ "apps.smart-dns": {
+  "label": "apps.smart-dns (官方 1.1.1.1) [安卓不生效-桌面参数]",
+  "type": "s"
+ },
+ "apps.direct": {
+  "label": "apps.direct 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "apps.smart": {
+  "label": "apps.smart 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "apps.proxy": {
+  "label": "apps.proxy 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "gateway.enabled": {
+  "label": "gateway.enabled true/false (空=关) [安卓不生效-桌面参数]",
+  "type": "b"
+ },
+ "gateway.lan": {
+  "label": "gateway.lan 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "socks.allow": {
+  "label": "socks.allow 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ },
+ "socks.no-key": {
+  "label": "socks.no-key 列表 逗号分隔 [安卓不生效-桌面参数]",
+  "type": "l"
+ }
+}
