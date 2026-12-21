@@ -25,7 +25,7 @@ IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
 PROFILE=300.07
-SCRIPT_VERSION=9.7.7
+SCRIPT_VERSION=9.7.8
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -373,13 +373,21 @@ choose_profile() {
 
 choose_port_mode() {
     echo "请选择端口模式 (端口可改, 例如多端口可改 30000-30007, 单端口可改 30000):"
-    echo " 1. 多端口 (8个, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃10m, 装完功能设置可改任意范围)"
-    echo " 2. 单端口 (只用 UDP+TCP $PORT, 关端口跳跃, 装完可改任意端口)"
+    echo " 1. 多端口 (默认8个可改, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃10m, 装完功能设置可改任意范围)"
+    echo " 2. 单端口 (只用 UDP+TCP $PORT, 端口跳跃10m保留, 装完可改任意端口)"
     while true; do
         ask "选择" "1"
         case "$REPLY" in
-            1) PORTS=8; HOP=10m; echo "已选 多端口8"; return 0;;
-            2) PORTS=1; HOP=off; echo "已选 单端口, 端口跳跃已关"; return 0;;
+            1) while true; do
+                   ask "多端口数量 (1-64, 例如 16 就是 UDP $PORT-$((PORT+15)))" "8"
+                   case "$REPLY" in ''|*[!0-9]*) echo "数量无效, 填 1-64"; continue;; esac
+                   if [ "$REPLY" -lt 1 ] || [ "$REPLY" -gt 64 ] || [ $((PORT+REPLY-1)) -gt 65535 ]; then
+                       echo "数量无效: 1-64, 且 $PORT+数量-1 不能超过 65535"; continue
+                   fi
+                   PORTS="$REPLY"; break
+               done
+               HOP=10m; echo "已选 多端口$PORTS 个 (UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT)"; return 0;;
+            2) PORTS=1; HOP=10m; echo "已选 单端口, 端口跳跃10m保留"; return 0;;
             *) echo "请输入 1 或 2";;
         esac
     done
@@ -518,13 +526,20 @@ do_toggle_streams() {
 
 apply_settings() { save_conf; write_service && svc restart; sleep 1; svc_running && echo "已生效, 运行中" || echo "未运行, 看日志 [9]"; show_link; }
 
-do_single_port() {
+do_toggle_port_mode() {
     installed || { echo "未安装，先选 [1] 安装/更新"; return; }
     load_conf
     local _old_profile="$PROFILE"
-    PROFILE=300.07; PORTS=1; HOP=off
-    echo "单端口模式: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃时间已关"
-    echo "安全组只放行 UDP+TCP $PORT"
+    PROFILE=300.07
+    if [ "$PORTS" = "1" ]; then
+        PORTS=8
+        echo "已切多端口: 内核 300.07, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃保持 $(hop_disp)"
+        echo "安全组放行 UDP $PORT-$((PORT+7)) + TCP $PORT"
+    else
+        PORTS=1
+        echo "已切单端口: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp)"
+        echo "安全组只放行 UDP+TCP $PORT"
+    fi
     if [ "$_old_profile" != "300.07" ]; then
         save_conf
         install_deps || { die "依赖安装失败"; return; }
@@ -698,7 +713,7 @@ menu() {
         echo " 8. 重启"
         echo " 9. 日志"
         echo " 10. 卸载"
-        if [ "$PORTS" = "1" ] && [ "$HOP" = "off" ]; then echo " 11. 单端口模式一键 (300.07+单端口+关端口跳跃, 当前已是单端口)"; else echo " 11. 单端口模式一键 (300.07+单端口+关端口跳跃, 当前多端口 $PORTS 个)"; fi
+        if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后切多端口8个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
         echo " 0. 退出"
         ask "选择" "0"
         case "$REPLY" in
@@ -712,7 +727,7 @@ menu() {
             8) do_restart; pause;;
             9) do_log; pause;;
             10) do_uninstall; pause;;
-            11) do_single_port; pause;;
+            11) do_toggle_port_mode; pause;;
             0) echo "下次敲 ts 打开菜单"; exit 0;;
             *) echo "无效选择";;
         esac
