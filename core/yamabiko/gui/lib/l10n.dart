@@ -170,8 +170,10 @@ const Map<String, String> ja = {
   'Try again': '再試行',
   'Starting it asks for administrator rights when its configuration creates a network adapter.':
       '設定でネットワークアダプターを作成する場合は、起動時に管理者権限を求めます。',
-  'Start yamabiko with control = "127.0.0.1:9301" in its configuration. Put yamabiko and yamabiko.toml beside this panel and it can be started from here.':
-      '設定に control = "127.0.0.1:9301" を指定して yamabiko を起動してください。yamabiko と yamabiko.toml をこのパネルと同じフォルダーに置くと、ここから起動できます。',
+  'Start yamabiko with control = "unix:yamabiko.sock" in its configuration. Put yamabiko and yamabiko.toml beside this panel and it can be started from here.':
+      '設定に control = "unix:yamabiko.sock" を指定して yamabiko を起動してください。yamabiko と yamabiko.toml をこのパネルと同じフォルダーに置くと、ここから起動できます。',
+  'Start yamabiko with control = "unix:yamabiko.sock" in its configuration. Put yamabiko.toml in ~/Library/Application Support/yamabiko and it can be started from here.':
+      '設定に control = "unix:yamabiko.sock" を指定して yamabiko を起動してください。yamabiko.toml を ~/Library/Application Support/yamabiko に置くと、ここから起動できます。',
   'Service status': '運行状況',
   'not checked yet': '未確認',
   'as of {time}': '{time} 現在',
@@ -235,6 +237,9 @@ const Map<String, String> ja = {
   'Upload at most': 'アップロードの上限',
   'Your line\'s upload speed in bits a second, as 30M (k, M, G): what yamabiko sends as streams never goes faster. Empty: found as it goes.':
       '回線の上り速度（ビット毎秒、30M のように k・M・G で）。yamabiko がストリームで送る速さはこれを超えません。空欄なら自動で見つけます。',
+  'Connection window': '接続ウィンドウ',
+  'How far the server may send ahead of what applications have read, all streams together, as 32M (K, M, G): the most yamabiko holds for them. One download has a quarter of it; more lets one go faster over a long, fast path. Empty: 32M, or less where yamabiko is told to keep within a memory limit.':
+      'アプリが読み終えた分より、サーバーがどこまで先に送ってよいか（全ストリーム合計、32M のように K・M・G で）。yamabiko が預かる量の上限です。1 本のダウンロードはその 4 分の 1 まで。大きくすると遠くて速い経路で 1 本のダウンロードが速くなります。空欄なら 32M、メモリの上限が指定されていればそれより小さくなります。',
   'Route': '経路',
   'here': 'この端末',
   'hop {n}': 'ホップ {n}',
@@ -552,7 +557,7 @@ const Map<String, String> ja = {
   'UDP unless the path does not pass it.': '経路が UDP を通さない場合を除き、UDP を使います。',
   'UDP, then TCP if it fails': 'UDP、失敗したら TCP',
   'Fake-TCP': 'fake-TCP',
-  'UDP, then fake-TCP if it stops': 'UDP、止まったら fake-TCP',
+  'UDP, or fake-TCP where it is faster': 'UDP、速ければ fake-TCP',
   'TLS server name': 'TLS サーバー名',
   'Named, the TCP stream is wrapped in TLS that asks for it. Empty, plain TCP.':
       '指定すると、TCP ストリームをその名前を要求する TLS で包みます。空欄なら素の TCP です。',
@@ -596,6 +601,12 @@ const Map<String, String> ja = {
       '破棄されるサイズを起動時に調べ、変化に追従します。',
   'Find the largest size that passes whole': '分割されずに通る最大サイズを探す',
   'So that nothing is fragmented on the way.': '途中で断片化されないようにします。',
+  'Wait for a missing packet': '欠けたパケットを待つ時間',
+  'Before it is given up and what is held behind it passes: long enough for its repair to come. Empty: 40 ms.':
+      'あきらめて後ろに溜めたパケットを通すまでの時間。修復パケットが届くだけの長さにします。空欄なら 40 ms。',
+  'Packets held behind a missing one': '欠けたパケットの後ろに溜める数',
+  'One further ahead than this ends the wait at once. Empty: 256.':
+      'これより先のパケットが届くと、待つのをすぐにやめます。空欄なら 256。',
   'Put packets back in order': 'パケットの順序を戻す',
   'A path that reorders makes the TCP inside resend for nothing. Packets in order are not held.':
       '順序が入れ替わる経路では、内側の TCP が無駄に再送します。順序どおりのパケットは保留しません。',
@@ -617,25 +628,22 @@ const Map<String, String> ja = {
       'まだ足りないグループに対して、相手側が新しい修復パケットを送ります。',
   'Pacing': 'ペーシング',
   'Experimental. Set on both ends.': '実験的機能です。両端で設定します。',
-  'Pace by delay': '遅延に基づいてペーシングする',
-  'The rate follows the delay the path adds and not its loss.':
-      '送信レートは損失ではなく、経路が加える遅延に従います。',
-  'Hold a share against flows that fill buffers': 'バッファーを埋めるフローに対して取り分を保つ',
-  'Where others on the path send until it drops.':
-      '経路上のほかのフローが破棄されるまで送り続ける場合に使います。',
+  'Pace at the path\'s rate': '経路のレートでペーシングする',
+  'What the adapter carries goes at the rate the path was measured to deliver, not as fast as it comes.':
+      'アダプターが運ぶものは、来た速さのままではなく、経路が届けられると測ったレートで送られます。',
   'This panel and other tools': 'このパネルとほかのツール',
   'Control address': '制御アドレス',
-  'Where yamabiko answers this panel and other tools. The panel asks at {address}: at another it no longer finds yamabiko.':
-      'yamabiko がこのパネルやほかのツールに応答するアドレスです。パネルは {address} に問い合わせるため、別のアドレスにすると yamabiko を見つけられなくなります。',
+  'Where yamabiko answers this panel and other tools: unix:yamabiko.sock, a file beside this configuration that only who may change the configuration can use, or 127.0.0.1:PORT. The panel reads it from the configuration when it starts; now it asks at {address}.':
+      'yamabiko がこのパネルやほかのツールに応答する場所です。unix:yamabiko.sock（この設定ファイルの隣に置かれるファイルで、設定を変更できる人だけが使えます）か、127.0.0.1:ポート番号を指定します。パネルは起動時に設定からこれを読み取ります。現在の問い合わせ先は {address} です。',
   'Metrics address': 'メトリクスのアドレス',
   'Figures for Prometheus at /metrics. Empty: none.':
       'Prometheus 用の数値を /metrics で提供します。空欄: 提供しない。',
   'Say more in the log': 'ログを詳しくする',
   'Every decision, for finding a fault.': '不具合の調査用に、すべての判断を記録します。',
   'On a timer': '定期的に行うこと',
-  'Tune repair and pacing again every': '修復とペーシングを再調整する間隔',
-  'Their settings are tried one after another on the path as it is and the best is kept, again this often. Empty: never.':
-      '今の経路で設定を順に試し、最も良いものを残します。この間隔で繰り返します。空欄: 行わない。',
+  'Choose the obfuscation\'s prefix again every': '難読化の先頭の形を選び直す間隔',
+  'Both are tried on the path as it is and the better is kept, again this often. Needs obfuscation. Empty: never.':
+      '今の経路で二つとも試し、良いほうを残します。この間隔で繰り返します。難読化が必要です。空欄: 行わない。',
   'Write the path\'s figures to the log every': '経路の数値をログに書く間隔',
   'Loss, delay and what repair did, as a summary. Empty: never.':
       '損失、遅延、修復の結果をまとめて書きます。空欄: 書かない。',
@@ -699,8 +707,10 @@ const Map<String, String> zh = {
   'Try again': '重试',
   'Starting it asks for administrator rights when its configuration creates a network adapter.':
       '如果配置需要创建网络适配器，启动时会请求管理员权限。',
-  'Start yamabiko with control = "127.0.0.1:9301" in its configuration. Put yamabiko and yamabiko.toml beside this panel and it can be started from here.':
-      '请在配置中写上 control = "127.0.0.1:9301" 再启动 yamabiko。把 yamabiko 和 yamabiko.toml 放在本面板的同一文件夹里，就能从这里启动。',
+  'Start yamabiko with control = "unix:yamabiko.sock" in its configuration. Put yamabiko and yamabiko.toml beside this panel and it can be started from here.':
+      '请在配置中写上 control = "unix:yamabiko.sock" 再启动 yamabiko。把 yamabiko 和 yamabiko.toml 放在本面板的同一文件夹里，就能从这里启动。',
+  'Start yamabiko with control = "unix:yamabiko.sock" in its configuration. Put yamabiko.toml in ~/Library/Application Support/yamabiko and it can be started from here.':
+      '请在配置中写上 control = "unix:yamabiko.sock" 再启动 yamabiko。把 yamabiko.toml 放在 ~/Library/Application Support/yamabiko 里，就能从这里启动。',
   'Service status': '运行状况',
   'not checked yet': '尚未检查',
   'as of {time}': '截至 {time}',
@@ -764,6 +774,9 @@ const Map<String, String> zh = {
   'Upload at most': '上传上限',
   'Your line\'s upload speed in bits a second, as 30M (k, M, G): what yamabiko sends as streams never goes faster. Empty: found as it goes.':
       '线路的上行速度（比特每秒，写成 30M 这样，单位 k、M、G）。yamabiko 以流发送的速度不会超过它。留空则自动测定。',
+  'Connection window': '连接窗口',
+  'How far the server may send ahead of what applications have read, all streams together, as 32M (K, M, G): the most yamabiko holds for them. One download has a quarter of it; more lets one go faster over a long, fast path. Empty: 32M, or less where yamabiko is told to keep within a memory limit.':
+      '服务器最多可以比应用已读的部分超前多少（所有流合计，写成 32M 这样，单位 K、M、G），也就是 yamabiko 最多替应用暂存多少。单个下载最多占其中四分之一；调大能让单个下载在远距离高速线路上更快。留空为 32M；设了内存上限时取更小的值。',
   'Route': '路径',
   'here': '本机',
   'hop {n}': '第 {n} 跳',
@@ -1070,7 +1083,7 @@ const Map<String, String> zh = {
   'UDP unless the path does not pass it.': '除非线路不放行 UDP，否则用 UDP。',
   'UDP, then TCP if it fails': '先 UDP，不通再用 TCP',
   'Fake-TCP': 'fake-TCP',
-  'UDP, then fake-TCP if it stops': '先 UDP，不通了改 fake-TCP',
+  'UDP, or fake-TCP where it is faster': 'UDP，fake-TCP 更快时改用它',
   'TLS server name': 'TLS 服务器名',
   'Named, the TCP stream is wrapped in TLS that asks for it. Empty, plain TCP.':
       '填写后，TCP 流外面包一层请求该名称的 TLS。留空则为普通 TCP。',
@@ -1112,6 +1125,12 @@ const Map<String, String> zh = {
       '启动时测出被丢弃的长度，之后随变化跟踪。',
   'Find the largest size that passes whole': '找出不分片能通过的最大长度',
   'So that nothing is fragmented on the way.': '这样途中不会被分片。',
+  'Wait for a missing packet': '等缺的包多久',
+  'Before it is given up and what is held behind it passes: long enough for its repair to come. Empty: 40 ms.':
+      '超过这个时间就放弃它，把后面压着的包放行：要长到它的修复包来得及到。留空为 40 ms。',
+  'Packets held behind a missing one': '缺包后面最多压多少个包',
+  'One further ahead than this ends the wait at once. Empty: 256.':
+      '比这更靠后的包一到，就立刻不再等。留空为 256。',
   'Put packets back in order': '把包重新排好顺序',
   'A path that reorders makes the TCP inside resend for nothing. Packets in order are not held.':
       '乱序的线路会让隧道内的 TCP 白白重传。本来就按序的包不会被扣留。',
@@ -1133,24 +1152,22 @@ const Map<String, String> zh = {
       '对端会为仍然缺包的组补发新的修复包。',
   'Pacing': '发送节奏',
   'Experimental. Set on both ends.': '实验性功能。两端都要设置。',
-  'Pace by delay': '按延迟控制速率',
-  'The rate follows the delay the path adds and not its loss.':
-      '速率跟随线路增加的延迟，而不是丢包。',
-  'Hold a share against flows that fill buffers': '面对填满缓冲区的流时守住份额',
-  'Where others on the path send until it drops.': '用于线路上有其他流一直发到丢包的情况。',
+  'Pace at the path\'s rate': '按线路速率发送',
+  'What the adapter carries goes at the rate the path was measured to deliver, not as fast as it comes.':
+      '网卡承载的流量按测得的线路速率发出，而不是来多快发多快。',
   'This panel and other tools': '面板和其他工具',
   'Control address': '控制地址',
-  'Where yamabiko answers this panel and other tools. The panel asks at {address}: at another it no longer finds yamabiko.':
-      'yamabiko 在这里应答面板和其他工具。面板固定连 {address}：改成别的地址，面板就找不到 yamabiko 了。',
+  'Where yamabiko answers this panel and other tools: unix:yamabiko.sock, a file beside this configuration that only who may change the configuration can use, or 127.0.0.1:PORT. The panel reads it from the configuration when it starts; now it asks at {address}.':
+      'yamabiko 在这里应答面板和其他工具：unix:yamabiko.sock（配置文件旁边的一个文件，只有能改配置的人能用），或 127.0.0.1:端口。面板启动时从配置里读取它，现在连的是 {address}。',
   'Metrics address': '指标地址',
   'Figures for Prometheus at /metrics. Empty: none.':
       '在 /metrics 提供给 Prometheus 的指标。留空：不提供。',
   'Say more in the log': '日志写得更详细',
   'Every decision, for finding a fault.': '记录每一个决定，用于排查问题。',
   'On a timer': '定时执行',
-  'Tune repair and pacing again every': '每隔这么久重新调整修复和节奏参数',
-  'Their settings are tried one after another on the path as it is and the best is kept, again this often. Empty: never.':
-      '在当前线路上把各组参数逐一试一遍，留下最好的，并按这个间隔重做。留空：不做。',
+  'Choose the obfuscation\'s prefix again every': '每隔这么久重新选一次混淆的前缀',
+  'Both are tried on the path as it is and the better is kept, again this often. Needs obfuscation. Empty: never.':
+      '在当前线路上把两种都试一遍，留下好的那个，并按这个间隔重做。需要开混淆。留空：不做。',
   'Write the path\'s figures to the log every': '每隔这么久把线路数据写进日志',
   'Loss, delay and what repair did, as a summary. Empty: never.':
       '丢包、延迟和修复效果的汇总。留空：不写。',

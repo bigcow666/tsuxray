@@ -48,9 +48,9 @@ func TestStatsDownlinkAggregatesStreamAndLink(t *testing.T) {
 	// A stream connection pair, wired straight to each other.
 	var cliConn, srvConn *rstream.Conn
 	cliConn = rstream.New(rstream.Config{Client: true,
-		Send: func(p []byte) error { srvConn.Receive(p); return nil }})
+		Send: func(p []byte, _ bool) error { srvConn.Receive(p); return nil }})
 	srvConn = rstream.New(rstream.Config{Client: false,
-		Send: func(p []byte) error { cliConn.Receive(p); return nil }})
+		Send: func(p []byte, _ bool) error { cliConn.Receive(p); return nil }})
 	defer cliConn.Close()
 	defer srvConn.Close()
 

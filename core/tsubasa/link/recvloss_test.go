@@ -16,7 +16,7 @@ func TestRecvLossCountsStreamPackets(t *testing.T) {
 	cli, srv := pair(t)
 	const n = 200
 	for i := 0; i < n; i++ {
-		w, err := srv.EncodeStream(7, []byte("packet"))
+		w, err := srv.EncodeStream(7, []byte("packet"), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +49,7 @@ func TestRecvLossReorderingHeals(t *testing.T) {
 	cli, srv := pair(t)
 	var wires [][]byte
 	for i := 0; i < 100; i++ {
-		w, err := srv.EncodeStream(7, []byte("packet"))
+		w, err := srv.EncodeStream(7, []byte("packet"), false)
 		if err != nil {
 			t.Fatal(err)
 		}

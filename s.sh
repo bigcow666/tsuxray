@@ -314,7 +314,7 @@ write_service() {
     [ "$PORTS" -gt 1 ] 2>/dev/null && listen=":$PORT-$((PORT+PORTS-1))"
     local tunaddr="10.9.0.1/24,fd09::1/64"
     local args="-mode server -listen $listen -tun-addr $tunaddr -gateway"
-    args="$args -tcp-listen :$PORT"
+    args="$args -tcp-listen :$PORT -multi"
     [ "$FEC" = "1" ] && args="$args -fec"
     if [ -n "$LOOK" ]; then
         args="$args -look $LOOK"

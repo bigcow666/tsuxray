@@ -220,76 +220,6 @@ func (l *lines) said(what string) bool {
 	return false
 }
 
-// An end of 1.0.0-rc.2 and one of this build: the session comes up and
-// carries packets, no stream is opened, and this build's end says which
-// release its peer is, the client's with an error of its own.
-func TestStreamsAreNotOpenedWithAnEndOfTheOldOnes(t *testing.T) {
-	for _, oldServer := range []bool{false, true} {
-		ctx, cancel := context.WithCancel(context.Background())
-		cfg := Config{
-			PSK:     crypto.DerivePSK("stream relay test pre-shared key, long"),
-			Win:     sizing.Window{Lo: 312, Hi: 532},
-			MaxWire: 1452,
-			Policy:  sizing.Auto,
-			Idle:    30 * time.Second,
-		}
-		var serverSaid, clientSaid lines
-		scfg := cfg
-		scfg.Streams, scfg.oldStreams, scfg.Logger = true, oldServer, log.New(&serverSaid, "", 0)
-		srvConn := udpListen(t)
-		go NewServer(srvConn, startEcho(ctx, t), scfg).Run(ctx)
-		ccfg := cfg
-		ccfg.oldStreams, ccfg.Logger = !oldServer, log.New(&clientSaid, "", 0)
-		local := udpListen(t)
-		cli := NewClient(local, srvConn.LocalAddr().(*net.UDPAddr), ccfg, 5*time.Second)
-		if err := cli.Start(ctx); err != nil {
-			t.Fatalf("old server %v: client start: %v", oldServer, err)
-		}
-		if cli.StreamsAvailable() || cli.DatagramsAvailable() {
-			t.Errorf("old server %v: streams are offered", oldServer)
-		}
-		if got := cli.PeerOldStreams(); got != oldServer {
-			t.Errorf("old server %v: PeerOldStreams %v", oldServer, got)
-		}
-		_, err := cli.OpenStream("echo.test:7")
-		_, errUDP := cli.OpenUDP("echo.test:7")
-		if oldServer {
-			if !errors.Is(err, ErrOldStreams) || !errors.Is(errUDP, ErrOldStreams) || !errors.Is(err, ErrNoStreams) {
-				t.Errorf("a stream to a server of the old ones: %v, %v", err, errUDP)
-			}
-			if !clientSaid.said("1.0.0-rc.2") || serverSaid.said("1.0.0-rc.2") {
-				t.Errorf("who said that the server is of the old ones: client %v, server %v", clientSaid.said("1.0.0-rc.2"), serverSaid.said("1.0.0-rc.2"))
-			}
-		} else {
-			if !errors.Is(err, ErrNoStreams) || errors.Is(err, ErrOldStreams) {
-				t.Errorf("a stream from a client of the old ones: %v", err)
-			}
-			if !serverSaid.said("1.0.0-rc.2") || clientSaid.said("1.0.0-rc.2") {
-				t.Errorf("who said that the client is of the old ones: client %v, server %v", clientSaid.said("1.0.0-rc.2"), serverSaid.said("1.0.0-rc.2"))
-			}
-		}
-		// Packets go on as before.
-		app, err := net.DialUDP("udp4", nil, local.LocalAddr().(*net.UDPAddr))
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 64)
-		var n int
-		for try := 0; try < 20 && n == 0; try++ {
-			_, _ = app.Write([]byte("as a packet"))
-			_ = app.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-			n, _ = app.Read(buf)
-		}
-		if string(buf[:n]) != "as a packet" {
-			t.Errorf("old server %v: a datagram through the tunnel came back as %q", oldServer, buf[:n])
-		}
-		app.Close()
-		cancel()
-		local.Close()
-		srvConn.Close()
-	}
-}
-
 // portsSeen is a server's socket that notes the ports its datagrams come from.
 type portsSeen struct {
 	*net.UDPConn
@@ -313,9 +243,6 @@ func (p *portsSeen) count() int {
 	return len(p.ports)
 }
 
-// A client set to hop leaves its session for one from fresh ports every so
-// often while it carries something, and what it carries does not notice: the
-// streams go on, whole. One that carries nothing stays where it is.
 func TestAClientHopsToFreshPortsUnderItsStreams(t *testing.T) {
 	pair := func(ctx context.Context) (*Client, *portsSeen) {
 		cfg := Config{

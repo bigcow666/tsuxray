@@ -28,7 +28,7 @@ func TestDownlinkPlainAndStreamPackets(t *testing.T) {
 	}
 	dlCheck(t, srv, 1, 0, 0)
 
-	w, err := cli.EncodeStream(7, []byte("packet"))
+	w, err := cli.EncodeStream(7, []byte("packet"), false)
 	if err != nil {
 		t.Fatal(err)
 	}

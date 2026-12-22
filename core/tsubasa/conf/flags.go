@@ -21,7 +21,10 @@ func ApplyToFlags(fs *flag.FlagSet, d *Doc, warnf func(string, ...any)) error {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
-	known := map[string]bool{"config": true}
+	// Settings 310 removed (the old client's failover and diag, and
+	// cc-compete): an old config file that still has them starts, ignored
+	// whatever shape they were written in, and draws no warning.
+	known := map[string]bool{"config": true, "failover": true, "diag": true, "cc-compete": true}
 	var firstErr error
 	fs.VisitAll(func(f *flag.Flag) {
 		known[f.Name] = true

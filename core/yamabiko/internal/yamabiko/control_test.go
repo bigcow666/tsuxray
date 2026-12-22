@@ -102,7 +102,7 @@ func TestLocalGuardRejectsReboundHost(t *testing.T) {
 
 func TestControlReadEndpointRequiresGET(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestControlReadEndpointRequiresGET(t *testing.T) {
 func TestControlSwitchRequiresPOST(t *testing.T) {
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}
-	stop, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestControlNodesLeavesFakeTCPUnprobed(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestControlNodesUsesGlobalPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestControlNodesChecksPlainExits(t *testing.T) {
 			t.Fatal(err)
 		}
 		addr := freeTCPAddr(t)
-		stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+		stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,7 +398,7 @@ func TestLogRingCutsAnEndlessLine(t *testing.T) {
 
 func TestControlLogs(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestControlQuit(t *testing.T) {
 	}
 	addr := freeTCPAddr(t)
 	asked := make(chan struct{}, 4)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, func() { asked <- struct{}{} }, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, func() { asked <- struct{}{} }, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +498,7 @@ func TestControlQuit(t *testing.T) {
 
 	// With nothing to stop it by, it says so.
 	addr2 := freeTCPAddr(t)
-	stop2, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop2, _, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +531,7 @@ func TestControlTokenGuard(t *testing.T) {
 	const token = "0123456789abcdef0123456789abcdef"
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}
-	stop, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, token)
+	stop, _, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +581,7 @@ func TestControlTokenGuard(t *testing.T) {
 
 	// Empty token: the old behaviour, no credential asked.
 	addr2 := freeTCPAddr(t)
-	stop2, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop2, _, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

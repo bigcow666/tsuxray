@@ -244,8 +244,8 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (301.01)";
-    private static final String VER_TSUBASA = "tsubasa (301.01)";
+    private static final String VER_YAMABIKO = "yamabiko (310.29)";
+    private static final String VER_TSUBASA = "tsubasa (310.29)";
     private static final String VER_XRAY_BUILTIN = "v26.11.9";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -404,6 +404,15 @@ public class MainActivity extends Activity {
     private boolean suppressAutoRestart = false;
     private boolean restartInProgress = false;
     private boolean restartQueued = false;
+    // 配置签名去重 (latest-wins): 已生效/进行中/待执行/排队各一份。
+    // 切换期间连点同一节点或点回正在切换的配置, 不再排第二轮
+    // 同配置重启; 点到不同配置只保留最新一份, 完成后再补一轮。
+    private String appliedConfigSig = "";
+    private String inProgressConfigSig = "";
+    private String pendingConfigSig = "";
+    private String queuedConfigSig = "";
+    private boolean pendingForceRestart = false;
+    private String lastScheduleLogSig = "";
     private boolean pendingVpnRestart = false;
     // 待启动栈规格: 切换时新栈用备用端口/备用配置文件并行预启动,
     // 旧栈配置不被覆盖, 预启动失败可保留旧连接。
@@ -1274,7 +1283,7 @@ public class MainActivity extends Activity {
         battery.setOnClickListener(v -> requestIgnoreBattery());
         coreCard.addView(battery);
         wakeLockSwitch = switchRow(coreCard,
-                "常驻 WakeLock (熄屏保活防冻结, 费电; 默认关)",
+                "常驻 WakeLock (:tun 熄屏保活防冻结, 费电; 默认关)",
                 prefs.getBoolean("residentWakeLock", false));
         bootSwitch = switchRow(coreCard, "开机自启 (默认关, 需上次运行中关机)",
                 prefs.getBoolean("bootStart", false));
@@ -3883,7 +3892,7 @@ public class MainActivity extends Activity {
             bar.addView(rest);
             row.addView(bar);
             long rttMs = pa.optLong("rtt_ms", 0);
-            TextView rtt = text(rttMs >= 10 ? rttMs + " ms" : "--",
+            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? rttMs + " ms" : "--",
                     11, TXT, false);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
@@ -3934,8 +3943,10 @@ public class MainActivity extends Activity {
         if (homeState == null || curTab != 0) return;
         updateLossLabels();
         boolean running = CoreService.running;
-        homeState.setText(running ? "● 已连接" : "○ 未连接");
-        homeState.setTextColor(running ? GOOD : SUB);
+        boolean mismatch = running && LogBus.versionMismatch;
+        homeState.setText(mismatch ? "● 版本不符"
+                : running ? "● 已连接" : "○ 未连接");
+        homeState.setTextColor(mismatch ? DANGER : running ? GOOD : SUB);
         JSONObject n = selNode();
         homeNode.setText(n == null ? "暂无节点, 去节点页添加/导入"
                 : n.optString("remark", "节点"));
@@ -3994,6 +4005,13 @@ public class MainActivity extends Activity {
             return;
         }
         homeTransport.setVisibility(View.VISIBLE);
+        if (LogBus.versionMismatch) {
+            homeTransport.setText(LogBus.versionMismatchShort);
+            homeTransport.setTextColor(DANGER);
+            updateUdpSwitchRow(false);
+            return;
+        }
+        homeTransport.setTextColor(GOOD);
         String t = CoreService.tunnelTransport;
         if ("udp".equals(t)) homeTransport.setText("隧道 UDP");
         else if ("tcp-fallback".equals(t)) homeTransport.setText("隧道 TCP 回退");
@@ -4253,8 +4271,10 @@ public class MainActivity extends Activity {
         }
         // tsubasa 恒集成 TUN 无 SOCKS 监听, 延迟只靠 control,
         // TUN 开关关也不启动 SOCKS 延迟探针。
-        // control 每 3 秒查一次; 未到时间只刷新速度, 丢包/延迟显示缓存。
-        if (now - lastControlPollAt < 3000) {
+        // control 稳态每 3 秒查一次; 启动后延迟未出数时 700ms
+        // 快查, 主页秒级出延迟/路径, 不等满 3 秒轮询周期。
+        long controlEveryMs = controlRttValid ? 3000 : 700;
+        if (now - lastControlPollAt < controlEveryMs) {
             if (curTab == 0) {
                 lossView.setText(cachedLoss);
                 recoveredView.setText(cachedRecovered);
@@ -4390,8 +4410,10 @@ public class MainActivity extends Activity {
                     }
                     // <10ms 是冻结假样本 (含 rtt_ms=0): 丢弃, 退 min, 都没有显示 --。
                     double r = stats.optDouble("rtt_ms", 0);
-                    if (r < 10) r = stats.optDouble("min_rtt_ms", 0);
-                    if (r >= 10) {
+                    // >5s 是冻结/跨会话陈旧样本 (真机 49687ms),
+                    // 丢弃退 min_rtt, 不显示假延迟。
+                    if (r < 10 || r > 5000) r = stats.optDouble("min_rtt_ms", 0);
+                    if (r >= 10 && r <= 5000) {
                         rtt = String.format(java.util.Locale.US, "%.0f ms", r);
                     }
                 }
@@ -4403,7 +4425,7 @@ public class MainActivity extends Activity {
                         if (pa == null || pa.optBoolean("dead", false)) continue;
                         if (pa.has("received") && pa.optLong("received", 0) == 0) continue;
                         long r = pa.optLong("rtt_ms", -1);
-                        if (r >= 10 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
+                        if (r >= 10 && r <= 5000 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
                     }
                     if (bestRtt >= 10) rtt = bestRtt + " ms";
                 }
@@ -4610,7 +4632,9 @@ public class MainActivity extends Activity {
                 if (pa == null) continue;
                 long sent = Math.max(0, pa.optLong("sent", 0));
                 sentTotal += sent;
-                if (!pa.optBoolean("active", false) || !pa.has("loss")) {
+                // measuring/未活跃轨也有真实 loss 样本, 一并计
+                // 入上行, 不因无活跃轨显示 -- (真机 23:12)。
+                if (pa.optBoolean("dead", false) || !pa.has("loss")) {
                     continue;
                 }
                 double up = Math.max(0, Math.min(100,
@@ -4865,6 +4889,26 @@ public class MainActivity extends Activity {
                 + prefs.getInt("appMode", 0);
     }
 
+    // 全配置签名: 选中节点内容 (测速 delay 字段不算配置) +
+    // 设置签名 + 分应用名单。网络回调/状态写回不进签名,
+    // 不会误触发切换重启。
+    private String configSignature() {
+        JSONObject n = selNode();
+        String nodeSig = "";
+        if (n != null) {
+            try {
+                JSONObject c = new JSONObject(n.toString());
+                c.remove("delayMs");
+                c.remove("delayAt");
+                nodeSig = c.toString();
+            } catch (Exception e) {
+                nodeSig = n.toString();
+            }
+        }
+        return nodeSel + "|" + nodeSig + "|" + settingsSignature()
+                + "|" + prefs.getString("bypass", "");
+    }
+
     private void attachSettingsListeners() {
         AdapterView.OnItemSelectedListener spinnerListener =
                 new SettingsSpinnerListener(this);
@@ -4889,8 +4933,8 @@ public class MainActivity extends Activity {
         }
         if (wakeLockSwitch != null) {
             // 只存开关, 不触发核心自动重启: CoreService 监听该
-            // prefs 键, 已连接时立即持有/释放不用重连, 未连接
-            // 下次连接生效。
+            // prefs 键, 已连接时通知 :tun 立即持/放不用重连,
+            // 未连接下次连接经 intent 传 :tun 生效。
             wakeLockSwitch.setOnCheckedChangeListener((b, checked) -> {
                 prefs.edit().putBoolean("residentWakeLock", checked)
                         .apply();
@@ -5086,23 +5130,54 @@ public class MainActivity extends Activity {
         }
         if (appListReason)
             statusHandler.removeCallbacks(emptyWhitelistHold);
+        boolean force = reason.contains("手动切换")
+                || reason.contains("geodata");
+        String sig = configSignature();
+        if (!force) {
+            if (restartInProgress && sig.equals(inProgressConfigSig)) {
+                // 点回正在切换的配置: 取消先前排队的不同配置,
+                // 本轮完成即是最新目标, 不再补一轮同配置重启。
+                restartQueued = false;
+                queuedConfigSig = "";
+                return;
+            }
+            if (!restartInProgress && sig.equals(appliedConfigSig)) {
+                // 已是生效配置 (含防抖期间点回来): 取消待执行。
+                statusHandler.removeCallbacks(autoRestartRunnable);
+                pendingConfigSig = "";
+                pendingForceRestart = false;
+                return;
+            }
+            if (!restartInProgress && sig.equals(pendingConfigSig)) {
+                return; // 同配置已在防抖待执行, 不重复排/刷日志
+            }
+        }
         if (settingsEditing() && reason.contains("设置")) {
             // 编辑中不重启打断输入, 失焦/切页时补上。
             restartQueued = true;
+            queuedConfigSig = sig;
             return;
         }
         resetStatsDisplay(); // 重启/切节点后统计不串旧会话
-        LogBus.add("配置变更 (" + reason + "), 将自动重启生效");
+        if (force || !sig.equals(lastScheduleLogSig)) {
+            LogBus.add("配置变更 (" + reason + "), 将自动重启生效");
+            lastScheduleLogSig = sig;
+        }
         if (restartInProgress) {
+            // 只保留最新一份排队, 覆盖先前排队配置。
             restartQueued = true;
+            queuedConfigSig = sig;
             return;
         }
-        // 防抖合并: 每次新改动都重置计时, 连改只触发一次切换;
-        // 节点切换立即预启动新栈 (用户嫌慢), 设置连改 800ms 合并。
+        // 防抖合并 latest-wins: 每次新改动重置计时, 连点节点
+        // 300ms 内只触发最后一次切换; 设置连改 800ms 合并;
+        // 手动切换 UDP 立即执行。
         statusHandler.removeCallbacks(autoRestartRunnable);
-        boolean immediate = reason.contains("节点")
-                || reason.contains("手动切换");
-        statusHandler.postDelayed(autoRestartRunnable, immediate ? 0 : 800);
+        pendingConfigSig = sig;
+        pendingForceRestart = force;
+        long delay = reason.contains("手动切换") ? 0
+                : reason.contains("节点") ? 300 : 800;
+        statusHandler.postDelayed(autoRestartRunnable, delay);
     }
 
     private void cancelAutoRestart() {
@@ -5112,6 +5187,12 @@ public class MainActivity extends Activity {
         restartInProgress = false;
         restartQueued = false;
         pendingVpnRestart = false;
+        appliedConfigSig = "";
+        inProgressConfigSig = "";
+        pendingConfigSig = "";
+        queuedConfigSig = "";
+        pendingForceRestart = false;
+        lastScheduleLogSig = "";
     }
 
     private void doAutoRestart() {
@@ -5119,8 +5200,19 @@ public class MainActivity extends Activity {
         if (!activityResumed) {
             // 后台启动前台服务受限, 回到前台再重启。
             restartQueued = true;
+            queuedConfigSig = configSignature();
+            pendingConfigSig = "";
             return;
         }
+        // 执行时刻取最新配置签名 (防抖期间的连点已合并到此)。
+        inProgressConfigSig = configSignature();
+        if (!pendingForceRestart
+                && inProgressConfigSig.equals(appliedConfigSig)) {
+            pendingConfigSig = "";
+            return; // 点回已生效配置, 不重启
+        }
+        pendingConfigSig = "";
+        pendingForceRestart = false;
         restartInProgress = true;
         if (!prepareAndStart(true)) {
             // 配置校验失败时旧连接保持运行; VPN 待授权时等回调再收尾。
@@ -5160,6 +5252,7 @@ public class MainActivity extends Activity {
             restartInProgress = false;
             manualUdpSwitchPending = false;
             if (done && CoreService.switchSuccess) {
+                appliedConfigSig = inProgressConfigSig;
                 toast("配置已更新, 已切换生效");
                 LogBus.add("配置已更新, 已切换生效");
             } else if (done && CoreService.running) {
@@ -5188,7 +5281,15 @@ public class MainActivity extends Activity {
             refreshHome();
             if (restartQueued) {
                 restartQueued = false;
-                scheduleAutoRestart("重启期间又有配置变更");
+                String q = queuedConfigSig;
+                queuedConfigSig = "";
+                if (q.equals(appliedConfigSig)
+                        || configSignature().equals(appliedConfigSig)) {
+                    LogBus.add("重启期间的配置变更与已生效配置相同,"
+                            + " 已合并, 不再重复重启");
+                } else {
+                    scheduleAutoRestart("重启期间又有配置变更");
+                }
             }
         };
         statusHandler.postDelayed(poll[0], 400);
@@ -5218,8 +5319,12 @@ public class MainActivity extends Activity {
     private void clearRuntimeCaches() {
         int cleared = 0;
         try {
-            cleared += deleteRecursive(getCacheDir());
-            String[] stale = {"smart-domains.txt", "config.toml",
+            // cache 目录递归删除放后台, 不堵点按开启的主线程;
+            // smart-domains.txt 保留, 免每次开启同步重解析 geosite。
+            final java.io.File cacheDir = getCacheDir();
+            new Thread(() -> deleteRecursive(cacheDir),
+                    "clear-cache").start();
+            String[] stale = {"config.toml",
                     "config-next.toml", "xray.json", "xray-next.json",
                     "forwarder.json", "hev.yml", "tun.pid"};
             for (String name : stale) {
@@ -5429,6 +5534,7 @@ public class MainActivity extends Activity {
             }
         }
         startCoreService(portNum, restart);
+        if (!restart) appliedConfigSig = configSignature();
         if (restart) finishAutoRestart();
         return true;
     }
@@ -5470,7 +5576,10 @@ i.putExtra("integrated", tsu);
         }
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
-        toggleButton.postDelayed(this::refreshHome, 800);
+        lastControlPollAt = 0;
+        refreshHome();
+        toggleButton.postDelayed(this::refreshHome, 300);
+        statusHandler.postDelayed(this::pollStatus, 700);
     }
 
     @Override
@@ -6453,6 +6562,8 @@ i.putExtra("integrated", tsu);
             case "server":
             case "tun-addr":
             case "tun":
+            case "failover": // 310 已删: 旧配置迁移忽略
+            case "diag": // 310 已删: 旧配置迁移忽略
                 return true;
             default:
                 return false;
@@ -6783,7 +6894,7 @@ i.putExtra("integrated", tsu);
             "password", "server", "tun-addr", "tun", "tun-mtu", "mtu",
             "window", "policy", "calibrate", "pmtu", "keepalive",
             "report", "hop", "autotune", "verbose", "metrics",
-            "max-rate", "exits", "active", "control", "control-token",
+            "max-rate", "conn-window", "exits", "active", "control", "control-token",
             "nodes", "fec.enabled", "fec.gen", "fec.min", "fec.target",
             "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
             "obfs.prefix", "look", "look-name", "route.china-direct",
@@ -6791,7 +6902,8 @@ i.putExtra("integrated", tsu);
             "route.refresh", "route.ipv6", "route.split", "dns",
             "apps.enabled", "apps.smart-dns", "apps.direct",
             "apps.smart", "apps.proxy", "transport", "tcp-sni",
-            "tcp-insecure", "socks-listen", "reorder", "paths",
+            "tcp-insecure", "socks-listen", "reorder", "reorder-hold",
+            "reorder-depth", "paths",
             "subscription.url", "subscription.updated",
             "subscription.nodes", "names.enabled", "names.auto",
             "names.domestic", "names.probe", "names.subnet",
@@ -9118,9 +9230,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 此版本必须同步升级服务端"
-                                + "（服务器跑 s.sh 一键更新到最新版），"
-                                + "否则连不上。"
+                        ? "\n\n⚠️ App 更新 310.29，服务端必须同步更新，"
+                                + "否则断联（服务器跑 s.sh 一键更新）。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
         new AlertDialog.Builder(this, dialogTheme())

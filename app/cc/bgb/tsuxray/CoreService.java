@@ -144,11 +144,8 @@ public class CoreService extends Service {
     private PowerManager.WakeLock wakeLock;
     // WakeLock 持有/释放全走这把锁: 设置开关运行中切换 (prefs 监听)、
     // 启动/切换/重启的 ensure、断开的释放互斥, 防停止后迟到的
-    // ensure 把常驻锁又持有上没人释放。
+    // ensure 把窗口锁又持有上没人释放。
     private final Object wakeLockMutex = new Object();
-    // 当前是否常驻持有 (无超时); false = 60 秒窗口式或未持有。
-    // 只在 wakeLockMutex 内读写。
-    private boolean wakeLockResidentHeld = false;
     // 60 秒窗口式上次触发时刻 (elapsedRealtime, 只在 wakeLockMutex
     // 内读写): 自动重启 5 分钟内只开一次窗口, 防重启风暴反复续期
     // 把窗口式拖成常驻。手动连接/切节点重置为 0 立即开窗。
@@ -1142,18 +1139,20 @@ public class CoreService extends Service {
     }
 
     // 连接全生命周期入口 (启动/切节点/核心重启/拉 TUN 前都调):
-    // 开关开 = 常驻持有无超时 (熄屏保活防冻结, 费电), 切节点/重启
-    // 期间已持有直接返回不丢, 不受窗口间隔限制; 开关关 = 60 秒
-    // 窗口式只保启动/切换窗口, 自动触发 5 分钟内只开一次 (防核心
-    // 反复重启续期拖成常驻), 手动连接/切节点 (manualReset) 重置
-    // 间隔立即开窗。断开/停止在 stopAll 释放, 进程被杀系统回收。
+    // 主进程只做 git 正式版 60 秒窗口式, 只保启动/切换窗口,
+    // 自动触发 5 分钟内只开一次 (防核心反复重启续期拖成常驻),
+    // 手动连接/切节点 (manualReset) 重置间隔立即开窗。常驻
+    // WakeLock 不再在主进程持有: 设置开关开时改在 :tun 进程
+    // 持 (集成核心与 hev 都在 :tun, 主进程锁保不住核心进程),
+    // 开关值经 startTun intent / ACTION_WAKELOCK 传 :tun。
+    // 断开/停止在 stopAll 释放窗口锁, 进程被杀系统回收。
     private void ensureWakeLock() { ensureWakeLock(false); }
 
     private void ensureWakeLock(boolean manualReset) {
         synchronized (wakeLockMutex) {
-            // 已停止后迟到的 ensure (重启线程竞态) 不许再持有,
-            // 否则常驻锁没人释放。stopAll 的释放也在同一把锁内,
-            // 且各停止路径都先置 stopRequested 再 stopAll。
+            // 已停止后迟到的 ensure (重启线程竞态) 不许再持有。
+            // stopAll 的释放也在同一把锁内, 且各停止路径都先置
+            // stopRequested 再 stopAll。
             if (stopRequested) return;
             if (wakeLock == null) {
                 PowerManager pm = getSystemService(PowerManager.class);
@@ -1161,55 +1160,53 @@ public class CoreService extends Service {
                         "tsuxray:core");
                 wakeLock.setReferenceCounted(false);
             }
-            if (residentWakeLockEnabled()) {
-                if (wakeLockResidentHeld && wakeLock.isHeld()) return;
-                // 窗口式 acquire(60s) 挂着定时释放回调, 直接再
-                // acquire() 不会取消它, 60 秒后仍会被释放掉:
-                // 先 release 清掉回调, 再无超时常驻持有。
-                if (wakeLock.isHeld()) wakeLock.release();
-                wakeLock.acquire();
-                wakeLockResidentHeld = true;
-                LogBus.add("常驻 WakeLock 已持有 (熄屏保活防冻结, 费电)");
-            } else {
-                if (wakeLockResidentHeld) {
-                    if (wakeLock.isHeld()) wakeLock.release();
-                    wakeLockResidentHeld = false;
-                    LogBus.add("常驻 WakeLock 已释放, 回 60 秒窗口式");
+            if (manualReset) wakeLockWindowLastAt = 0;
+            long now = SystemClock.elapsedRealtime();
+            if (wakeLockWindowLastAt != 0
+                    && now - wakeLockWindowLastAt < 300_000) {
+                if (!wakeLockWindowSkipLogged) {
+                    wakeLockWindowSkipLogged = true;
+                    LogBus.add("WakeLock 窗口 5 分钟内已触发, "
+                            + "跳过续期 (防重启风暴拖成常驻)");
                 }
-                if (manualReset) wakeLockWindowLastAt = 0;
-                long now = SystemClock.elapsedRealtime();
-                if (wakeLockWindowLastAt != 0
-                        && now - wakeLockWindowLastAt < 300_000) {
-                    if (!wakeLockWindowSkipLogged) {
-                        wakeLockWindowSkipLogged = true;
-                        LogBus.add("WakeLock 窗口 5 分钟内已触发, "
-                                + "跳过续期 (防重启风暴拖成常驻)");
-                    }
-                    return;
-                }
-                // 只保启动/切换窗口 60 秒, 不常驻耗电。
-                wakeLock.acquire(60_000);
-                wakeLockWindowLastAt = now;
-                wakeLockWindowSkipLogged = false;
+                return;
             }
+            // 只保启动/切换窗口 60 秒, 不常驻耗电。窗口式
+            // acquire(60s) 若已有旧定时释放回调, 先 release
+            // 清掉再开新窗, 免旧回调提前释放新窗。
+            if (wakeLock.isHeld()) wakeLock.release();
+            wakeLock.acquire(60_000);
+            wakeLockWindowLastAt = now;
+            wakeLockWindowSkipLogged = false;
         }
     }
 
-    // 设置里切换常驻 WakeLock 开关 (prefs 监听回调): 已连接立即
-    // 生效 (开 -> 立即常驻持有, 关 -> 释放回 60 秒窗口式), 不用
-    // 重连; 未连接只存设置, 下次连接 ensure 时按新值持有。
+    // 设置里切换常驻 WakeLock 开关 (prefs 监听回调): 已连接
+    // 发 ACTION_WAKELOCK 给 :tun 即时持/放, 不用重连; 未连接
+    // 只存设置, 下次 startTun 经 intent 传新值。关时主进程
+    // 开 60 秒窗口保过渡, 之后照正式版熄屏睡亮屏自愈。
     private void applyResidentWakeLockSetting() {
+        boolean enabled = residentWakeLockEnabled();
         synchronized (wakeLockMutex) {
             if (!running || stopRequested || active == null) return;
-            ensureWakeLock(true);
         }
+        try {
+            Intent ti = new Intent(this, TunService.class);
+            ti.setAction(TunService.ACTION_WAKELOCK);
+            ti.putExtra("residentWakeLock", enabled);
+            startService(ti);
+            LogBus.add("常驻 WakeLock 开关已通知 :tun: "
+                    + (enabled ? "开 (在 :tun 持锁)" : "关 (释放, 照正式版自愈)"));
+        } catch (Exception e) {
+            LogBus.add("常驻 WakeLock 通知 :tun 失败: " + e);
+        }
+        if (!enabled) ensureWakeLock(true);
     }
 
     private void releaseWakeLock() {
         synchronized (wakeLockMutex) {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
             wakeLock = null;
-            wakeLockResidentHeld = false;
             wakeLockWindowLastAt = 0;
             wakeLockWindowSkipLogged = false;
         }
@@ -2424,6 +2421,7 @@ public class CoreService extends Service {
         LogBus.add("CoreService 拉 TUN: appMode=" + s.appMode
                 + ", 名单 " + (s.bypass == null || s.bypass.isEmpty()
                         ? 0 : s.bypass.split(",").length) + " 个");
+        ti.putExtra("residentWakeLock", residentWakeLockEnabled());
         ti.putExtra("token", token);
         ti.putExtra("heartbeatMs", heartbeatMs());
         // TUN 集成核心选中值/hash 经 intent 传 :tun 子进程:

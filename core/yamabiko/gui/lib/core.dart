@@ -17,24 +17,64 @@ class CoreLauncher {
   /// Looks beside the panel's own executable for `yamabiko` (`yamabiko.exe` on
   /// Windows) and `yamabiko.toml`; `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name
   /// them outright. Null when either is missing.
+  ///
+  /// On a Mac the panel is an application bundle, which is not a place to
+  /// keep what changes: yamabiko is among the bundle's helpers
+  /// (`Contents/Helpers/yamabiko`), and the configuration in the user's
+  /// `Library/Application Support/yamabiko`.
   static CoreLauncher? find({
     Map<String, String>? environment,
     String? panelExecutable,
     bool? windows,
+    bool? mac,
     bool Function(String path)? exists,
   }) {
     final env = environment ?? Platform.environment;
     final onWindows = windows ?? Platform.isWindows;
+    final onMac = mac ?? (windows == null && Platform.isMacOS);
     final there = exists ?? (String p) => File(p).existsSync();
     final sep = onWindows ? r'\' : '/';
-    final exe = panelExecutable ?? Platform.resolvedExecutable;
-    final cut = exe.lastIndexOf(sep);
-    final dir = cut < 0 ? '.' : exe.substring(0, cut);
+    final dir = _dirOf(panelExecutable ?? Platform.resolvedExecutable, sep);
     final core = env['YAMABIKO_CORE'] ??
-        '$dir$sep${onWindows ? 'yamabiko.exe' : 'yamabiko'}';
-    final config = env['YAMABIKO_CONFIG'] ?? '$dir${sep}yamabiko.toml';
+        (onMac
+            ? '${_dirOf(dir, sep)}/Helpers/yamabiko'
+            : '$dir$sep${onWindows ? 'yamabiko.exe' : 'yamabiko'}');
+    final config = env['YAMABIKO_CONFIG'] ??
+        (onMac
+            ? '${env['HOME'] ?? ''}/Library/Application Support/yamabiko/yamabiko.toml'
+            : '$dir${sep}yamabiko.toml');
     if (!there(core) || !there(config)) return null;
     return CoreLauncher(core, config);
+  }
+
+  static String _dirOf(String path, String sep) {
+    final cut = path.lastIndexOf(sep);
+    return cut < 0 ? '.' : path.substring(0, cut);
+  }
+
+  /// Where the configuration at [configPath] says yamabiko answers
+  /// (`control`): `unix:PATH`, PATH taken from the configuration's directory
+  /// where it is relative, as yamabiko takes it, or `http://ADDRESS`. Null
+  /// where it names none.
+  static String? controlIn(String toml, String configPath, {bool? windows}) {
+    final onWindows = windows ?? Platform.isWindows;
+    for (final raw in toml.split('\n')) {
+      final line = raw.trim();
+      if (line.startsWith('[')) break; // the key is a top-level one
+      final m = RegExp(r'''^control\s*=\s*["']([^"']*)["']''').firstMatch(line);
+      if (m == null) continue;
+      final addr = m.group(1)!.trim();
+      if (addr.isEmpty) return null;
+      if (!addr.startsWith('unix:')) return 'http://$addr';
+      final path = addr.substring(5);
+      final absolute = onWindows
+          ? RegExp(r'^([A-Za-z]:)?[\\/]').hasMatch(path)
+          : path.startsWith('/');
+      if (absolute) return addr;
+      final sep = onWindows ? r'\' : '/';
+      return 'unix:${_dirOf(configPath, sep)}$sep$path';
+    }
+    return null;
   }
 
   /// Whether a configuration makes yamabiko create a network adapter, which is
@@ -51,11 +91,29 @@ class CoreLauncher {
     return true;
   }
 
+  /// What a shell is told, to start yamabiko and leave it running with none
+  /// of its output held.
+  String shellLine() {
+    String sh(String s) => "'${s.replaceAll("'", "'\\''")}'";
+    return '${sh(core)} -config ${sh(config)} > /dev/null 2>&1 &';
+  }
+
   /// The command that starts yamabiko: directly, or through the system's
   /// prompt for administrator rights.
   (String executable, List<String> arguments) command(
-      {required bool windows, required bool withRights}) {
+      {required bool windows, required bool withRights, bool mac = false}) {
     if (!withRights) return (core, ['-config', config]);
+    if (mac) {
+      // The system's own prompt for an administrator's password, which
+      // osascript shows for a shell command. The command leaves yamabiko
+      // running behind it, with nothing of its output held: osascript ends
+      // when the prompt is answered, and says so if it was refused.
+      final quoted = shellLine().replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+      return (
+        'osascript',
+        ['-e', 'do shell script "$quoted" with administrator privileges']
+      );
+    }
     if (!windows) return ('pkexec', [core, '-config', config]);
     String q(String s) => "'${s.replaceAll("'", "''")}'";
     return (
@@ -80,18 +138,21 @@ class CoreLauncher {
   /// be run, or if the rights were not given.
   Future<void> start() async {
     final withRights = needsRights(await File(config).readAsString());
-    final (exe, args) =
-        command(windows: Platform.isWindows, withRights: withRights);
-    if (Platform.isWindows && withRights) {
+    final (exe, args) = command(
+        windows: Platform.isWindows,
+        mac: Platform.isMacOS,
+        withRights: withRights);
+    if ((Platform.isWindows || Platform.isMacOS) && withRights) {
       await askThrough(exe, args);
       return;
     }
     await Process.start(exe, args, mode: ProcessStartMode.detached);
   }
 
-  /// Runs the program that asks the system for rights (PowerShell, on
-  /// Windows) and waits for it to end, which it does when the prompt has been
-  /// answered: yamabiko is then started by the system and outlives both.
+  /// Runs the program that asks the system for rights (PowerShell on
+  /// Windows, osascript on a Mac) and waits for it to end, which it does when
+  /// the prompt has been answered: yamabiko is then started by the system and
+  /// outlives both.
   ///
   /// It is not started detached, as yamabiko itself is. PowerShell is a
   /// console program and a detached process has no console: started so it

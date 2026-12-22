@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="cc.bgb.tsuxray"
-    android:versionCode="25"
-    android:versionName="0.1.9.16">
+    android:versionCode="26"
+    android:versionName="0.2.0.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -39,7 +39,8 @@
             android:name="cc.bgb.tsuxray.TunService"
             android:process=":tun"
             android:exported="true"
-            android:permission="android.permission.BIND_VPN_SERVICE">
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="dataSync">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>

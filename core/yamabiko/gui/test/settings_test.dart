@@ -11,8 +11,8 @@ import 'package:http/testing.dart';
 import 'package:yamabiko_gui/main.dart';
 import 'package:yamabiko_gui/settingspage.dart';
 
-// Set with --dart-define=CORE_FORM=<the control address of a real yamabiko>,
-// <its configuration file> to put the form over a real core: one run as a
+// Set with --dart-define=CORE_FORM=<the control address of a real yamabiko,
+// http://ADDRESS or unix:PATH>,<its configuration file> to put the form over a real core: one run as a
 // proxy with one exit named "a", which needs no rights. Skipped otherwise.
 const String coreForm = String.fromEnvironment('CORE_FORM');
 
@@ -70,7 +70,6 @@ Map<String, dynamic> fields() => {
       'fec_target': 0.007,
       'fec_harq': true,
       'cc_enabled': false,
-      'cc_compete': false,
       'obfs_enabled': true,
       'obfs_prefix': 'tls',
       'look': 'none',
@@ -778,7 +777,7 @@ void main() {
     final overrides = HttpOverrides.current;
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = overrides);
-    final api = Api(coreForm.substring(0, at));
+    final api = Api.at(coreForm.substring(0, at));
     addTearDown(api.close);
     tester.view.physicalSize = const Size(1280, 2400);
     tester.view.devicePixelRatio = 1;
@@ -865,9 +864,11 @@ void main() {
     // The upload's ceiling, as typed.
     await to(SettingsSection.wire);
     await tester.enterText(fieldOf('max_rate'), '30M');
+    await tester.enterText(fieldOf('conn_window'), '64M');
     expect(await save(), startsWith('saved'));
     written = file.readAsStringSync();
     expect(written, contains('max-rate = "30M"'));
+    expect(written, contains('conn-window = "64M"'));
 
     // What the core will not have is said in its words, and the file stays.
     await to(SettingsSection.names);

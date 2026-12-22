@@ -14,7 +14,7 @@ import (
 func TestEstimatorSkipsFreezeCrossedSample(t *testing.T) {
 	e := New()
 	base := time.Now()
-	e.OnSend(1, 1000, base)
+	e.OnSend(1, 1000, base, false)
 	s := e.OnAck(Ack{Ctr: 1, Number: 1, Packets: 1, Bytes: 1000, RecvAt: 125 * time.Millisecond},
 		base.Add(250*time.Millisecond))
 	if s.RTT != 250*time.Millisecond || e.MinRTT() != 250*time.Millisecond {
@@ -25,7 +25,7 @@ func TestEstimatorSkipsFreezeCrossedSample(t *testing.T) {
 	// report lands an hour later, by the monotonic clock 5ms later.
 	// (White-box: rewind the recorded wall send time to stand in for the
 	// suspend the monotonic clock did not count.)
-	e.OnSend(2, 1000, base.Add(300*time.Millisecond))
+	e.OnSend(2, 1000, base.Add(300*time.Millisecond), false)
 	e.mu.Lock()
 	e.sent[2%sendRing].wallAt -= int64(time.Hour)
 	e.mu.Unlock()
@@ -39,7 +39,7 @@ func TestEstimatorSkipsFreezeCrossedSample(t *testing.T) {
 	}
 
 	// The next ordinary sample counts again.
-	e.OnSend(3, 1000, base.Add(400*time.Millisecond))
+	e.OnSend(3, 1000, base.Add(400*time.Millisecond), false)
 	s = e.OnAck(Ack{Ctr: 3, Number: 3, Packets: 3, Bytes: 3000, RecvAt: 525 * time.Millisecond},
 		base.Add(650*time.Millisecond))
 	if s.RTT != 250*time.Millisecond {

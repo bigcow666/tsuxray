@@ -28,6 +28,8 @@ tcp-sni = "www.example.com"
 tcp-insecure = true
 socks-listen = "127.0.0.1:1080"
 reorder = false
+reorder-hold = "25ms"
+reorder-depth = 128
 verbose = true
 
 [route]
@@ -42,6 +44,8 @@ rules = ["cidr,8.8.8.0/24,direct"]
 		`tcp-insecure = true`,
 		`socks-listen = "127.0.0.1:1080"`,
 		`reorder   = false`,
+		`reorder-hold = "25ms"`,
+		`reorder-depth = 128`,
 		`verbose  = true`,
 		`rules = ["cidr,8.8.8.0/24,direct"]`,
 	} {
@@ -315,6 +319,7 @@ tun = "yb0"
 tun-mtu = 1380
 mtu = 1452
 max-rate = "30M"
+conn-window = "64M"
 window = "auto"
 policy = "auto"
 calibrate = true
@@ -323,6 +328,8 @@ keepalive = "15s"
 hop = "10m"
 report = "30s"
 autotune = "1m"
+failover = "5s"
+diag = true
 verbose = true
 metrics = "127.0.0.1:9302"
 control = "127.0.0.1:9301"
@@ -332,6 +339,8 @@ tcp-sni = "example.com"
 tcp-insecure = true
 socks-listen = "0.0.0.0:1080"
 reorder = true
+reorder-hold = "30ms"
+reorder-depth = 512
 paths = 2
 dns = ["9.9.9.9"]
 [fec]
@@ -417,6 +426,9 @@ look-name = "www.example.org"
 			t.Fatal(err)
 		}
 		for _, k := range doc.Keys() {
+			if k == "cc.compete" || k == "failover" || k == "diag" {
+				continue // read from the files that have it and not used: no longer written
+			}
 			if !again.Has(k) {
 				t.Errorf("%s was dropped", k)
 				continue
@@ -445,7 +457,7 @@ func TestFieldsNodesAsFieldsAndThePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"n1"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"n1"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

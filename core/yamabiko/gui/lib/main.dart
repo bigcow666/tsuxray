@@ -19,6 +19,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
@@ -35,10 +36,23 @@ import 'windowbar.dart';
 
 export 'settingspage.dart' show SettingsView;
 
-const String controlBase = String.fromEnvironment(
-  'YAMABIKO_CONTROL',
-  defaultValue: 'http://127.0.0.1:9301',
-);
+const String _controlGiven = String.fromEnvironment('YAMABIKO_CONTROL');
+
+/// Where the panel asks yamabiko: as YAMABIKO_CONTROL says, or as the
+/// configuration beside the panel does, read when the panel starts.
+final String controlBase = _controlGiven.isNotEmpty
+    ? _controlGiven
+    : _controlInConfig() ?? 'http://127.0.0.1:9301';
+
+String? _controlInConfig() {
+  try {
+    final config = Platform.environment['YAMABIKO_CONFIG'] ??
+        CoreLauncher.find(exists: (p) => true)!.config;
+    return CoreLauncher.controlIn(File(config).readAsStringSync(), config);
+  } catch (_) {
+    return null; // none there, or not ours to read
+  }
+}
 
 bool get _desktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 bool _desktopReady = false;
@@ -101,7 +115,9 @@ Future<void> main() async {
 // _setupTray installs the system-tray icon + menu (Show / Run at startup / Quit).
 Future<bool> _setupTray() async {
   try {
-    await trayManager.setIcon('assets/tray.ico');
+    // A Mac's menu bar takes a picture, not an icon file.
+    await trayManager
+        .setIcon(Platform.isMacOS ? 'assets/mark.png' : 'assets/tray.ico');
     await trayManager.setToolTip('yamabiko');
     await rebuildTrayMenu();
     return true;
@@ -118,9 +134,13 @@ Future<void> rebuildTrayMenu() async {
   await trayManager.setContextMenu(Menu(items: [
     MenuItem(key: 'show', label: tr('Show')),
     MenuItem.separator(),
-    MenuItem.checkbox(
-        key: 'startup', label: tr('Run at startup'), checked: startup),
-    MenuItem.separator(),
+    // On a Mac starting with the system is the system's to set (Login
+    // Items): the plugin's way needs code of its own in the runner.
+    if (!Platform.isMacOS) ...[
+      MenuItem.checkbox(
+          key: 'startup', label: tr('Run at startup'), checked: startup),
+      MenuItem.separator(),
+    ],
     MenuItem(key: 'quit', label: tr('Quit')),
   ]));
 }
@@ -156,6 +176,17 @@ class Api {
   final String base;
   final http.Client _client;
   Api(this.base, {http.Client? client}) : _client = client ?? http.Client();
+
+  /// The core at [address]: `unix:PATH`, a socket file, or `http://ADDRESS`.
+  factory Api.at(String address) {
+    if (!address.startsWith('unix:')) return Api(address);
+    final socket =
+        InternetAddress(address.substring(5), type: InternetAddressType.unix);
+    return Api('http://localhost',
+        client: IOClient(HttpClient()
+          ..connectionFactory =
+              (uri, proxyHost, proxyPort) => Socket.startConnect(socket, 0)));
+  }
 
   void close() => _client.close();
 
@@ -603,7 +634,7 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell>
     with TrayListener, WindowListener {
-  late final Api _api = widget.api ?? Api(controlBase);
+  late final Api _api = widget.api ?? Api.at(controlBase);
   int _index = 0;
   Status? _status;
   String? _error;
@@ -1412,10 +1443,16 @@ class DashboardView extends StatelessWidget {
                 onStart != null
                     ? tr('Starting it asks for administrator rights when its '
                         'configuration creates a network adapter.')
-                    : tr(
-                        'Start yamabiko with control = "127.0.0.1:9301" in its '
-                        'configuration. Put yamabiko and yamabiko.toml beside '
-                        'this panel and it can be started from here.'),
+                    : Platform.isMacOS
+                        ? tr('Start yamabiko with control = '
+                            '"unix:yamabiko.sock" in its configuration. Put '
+                            'yamabiko.toml in ~/Library/Application '
+                            'Support/yamabiko and it can be started from '
+                            'here.')
+                        : tr('Start yamabiko with control = '
+                            '"unix:yamabiko.sock" in its configuration. Put '
+                            'yamabiko and yamabiko.toml beside this panel '
+                            'and it can be started from here.'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: context.inkFaint)),
           ),

@@ -58,7 +58,7 @@ flutter test --dart-define=PREVIEW=out test/board_test.dart --plain-name picture
 
 ## Build & run
 
-The Windows runner is checked in. Build or run it directly:
+The Windows and macOS runners are checked in. Build or run one directly:
 
 ```sh
 cd gui
@@ -66,9 +66,13 @@ flutter pub get
 flutter run -d windows
 ```
 
-Point it at a non-default core address with a dart-define:
+The panel asks the core where the `control` key of the `yamabiko.toml` beside
+it (or the one `YAMABIKO_CONFIG` names) says: a socket file (`unix:PATH`, PATH
+taken from that file's folder where it is relative) or an address and port. A
+dart-define names it outright:
 
 ```sh
+flutter run -d windows --dart-define=YAMABIKO_CONTROL=unix:C:\yamabiko\yamabiko.sock
 flutter run -d windows --dart-define=YAMABIKO_CONTROL=http://127.0.0.1:9301
 ```
 
@@ -84,7 +88,7 @@ Start **yamabiko-core** separately (elevated) with the control endpoint enabled
 in its TOML:
 
 ```toml
-control = "127.0.0.1:9301"
+control = "unix:yamabiko.sock"
 exits   = ["main=landing.example:15300", "backup=backup.example:15300"]
 active  = "main"
 ```
@@ -107,7 +111,8 @@ executable is in -- or name them with `YAMABIKO_CORE` and `YAMABIKO_CONFIG`
 -- and when yamabiko is not running the panel offers **Start service**. It
 starts yamabiko directly when the configuration only listens as a proxy
 (`socks-listen`), and through the system's prompt for administrator rights
-(UAC on Windows, `pkexec` on Linux) when it creates an adapter.
+(UAC on Windows, an administrator's password on a Mac, `pkexec` on Linux)
+when it creates an adapter.
 
 Closing the panel leaves the tunnel up. To stop yamabiko, or to start it
 again, open the menu on the **In service** pill at the top right; yamabiko
@@ -137,6 +142,48 @@ effect within seconds, without a restart.
 
 ![The devices page](docs/devices.png)
 
+## On a Mac
+
+The panel is `Yamabiko.app`, with yamabiko inside it
+(`Contents/Helpers/yamabiko`). An application is not a place to keep what
+changes, so the configuration is in the user's Library:
+
+```sh
+mkdir -p ~/Library/Application\ Support/yamabiko
+cp /Applications/Yamabiko.app/Contents/Resources/yamabiko.example.toml \
+   ~/Library/Application\ Support/yamabiko/yamabiko.toml
+```
+
+and with `control = "unix:yamabiko.sock"` in it the socket is in that folder
+too. `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
+
+The application is signed to run locally and no more: there is no developer
+identity behind it and Apple has not seen it. A Mac that downloaded it does
+not open it at a double click. Once, either
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Yamabiko.app
+```
+
+or open it, dismiss what the system says, and allow it under System Settings,
+Privacy & Security, **Open Anyway**.
+
+**Start service** asks for an administrator's password where the
+configuration makes an adapter: the system's own prompt, shown by
+`osascript`. yamabiko then runs as root; the configuration it writes back
+and the socket stay the user's. The window keeps the system's title bar. The
+menu-bar icon has Show and Quit; starting with the system is set under
+System Settings, General, Login Items.
+
+To build it, on a Mac with Xcode, Flutter and Go:
+
+```sh
+sh tools/macos/panel.sh OUT VERSION   # OUT/Yamabiko.app, OUT/yamabiko-VERSION-macos-panel.zip
+```
+
+It is built on GitHub's Macs, where its tests run and it is started once to
+see that it stays up. Nobody has used it on a Mac by hand yet.
+
 ## Verification
 
 Build the panel for a release from clean (`flutter clean`, then `flutter
@@ -157,5 +204,6 @@ a real proxy-mode yamabiko started, its log read, stopped through the control
 address, and started again. The prompt itself has to be tried by hand. The
 API contract is defined by `internal/yamabiko/control.go`.
 
-Only the Windows runner is provided and build-verified. macOS/Linux desktop
-packaging and tray integration require their own platform validation.
+The Windows runner is built and used. The macOS one is built and started on
+GitHub's Macs (see "On a Mac"), and has not been used by hand. There is no
+Linux runner; its packaging and tray need their own validation.

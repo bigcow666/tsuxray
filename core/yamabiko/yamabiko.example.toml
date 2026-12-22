@@ -52,6 +52,8 @@ tun-mtu  = 1380
 mtu      = 1452             # max bytes on the wire
 # max-rate = "30M"          # this line's upload speed, if known: streams sent never go faster
                             # (downloads: the exit's own max-rate)
+# conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one has a quarter
+                            # (a quarter of the memory limit where yamabiko is told one, as on a phone)
 # Resolvers handed to the TUN adapter, so names resolve through the tunnel and
 # not at whichever resolver the local network hands out. IPv4 only. Leave it out for these
 # two; `dns = []` leaves the system's DNS alone. (Windows: set on the adapter
@@ -72,6 +74,12 @@ reorder   = true            # resequence the received stream so a packet-reorder
                             # (common on long international paths) doesn't make the inner TCP
                             # false-retransmit and collapse its window. In-order traffic
                             # is unaffected; receiver-local (no server change needed).
+# reorder-hold  = "40ms"    # how long a missing packet is waited for before it is given up and
+                            # what is held behind it passes: long enough for its repair to come
+                            # (a flush interval, 25 ms, and the path's jitter). Shorter gives up
+                            # sooner on a packet that is lost for good; longer waits out more.
+# reorder-depth = 256       # how many packets ahead of a missing one are held (made a power of
+                            # two). One further ahead than this ends the wait at once.
 paths     = 1               # sockets to the server, each a path of the one session with
                             # its own source port. Routers send different source ports
                             # over different links, which lose differently; each end
@@ -79,7 +87,9 @@ paths     = 1               # sockets to the server, each a path of the one sess
                             # Try 4 on a lossy long-haul path. UDP transport only.
 
 # Local control / metrics (top-level — must come before any [section]).
-control = "127.0.0.1:9301"  # GUI/CLI API: /status /switch /config /connections /nodes /subscription /logs /quit
+control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /connections /nodes /subscription /logs /quit.
+                                # A socket file beside this one: no port, and only this file's owner may use it
+                                # (on Windows, whoever may write in this folder). Or "127.0.0.1:9301", a port.
 # metrics = "127.0.0.1:9302" # Prometheus at /metrics
 
 [fec]                       # forward error correction (set on both ends)
@@ -89,9 +99,8 @@ min     = 1
 target  = 0.001             # residual-loss budget for what this end receives
 harq    = true              # ask the peer for fresh repairs for what FEC could not rebuild
 
-[cc]                        # EXPERIMENTAL: Copa delay-based congestion control (both ends), see tsubasa's docs/how-it-works.md
+[cc]                        # EXPERIMENTAL: pace at the path's measured rate (both ends), see tsubasa's docs/how-it-works.md
 enabled = false
-compete = false
 
 [obfs]                      # outer obfuscation — REQUIRED on a public server
 enabled = true
@@ -101,7 +110,12 @@ prefix  = "tls"             # none | tls   (tls begins each datagram like a TLS 
 [route]
 domestic     = "cn"                       # the country that is home, by its code ("jp", "de", ...): its networks stay off the tunnel; "none" for no country
 direct       = ["192.168.0.0/16"]         # extra CIDRs to keep direct
-# Rules about addresses: cidr,RANGE,direct|smart|proxy.
+# Rules, on one line or several; docs/routing.md has the whole of it.
+# Rules about addresses: cidr,RANGE,direct|smart|proxy, on Windows and Linux
+# only (elsewhere yamabiko does not start with one: `direct` above keeps a
+# range off the tunnel on every system). The first that holds an address wins.
+# Not for the resolvers asked through the tunnel (dns, names.probe): a direct
+# one takes their questions out of it.
 # Rules about names: suffix|domain|keyword|list,VALUE,direct|proxy|block.
 #   suffix,example.com,direct   the name and everything under it
 #   domain,www.example.com,proxy
@@ -120,7 +134,7 @@ direct       = ["192.168.0.0/16"]         # extra CIDRs to keep direct
 # dropped), the narrowest that holds an address having it; rules of other kinds
 # (IP-CIDR6, PROCESS-NAME) are passed over, with a count in the log.
 # The most specific rule about a name wins, whatever the order.
-rules = ["cidr,8.8.8.0/24,direct", "suffix,baidu.com,direct"]
+rules = ["suffix,baidu.com,direct", "suffix,example.com,direct"]
 # refresh    = "24h"                      # how old the copy of a list at an address may grow; "0s" fetches it once
 # "block" (the default) routes the host's global IPv6 into the TUN and refuses
 # it there, so applications fall back to IPv4 instead of reaching IPv6

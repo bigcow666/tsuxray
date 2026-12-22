@@ -14,7 +14,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
@@ -31,6 +30,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"names.domestic":     true, "names.probe": true,
 		"socks.allow": true, "socks.no-key": true,
 		"gateway.lan": true, "android.rules": true,
+		"failover": true, "diag": true, // legacy, ignored whatever shape they were written in
 	}
 	for _, key := range d.Keys() {
 		if !knownKeys[key] && !strings.HasPrefix(key, socksKeysTable) && !strings.HasPrefix(key, lanesTable) {
@@ -55,6 +55,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if _, err := relay.ParseRate(d.Str("max-rate", "")); err != nil {
 		return fmt.Errorf("max-rate: %w", err)
 	}
+	if _, err := relay.ParseConnWindow(d.Str("conn-window", "")); err != nil {
+		return fmt.Errorf("conn-window: %w", err)
+	}
 	mtu, err := docInt(d, "mtu", 1452)
 	if err != nil {
 		return err
@@ -70,10 +73,15 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if paths < 1 || paths > crypto.MaxPaths {
 		return fmt.Errorf("paths must be 1 to %d, got %d", crypto.MaxPaths, paths)
 	}
+	if depth, err := docInt(d, "reorder-depth", 0); err != nil {
+		return err
+	} else if depth < 0 || depth > 1<<16 {
+		return fmt.Errorf("reorder-depth must be 0 to 65536, got %d", depth)
+	}
 	if err := validateMTURange("tun-mtu", tunMTU); err != nil {
 		return err
 	}
-	for _, key := range []string{"keepalive", "report", "autotune", "hop", "route.refresh"} {
+	for _, key := range []string{"keepalive", "report", "autotune", "hop", "route.refresh", "reorder-hold"} {
 		v, err := docDuration(d, key)
 		if err != nil {
 			return err
@@ -84,7 +92,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	}
 	for _, key := range []string{
 		"calibrate", "pmtu", "verbose", "tcp-insecure", "reorder",
-		"fec.enabled", "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
+		"fec.enabled", "fec.harq", "cc.enabled", "obfs.enabled", // cc.compete is legacy: read and not used, not even checked
 		"route.china-direct", "apps.enabled", "names.enabled", "names.auto", "names.remember",
 		"streams.tcp", "streams.udp", "gateway.enabled",
 	} {
@@ -108,8 +116,8 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	cfg := relay.Config{
 		PSK: make([]byte, crypto.PSKSize), // a stand-in: only the shape is checked here
 		Win: win, MaxWire: mtu, Policy: pol,
-		FEC: relay.FECConfig{Enabled: d.Bool("fec.enabled", false), MaxGen: fecGen, MinRedundancy: fecMin, ResidualTarget: fecTarget, HARQ: d.Bool("fec.harq", true)},
-		CC:  d.Bool("cc.enabled", false), CCCompete: d.Bool("cc.compete", false),
+		FEC:  relay.FECConfig{Enabled: d.Bool("fec.enabled", false), MaxGen: fecGen, MinRedundancy: fecMin, ResidualTarget: fecTarget, HARQ: d.Bool("fec.harq", true)},
+		CC:   d.Bool("cc.enabled", false),
 		Obfs: d.Bool("obfs.enabled", false), ObfsPrefix: d.Str("obfs.prefix", "none"),
 		Look: configLook(d), LookName: configLookName(d),
 		Transport: relayTransportForYamabiko(tp),
@@ -196,7 +204,14 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		return err
 	}
 	for _, key := range []string{"control", "metrics", "socks-listen"} {
-		if addr := strings.TrimSpace(d.Str(key, "")); addr != "" {
+		addr := strings.TrimSpace(d.Str(key, ""))
+		if path, ok := strings.CutPrefix(addr, "unix:"); key == "control" && ok {
+			if strings.TrimSpace(path) == "" {
+				return fmt.Errorf("control: unix: needs the socket's path, as unix:yamabiko.sock")
+			}
+			continue
+		}
+		if addr != "" {
 			if err := validateListenAddress(addr, false); err != nil {
 				return fmt.Errorf("%s: %w", key, err)
 			}
@@ -215,13 +230,13 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if err != nil {
 		return err
 	}
-	p := approute.NewPolicy(d.Strs("apps.direct"), d.Strs("apps.smart"), d.Strs("apps.proxy"))
 	addrRules, nameRuleLines := splitRules(d.Strs("route.rules"))
 	_, addrRules, err = splitLaneRules(addrRules, lanes) // those that name a lane are the lanes'
 	if err != nil {
 		return err
 	}
-	if err := applyRules(p, addrRules); err != nil {
+	p, err := appPolicy(d, addrRules)
+	if err != nil {
 		return err
 	}
 	for _, line := range nameRuleLines {

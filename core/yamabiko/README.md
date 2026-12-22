@@ -39,6 +39,11 @@ TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
 
+`-streams` is what lets yamabiko carry TCP as streams, and yamabiko says so
+in its log when it starts (`the exit takes streams`). A server without it
+still serves yamabiko and carries its TCP as packets, slower where the path
+loses, with nothing else to say so.
+
 Add `-multi` to serve more than one client; each then needs a `tun-addr` of
 its own. tsubasa's
 [`deploy/exit.toml.example`](https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example)
@@ -52,7 +57,7 @@ the server running.
 password = "a long random secret"     # or leave it out and set TSUBASA_PASSWORD
 exits    = ["home=server.example:15300"]
 tun-addr = "10.9.0.2/24"
-control  = "127.0.0.1:9301"           # for the panel
+control  = "unix:yamabiko.sock"       # for the panel: a file beside this one, no port
 
 [fec]
 enabled = true
@@ -77,12 +82,15 @@ All traffic now goes through the tunnel, except domestic addresses, which stay
 on your ordinary connection (`route.domestic`), and names found to be
 served domestically (see *How names are sorted*). Without administrator rights,
 set `socks-listen = "127.0.0.1:1080"` instead of `tun-addr` and point
-applications at that proxy.
+applications at that proxy, which sends everything it is given through the
+tunnel.
 
+[Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
 comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md) has
 more on Windows, and `deploy/systemd/` a unit for Linux. The panel is built
-from `gui/`; see [gui/README.md](gui/README.md).
+from `gui/`; see [gui/README.md](gui/README.md), which also has what a
+Mac needs to be told before it opens `Yamabiko.app`.
 
 ## What it does
 
@@ -91,10 +99,18 @@ from `gui/`; see [gui/README.md](gui/README.md).
   needs no privileges, whose connections a userspace TCP/IP stack carries
   through the tunnel. The SOCKS5 side carries UDP too (UDP ASSOCIATE), for
   games, voice and QUIC in applications that can send UDP through a proxy.
+- **The proxy is for what cannot use the adapter**: a machine without those
+  rights, an application that only takes a proxy, the devices at home. It
+  sends everything it is given through the tunnel. Domestic networks, the
+  sorting of names, lanes, routing by application and the gateway are the
+  adapter's. Running it behind another proxy client, as that client's way
+  out, is not recommended: it is not tested that way, and how it behaves
+  there is not guaranteed. That client decides what goes where and answers
+  names itself, by rules yamabiko does not see.
 - **Several servers.** List them in `exits` and switch without losing the
   adapter, the routes or DNS: the old tunnel carries traffic until the new one
-  is up. When the server in use goes silent for five seconds while there is
-  traffic to send, yamabiko moves to the next by itself. `nodes` takes
+  is up. When the server in use stops answering while there is traffic to
+  send, and the next one answers, yamabiko moves to it by itself. `nodes` takes
   `tsubasa://` links instead, each with its own server, password and
   transport. With the adapter, a move to another exit or node needs no
   restart: yamabiko reaches the new one beside the one in use and moves
@@ -114,7 +130,8 @@ from `gui/`; see [gui/README.md](gui/README.md).
   network, not where its hosts are, so a site served from a network
   registered elsewhere goes through the tunnel unless a rule or a probe says
   otherwise. `route.direct` does the same for ranges of your own, and
-  `route.rules` takes rules such as `cidr,8.8.8.0/24,direct`.
+  `route.rules` takes rules such as `cidr,203.0.113.0/24,direct` (Windows and
+  Linux).
 - **Routing by application.** With `[apps]` turned on, each application goes
   into one of three groups: `direct` (not tunnelled), `smart` (tunnelled, and
   its DNS goes to a resolver reached through the tunnel, `apps.smart-dns`, so
@@ -164,12 +181,20 @@ from `gui/`; see [gui/README.md](gui/README.md).
   works* has the measurements). `streams.tcp = false` keeps TCP in packets.
   UDP stays in packets, where error correction protects it. `max-rate =
   "30M"` gives the line's upload speed, which streams then never go above;
-  the server's `-max-rate` does the same for downloads.
+  the server's `-max-rate` does the same for downloads. `conn-window`
+  (32M) is how far downloads may run ahead of what applications have read,
+  all together; one has a quarter of it. Told a memory limit, as on a
+  phone, yamabiko takes a quarter of the limit instead.
 - **A local control address.** `control` serves `/status`, `/switch`,
   `/config`, `/connections`, `/nodes`, `/subscription`, `/logs` and `/quit`
-  over HTTP, to programs on this machine only: a request from another address,
-  with another `Host`, or from a web page's script is refused. `metrics`
-  serves JSON and Prometheus figures.
+  over HTTP, to programs on this machine only. `control = "unix:yamabiko.sock"`
+  is a socket file beside the config, which takes no port and which only the
+  config file's owner may use (on Windows: whoever may write in its folder);
+  ask it as `curl --unix-socket yamabiko.sock http://localhost/status`.
+  `control = "127.0.0.1:9301"` is an address and port, as before, where a
+  request from another address, with another `Host`, or from a web page's
+  script is refused. The panel reads `control` from the config beside it.
+  `metrics` serves JSON and Prometheus figures.
 - **A desktop panel.** The panel in `gui/` shows which exit is in use and how
   each is doing, the traffic of the last two minutes, the log, the settings
   and the subscription, and starts, stops and restarts yamabiko when the two
@@ -180,7 +205,9 @@ from `gui/`; see [gui/README.md](gui/README.md).
 
 In adapter mode, yamabiko reads the DNS questions applications ask, and
 decides for each name, before the application connects, whether it goes
-through the tunnel.
+through the tunnel. [Routing](docs/routing.md) has the rules in full: how
+one is written, which wins, the lists that are read, and what becomes of
+rules written for another client.
 
 - **Rules come first.** `route.rules` takes rules about names:
   - `suffix,example.com,direct`: the name and every name under it
@@ -324,6 +351,9 @@ on that lane left by the new one.
   refuses it there, so that applications fall back to IPv4 instead of
   reaching IPv6 destinations outside the tunnel; `route.ipv6 = "direct"` lets
   IPv6 bypass the tunnel instead. IPv6 on the local network is not touched.
+  Where that route cannot be made and the machine has an IPv6 way out,
+  yamabiko does not start rather than leave IPv6 beside the tunnel; a machine
+  with no IPv6 way out starts anyway.
   Measured on Windows 11: a TCP connection to an IPv6 address is refused
   after about two seconds, which is Windows retrying before it believes the
   refusal; a UDP application is not told and has to time out. On Linux a
@@ -371,14 +401,15 @@ on that lane left by the new one.
   starts. On Windows the adapter is given the lowest interface metric so that
   its resolvers are asked first, but Windows may still ask another adapter's
   when they do not answer.
-- **Routes after a crash.** yamabiko adds some 8800 routes and removes them
-  when it exits: on Windows 11 that took a tenth of a second going in and half
+- **Routes after a crash.** yamabiko adds a route for every network that stays
+  direct (some 5500 for `cn`) and removes them when it exits: on Windows 11,
+  with 8797 of them, that took a tenth of a second going in and half
   a second for the whole exit. If it is killed, the next start removes what
-  the last one left (on Windows, 8797 routes after a forced kill, and the
+  the last one left (on Windows, all 8797 after a forced kill, and the
   table was back to its 37 afterwards; the same on Linux); a reboot clears
   them in any case.
 - **Names are read only where the system asks for them in the open**: UDP
-  questions on port 53, IPv4. A browser using encrypted DNS of its own, or a
+  questions on port 53. A browser using encrypted DNS of its own, or a
   question sent over TCP, is not read, and its names go the way their
   addresses go. With `dns = []` the system's resolver is left as it is, and
   if that resolver is on the local network its questions never reach the

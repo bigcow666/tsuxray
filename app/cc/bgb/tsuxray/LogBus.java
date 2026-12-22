@@ -65,6 +65,14 @@ public final class LogBus {
     private static BufferedWriter writer;
     private static long fileBytes = 0;
 
+    // 空口版本不符 (310 换代): 核心只打英文 no protocol version,
+    // 这里识别后置标志供主页显示中文状态, 日志补中文行 (60 秒节流,
+    // 英文原文保留)。隧道建立/新连接/配置变更时清标志。
+    public static volatile boolean versionMismatch = false;
+    public static volatile String versionMismatchHint = "";
+    public static volatile String versionMismatchShort = "";
+    private static long lastMismatchHintAt = 0;
+
     private static long windowStart = 0;
     private static int normalInWindow = 0;
     private static int priorityInWindow = 0;
@@ -335,6 +343,34 @@ public final class LogBus {
         lastSummary = now;
     }
 
+    // 解析 "peer speaks 1 to 1, this build 2 to 2" 判方向:
+    // 对端上限 < 本机下限 = 服务端旧版; 对端下限 > 本机上限 =
+    // 服务端新版。解析不出给通用提示。
+    private static String mismatchHint(String line) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "peer speaks (\\d+) to (\\d+), this build (\\d+) to (\\d+)")
+                    .matcher(line);
+            if (m.find()) {
+                int peerLo = Integer.parseInt(m.group(1));
+                int peerHi = Integer.parseInt(m.group(2));
+                int myLo = Integer.parseInt(m.group(3));
+                int myHi = Integer.parseInt(m.group(4));
+                if (peerHi < myLo) {
+                    return "服务端旧版 (空口 v" + peerHi + "), 本 App 空口 v"
+                            + myLo + ": 须升级服务端 (s.sh 菜单 12 切 310.29"
+                            + " 或一键更新), 或切回旧 App";
+                }
+                if (peerLo > myHi) {
+                    return "服务端新版 (空口 v" + peerLo + "), 本 App 空口 v"
+                            + myHi + ": 须升级 App, 或服务端切回旧档";
+                }
+            }
+        } catch (Exception ignored) {}
+        return "服务端与 App 空口版本不符, 两端须同代 (310 配 310 服务端,"
+                + " 旧 App 配 301.01 服务端)";
+    }
+
     public static void add(String line) {
         if (line == null || line.isEmpty()) return;
         List<String> emit = new ArrayList<>();
@@ -348,6 +384,23 @@ public final class LogBus {
                 priorityInWindow = 0;
             }
             flushSummaryLocked(emit, now);
+            boolean mismatch = line.contains("no protocol version in common");
+            if (mismatch) {
+                versionMismatch = true;
+                versionMismatchHint = mismatchHint(line);
+                versionMismatchShort = versionMismatchHint.startsWith("服务端旧版")
+                        ? "版本不符·须升服务端"
+                        : versionMismatchHint.startsWith("服务端新版")
+                        ? "版本不符·须升 App" : "版本不符";
+            } else if (line.contains("tunnel up")
+                    || line.contains("隧道已建立")
+                    || line.contains("—— 新连接 ——")
+                    || line.contains("配置变更")) {
+                versionMismatch = false;
+                versionMismatchHint = "";
+                versionMismatchShort = "";
+                lastMismatchHintAt = 0;
+            }
             int kind = classify(line);
             boolean v6 = isV6ConnLine(line);
             if (v6 && (line.contains("[conn] 建立")
@@ -383,6 +436,11 @@ public final class LogBus {
                         || line.contains("错误") || line.contains("拒绝")
                         || line.contains("断开") || line.contains("error");
                 appendLocked(emit, stamp(line), urgent);
+                if (mismatch && now - lastMismatchHintAt >= 60000) {
+                    lastMismatchHintAt = now;
+                    appendLocked(emit, stamp("版本不符: "
+                            + versionMismatchHint), true);
+                }
             }
             l = listener;
         }
@@ -394,6 +452,10 @@ public final class LogBus {
     // 用户显式清空: 内存与落盘一起清。连接路径不要用它 (会抹掉
     // 上次断联证据), 那里只加分隔行。
     public static synchronized void clear() {
+        versionMismatch = false;
+        versionMismatchHint = "";
+        versionMismatchShort = "";
+        lastMismatchHintAt = 0;
         LINES.clear();
         windowStart = 0;
         normalInWindow = 0;

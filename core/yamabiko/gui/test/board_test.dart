@@ -249,7 +249,6 @@ const fieldsJson = <String, dynamic>{
   'fec_target': 0.001,
   'fec_harq': true,
   'cc_enabled': false,
-  'cc_compete': false,
   'obfs_enabled': true,
   'obfs_prefix': 'tls',
   'look': 'none',
@@ -1042,6 +1041,29 @@ void startingTheCore() {
             windows: true,
             exists: (p) => p.endsWith('.exe')),
         isNull);
+  });
+
+  test('the panel asks yamabiko where its configuration says', () {
+    String? at(String toml, {bool windows = true}) => CoreLauncher.controlIn(
+        toml, windows ? r'C:\Apps\y\yamabiko.toml' : '/home/u/y/yamabiko.toml',
+        windows: windows);
+    expect(at('control = "unix:yamabiko.sock"\n'),
+        r'unix:C:\Apps\y\yamabiko.sock');
+    expect(at("control = 'unix:yamabiko.sock'  # beside it\n", windows: false),
+        'unix:/home/u/y/yamabiko.sock');
+    expect(at(r'control = "unix:D:\s\y.sock"'), r'unix:D:\s\y.sock');
+    expect(
+        at('control = "unix:/run/y.sock"', windows: false), 'unix:/run/y.sock');
+    expect(at('control = "127.0.0.1:9311"\r\n'), 'http://127.0.0.1:9311');
+    // None, an empty one, one in a comment or inside a table: none.
+    for (final none in [
+      'tun-addr = "10.9.0.2/24"\n',
+      'control = ""\n',
+      '# control = "127.0.0.1:9311"\n',
+      '[names]\ncontrol = "127.0.0.1:9311"\n',
+    ]) {
+      expect(at(none), isNull, reason: none);
+    }
   });
 
   test('a configuration needs rights unless it only listens as a proxy', () {

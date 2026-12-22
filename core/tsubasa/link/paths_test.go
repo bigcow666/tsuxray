@@ -13,6 +13,20 @@ import (
 
 const msT = time.Millisecond
 
+// deadAfter was 310's predecessor's silence that made a path dead (a second);
+// 310 finds a path dead by unanswered questions instead. The tests below
+// use it only as that order of duration.
+const deadAfter = time.Second
+
+// reports is what EncodeAcks was before 310's fields: a report of every path
+// something arrived on, now. ReportNow makes them owed (the peer asked for
+// reports when it opened several paths) and Tell sends what found nothing
+// to ride.
+func reports(l *Link) [][]byte {
+	l.ReportNow(false)
+	return l.Tell()
+}
+
 func TestChooseActivePaths(t *testing.T) {
 	// k is a path measured on so many packets that its figure is exact; few is
 	// one measured on 200.
@@ -134,8 +148,8 @@ func (lp *lossyPaths) run(c, s *Link, d time.Duration) {
 		}
 		lp.carry(s, c.PathProbes(), true)
 		lp.carry(c, s.PathProbes(), false)
-		lp.carry(c, s.EncodeAcks(), false)
-		lp.carry(s, c.EncodeAcks(), true)
+		lp.carry(c, reports(s), false)
+		lp.carry(s, reports(c), true)
 		time.Sleep(2 * time.Millisecond)
 	}
 }
@@ -257,7 +271,7 @@ func TestOnePathLinkDoesNoneOfThis(t *testing.T) {
 	if c.Multipath() || s.Multipath() || len(c.PathProbes()) != 0 || len(s.PathProbes()) != 0 {
 		t.Fatal("a link with one path behaves as one with several")
 	}
-	if acks := s.EncodeAcks(); len(acks) != 0 {
+	if acks := s.Tell(); len(acks) != 0 {
 		t.Fatalf("%d reports from an end that was not asked for any", len(acks))
 	}
 	if st := c.Paths(); len(st) != 1 || !st[0].Active {
@@ -288,8 +302,8 @@ func TestIdleLinkKeepsItsActivePaths(t *testing.T) {
 		for time.Now().Before(end) {
 			lp.carry(s, c.PathProbes(), false)
 			lp.carry(c, s.PathProbes(), false)
-			lp.carry(c, s.EncodeAcks(), false)
-			lp.carry(s, c.EncodeAcks(), false)
+			lp.carry(c, reports(s), false)
+			lp.carry(s, reports(c), false)
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
@@ -441,24 +455,6 @@ func TestTheFirstPathIsNotTakenForDeadWhenASecondOpens(t *testing.T) {
 // look like; the silence that makes a path dead is as long as the loss of
 // the way back would explain once in a million.
 func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
-	for _, tc := range []struct {
-		lossIn float64
-		known  bool
-		want   time.Duration
-	}{
-		{0, false, time.Second},
-		{0, true, time.Second},
-		{0.02, true, time.Second},             // 4 reports: 1 s
-		{0.10, true, 1500 * time.Millisecond}, // 6
-		{0.25, true, 2500 * time.Millisecond}, // 10
-		{0.50, true, 5 * time.Second},         // 20
-		{0.95, true, 12250 * time.Millisecond},
-	} {
-		if got := quietFor(tc.lossIn, tc.known); got != tc.want {
-			t.Errorf("with %.0f%% lost on the way back (known %v) a path is dead after %v without a report, want %v", 100*tc.lossIn, tc.known, got, tc.want)
-		}
-	}
-
 	// And on a link: half of what the server sends on the path is lost, the
 	// client's own sending arrives whole, and then nothing comes back for two
 	// seconds. With nothing lost on the way back the same silence is a death.
@@ -477,7 +473,7 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, w := range append(s.PathProbes(), s.EncodeAcks()...) {
+			for _, w := range append(s.PathProbes(), reports(s)...) {
 				if !heard || rng.Float64() < back {
 					continue
 				}
@@ -485,7 +481,7 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, w := range c.EncodeAcks() {
+			for _, w := range reports(c) {
 				if _, err := s.Decode(w); err != nil {
 					t.Fatal(err)
 				}
@@ -503,9 +499,13 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
 			round(false)
 		}
+		// 310 finds a path dead by unanswered questions, not by silence:
+		// at 50% lost on the way back, twenty questions in a row
+		// unanswered is the one-in-a-million chance, and two seconds of
+		// asking reaches it. Before the silence neither was dead (above).
 		for _, st := range c.Paths() {
-			if st.Dead != (back == 0) {
-				t.Errorf("with %.0f%% lost on the way back and nothing heard for 2 s, path %d dead: %v", 100*back, st.ID, st.Dead)
+			if !st.Dead {
+				t.Errorf("with %.0f%% lost on the way back and nothing heard for 2 s, path %d dead: %v (asked %d)", 100*back, st.ID, st.Dead, st.Asked)
 			}
 		}
 	}
@@ -577,7 +577,7 @@ func TestAPathIsNotDeadForAReportLostBeforeAPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	lp.carry(s, wires, true)
-	_ = s.EncodeAcks() // lost
+	_ = reports(s) // lost
 	time.Sleep(busyFor + 300*time.Millisecond)
 	for i := 0; i < 60; i++ { // traffic again: sixty datagrams at once, thirty a path
 		wires, err := c.Encode([]byte("application datagram"))
@@ -591,7 +591,10 @@ func TestAPathIsNotDeadForAReportLostBeforeAPause(t *testing.T) {
 			t.Errorf("path %d is dead a moment into the traffic, for a report lost before the pause", st.ID)
 		}
 	}
-	// And a path that stays unanswered while this end sends is dead as before.
+	// And a path that stays unanswered while this end sends is dead as
+	// before: 310 puts questions to it (PathProbes, as a relay's ack loop
+	// does every pathTick while Asking) and counts them unanswered. The
+	// questions are not carried to the server: nothing comes back.
 	end := time.Now().Add(deadAfter + 300*time.Millisecond)
 	for time.Now().Before(end) {
 		wires, err := c.Encode([]byte("application datagram"))
@@ -599,6 +602,7 @@ func TestAPathIsNotDeadForAReportLostBeforeAPause(t *testing.T) {
 			t.Fatal(err)
 		}
 		lp.carry(s, wires, true)
+		_ = c.PathProbes()
 		time.Sleep(5 * time.Millisecond)
 	}
 	for _, st := range c.Paths() {

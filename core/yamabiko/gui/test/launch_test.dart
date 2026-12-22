@@ -64,4 +64,63 @@ void main() {
             allOf(
                 contains('could not be started'), contains('Start-Process')))));
   }, skip: !Platform.isWindows);
+
+  test(
+      'on a Mac yamabiko is among the bundle\'s helpers, the configuration in the user\'s Library',
+      () {
+    final l = CoreLauncher.find(
+        environment: {'HOME': '/Users/me'},
+        panelExecutable: '/Applications/Yamabiko.app/Contents/MacOS/Yamabiko',
+        windows: false,
+        mac: true,
+        exists: (p) => true)!;
+    expect(l.core, '/Applications/Yamabiko.app/Contents/Helpers/yamabiko');
+    expect(l.config,
+        '/Users/me/Library/Application Support/yamabiko/yamabiko.toml');
+    expect(
+        CoreLauncher.find(
+                environment: {'HOME': '/Users/me'},
+                panelExecutable: '/opt/yamabiko/yamabiko_gui',
+                windows: false,
+                mac: false,
+                exists: (p) => true)!
+            .config,
+        '/opt/yamabiko/yamabiko.toml');
+  });
+
+  test('on a Mac the rights are asked through osascript', () {
+    const l = CoreLauncher(
+        "/Applications/It's \"here\"/Yamabiko.app/Contents/Helpers/yamabiko",
+        '/Users/me/Library/Application Support/yamabiko/yamabiko.toml');
+    final (exe, args) = l.command(windows: false, mac: true, withRights: true);
+    expect(exe, 'osascript');
+    expect(args, [
+      '-e',
+      // ignore: lines_longer_than_80_chars
+      'do shell script "\'/Applications/It\'\\\\\'\'s \\"here\\"/Yamabiko.app/Contents/Helpers/yamabiko\' -config \'/Users/me/Library/Application Support/yamabiko/yamabiko.toml\' > /dev/null 2>&1 &" with administrator privileges'
+    ]);
+    final (plain, given) =
+        l.command(windows: false, mac: true, withRights: false);
+    expect(plain, l.core);
+    expect(given, ['-config', l.config]);
+  });
+
+  test('what the shell is told starts yamabiko with its configuration',
+      () async {
+    // In yamabiko's place, a program that writes down what it was given, in
+    // a folder whose name has a space and a quote in it.
+    final core = File("${dir.path}/yamabiko")
+      ..writeAsStringSync(
+          '#!/bin/sh\nprintf "%s\\n" "\$@" > "\$(dirname "\$0")/given.txt"\n');
+    await Process.run('chmod', ['+x', core.path]);
+    final l = CoreLauncher(core.path, "${dir.path}/yamabiko.toml");
+    final r = await Process.run('/bin/sh', ['-c', l.shellLine()]);
+    expect(r.exitCode, 0, reason: '${r.stderr}');
+    final given = File("${dir.path}/given.txt");
+    for (var i = 0; i < 40 && !given.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    expect(given.existsSync(), isTrue, reason: 'yamabiko was not started');
+    expect(given.readAsStringSync().trim(), '-config\n${l.config}');
+  }, skip: Platform.isWindows);
 }

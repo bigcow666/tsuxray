@@ -197,7 +197,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	// on the desktop: the split and the direct engine work from the
 	// first packet, before the tunnel is up, and the auto transport's
 	// fall back to TCP is a move to a fresh port, not a second reader.
-	mux := relay.NewTunMuxOn(io)
+	mux := newTunMux(io)
 	muxDone := make(chan error, 1)
 	go func() { muxDone <- mux.Run(ctx) }()
 
@@ -267,13 +267,13 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		if n := client.ServerCount(); n >= 0 && n < len(controlExits) {
 			controlExits = controlExits[:n]
 		}
-		stopControl, cerr := runControl(addr, client, controlExits, "", nil, directEngine, nil, stop, controlToken)
+		stopControl, where, cerr := runControl(addr, client, controlExits, "", nil, directEngine, nil, stop, controlToken)
 		if cerr != nil {
 			cleanup()
 			return errors.New("control plane: " + cerr.Error())
 		}
 		defer stopControl()
-		log.Printf("yamabiko: control plane at http://%s/", addr)
+		log.Printf("yamabiko: control plane at %s", where)
 	}
 	home, _ := domesticOf(doc)
 	log.Printf("yamabiko: android TUN up — mode=%s mtu=%d domestic=%s manual-rules=%d smart-domains=%d ipv6=%s exits=%v",
@@ -321,7 +321,7 @@ func androidDirectRanges(doc *conf.Doc) *ipRanges {
 // the way the desktop and proxy modes do: the active node, or the exits
 // by transport, auto trying UDP for eight seconds before the TCP stream.
 // It returns once the tunnel is established.
-func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg relay.Config, mux *relay.TunMux) (relay.Transport, error) {
+func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg relay.Config, mux *tunMux) (relay.Transport, error) {
 	keepalive := doc.Dur("keepalive", 15*time.Second)
 	port := mux.Port()
 	mux.Activate(port)

@@ -2,16 +2,23 @@ name: mac
 
 # What only a Mac can run and takes one a quarter of an hour: the iOS
 # framework and the trial application built and run in a simulator, the
-# unsigned application, and yamabiko's adapter mode on macOS end to end. It
-# runs when what it tries has changed, or when asked for.
+# unsigned application, yamabiko's adapter mode on macOS end to end, and the
+# desktop panel as a Mac application. It runs when what it tries has changed,
+# or when asked for.
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: the version the panel's archive is named for, and that yamabiko in it says
+        required: false
+        default: ""
   push:
     branches: [master, main]
     paths:
       - "mobile/**"
       - "tools/macos/**"
+      - "gui/macos/**"
       - ".github/workflows/mac.yml"
 
 permissions:
@@ -150,3 +157,51 @@ jobs:
         with:
           name: yamabiko-vpn-unsigned
           path: mobile/vpn/yamabiko-vpn-unsigned.ipa
+
+  panel:
+    # The desktop panel as a Mac application with yamabiko in it
+    # (tools/macos/panel.sh): its tests, the build, and the application
+    # started once to see that it stays up and draws its window. Signed ad
+    # hoc, so no Apple account is needed, and a Mac that downloads it asks
+    # before it opens it.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+      - name: the panel's tests on a Mac
+        run: |
+          cd gui
+          flutter pub get
+          flutter test
+      - name: the application, with yamabiko in it
+        if: ${{ !cancelled() }}
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh tools/macos/panel.sh "$RUNNER_TEMP/panel" "${VERSION:-ci}"
+      - name: it starts, and draws its window
+        if: ${{ !cancelled() }}
+        run: |
+          app="$RUNNER_TEMP/panel/Yamabiko.app"
+          lipo -archs "$app/Contents/Helpers/yamabiko"
+          lipo -archs "$app/Contents/MacOS/Yamabiko"
+          "$app/Contents/Helpers/yamabiko" -version
+          open "$app"
+          sleep 20
+          pgrep -x Yamabiko
+          screencapture -x "$RUNNER_TEMP/panel/screen.png" || true
+          pkill -x Yamabiko || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: yamabiko-macos-panel
+          path: |
+            ${{ runner.temp }}/panel/*.zip
+            ${{ runner.temp }}/panel/screen.png
+          if-no-files-found: warn

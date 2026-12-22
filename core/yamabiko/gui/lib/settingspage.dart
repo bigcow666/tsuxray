@@ -1488,7 +1488,7 @@ class _SettingsViewState extends State<SettingsView> {
                   'tcp': 'TCP',
                   'auto': tr('UDP, then TCP if it fails'),
                   'faketcp': tr('Fake-TCP'),
-                  'faketcp-auto': tr('UDP, then fake-TCP if it stops'),
+                  'faketcp-auto': tr('UDP, or fake-TCP where it is faster'),
                 },
                 whenAbsent: 'udp'),
             if (transport == 'tcp' || transport == 'auto') ...[
@@ -1555,6 +1555,16 @@ class _SettingsViewState extends State<SettingsView> {
                 'G): what yamabiko sends as streams never goes faster. '
                 'Empty: found as it goes.'),
             hint: '30M'),
+        _text(
+            'conn_window',
+            tr('Connection window'),
+            tr('How far the server may send ahead of what applications '
+                'have read, all streams together, as 32M (K, M, G): the most '
+                'yamabiko holds for them. One download has a quarter of it; '
+                'more lets one go faster over a long, fast path. Empty: 32M, '
+                'or less where yamabiko is told to keep within a memory '
+                'limit.'),
+            hint: '32M'),
       ]),
       Group(title: tr('Sizes the path drops'), children: [
         Setting(
@@ -1610,6 +1620,16 @@ class _SettingsViewState extends State<SettingsView> {
             tr('A path that reorders makes the TCP inside resend for '
                 'nothing. Packets in order are not held.'),
             whenAbsent: true),
+        _duration(
+            'reorder_hold',
+            tr('Wait for a missing packet'),
+            tr('Before it is given up and what is held behind it passes: '
+                'long enough for its repair to come. Empty: 40 ms.')),
+        _number(
+            'reorder_depth',
+            tr('Packets held behind a missing one'),
+            tr('One further ahead than this ends the wait at once. Empty: '
+                '256.')),
       ]),
     ];
   }
@@ -1651,13 +1671,9 @@ class _SettingsViewState extends State<SettingsView> {
             children: [
               _switch(
                   'cc_enabled',
-                  tr('Pace by delay'),
-                  tr('The rate follows the delay the path adds and not its '
-                      'loss.')),
-              _switch(
-                  'cc_compete',
-                  tr('Hold a share against flows that fill buffers'),
-                  tr('Where others on the path send until it drops.')),
+                  tr('Pace at the path\'s rate'),
+                  tr('What the adapter carries goes at the rate the path was '
+                      'measured to deliver, not as fast as it comes.')),
             ]),
       ];
 
@@ -1667,14 +1683,16 @@ class _SettingsViewState extends State<SettingsView> {
               'control',
               tr('Control address'),
               tr(
-                  'Where yamabiko answers this panel and other tools. The '
-                  'panel asks at {address}: at another it no longer finds '
-                  'yamabiko.',
+                  'Where yamabiko answers this panel and other tools: '
+                  'unix:yamabiko.sock, a file beside this configuration that '
+                  'only who may change the configuration can use, or '
+                  '127.0.0.1:PORT. The panel reads it from the configuration '
+                  'when it starts; now it asks at {address}.',
                   {
                     'address':
                         controlBase.replaceFirst(RegExp(r'^https?://'), '')
                   }),
-              hint: '127.0.0.1:9301'),
+              hint: 'unix:yamabiko.sock'),
           _text('metrics', tr('Metrics address'),
               tr('Figures for Prometheus at /metrics. Empty: none.'),
               hint: '127.0.0.1:9302'),
@@ -1684,9 +1702,9 @@ class _SettingsViewState extends State<SettingsView> {
         Group(title: tr('On a timer'), children: [
           _duration(
               'autotune',
-              tr('Tune repair and pacing again every'),
-              tr('Their settings are tried one after another on the path as '
-                  'it is and the best is kept, again this often. Empty: '
+              tr('Choose the obfuscation\'s prefix again every'),
+              tr('Both are tried on the path as it is and the better is '
+                  'kept, again this often. Needs obfuscation. Empty: '
                   'never.')),
           _duration(
               'report',
@@ -2120,7 +2138,7 @@ class _NodeDialogState extends State<NodeDialog> {
                           value: 'faketcp', child: Text(tr('Fake-TCP'))),
                       DropdownMenuItem(
                           value: 'faketcp-auto',
-                          child: Text(tr('UDP, then fake-TCP if it stops'))),
+                          child: Text(tr('UDP, or fake-TCP where it is faster'))),
                     ],
                     onChanged: (v) => setState(() {
                       _n['transport'] = v ?? transport;

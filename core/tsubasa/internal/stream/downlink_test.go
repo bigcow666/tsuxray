@@ -24,7 +24,7 @@ func dlCheck(t *testing.T, c *Conn, expected, direct, recovered, missing uint64)
 }
 
 func dlConn() (*Conn, *Stream) {
-	c := newConn(Config{Send: func([]byte) error { return nil }})
+	c := newConn(Config{Send: func([]byte, bool) error { return nil }})
 	s := newStream(c, 1, "x:1", false)
 	c.streams[1] = s
 	return c, s
