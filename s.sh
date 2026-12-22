@@ -466,6 +466,11 @@ do_update_latest() {
     else
         load_conf
     fi
+    if ! installed || [ "$PROFILE" != "310.29" ]; then
+        echo "注意: 310.29 空口换代, 旧 App (.16 及以前) 连不上, 必须先升级到新 App (310 版) 再更新服务端。"
+        ask "确认已准备新 App 并更新到 310.29? (y/N)" "N"
+        case "$REPLY" in y|Y) ;; *) echo "已取消更新, 保持当前版本"; return;; esac
+    fi
     save_conf
     PROFILE=310.29
     if [ -f "$CONF_310" ]; then cp "$CONF_310" "$CONF"; load_conf; else save_conf; fi
