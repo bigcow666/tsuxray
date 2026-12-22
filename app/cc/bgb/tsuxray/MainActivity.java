@@ -1263,8 +1263,9 @@ public class MainActivity extends Activity {
         memSpinner = spinner(MEM_LIMIT_MODES,
                 prefs.getInt("memLimitMode", 0));
         coreCard.addView(memSpinner);
-        coreCard.addView(label("FEC 残余丢包目标 (默认 0.001 均衡, "
-                + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量)"));
+        coreCard.addView(label("FEC 残余丢包目标 · 全局默认 (默认 0.001 均衡, "
+                + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量; "
+                + "节点里可单独覆盖)"));
         fecTargetInput = input(prefs.getString("fecTarget", "0.001"), "0.001");
         fecTargetInput.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
@@ -3025,6 +3026,18 @@ public class MainActivity extends Activity {
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
         styleEditSwitch(nodeFecSwitch);
         editDivider(tunnelForm);
+        // 节点级 FEC target: 空=用全局默认 (设置里, 默认 0.001),
+        // 填值只覆盖本节点 (烂线路填 0.0005 强力)。
+        EditText nodeFecTargetEdit = input(old == null ? ""
+                : nodeFecTarget(old), "空=全局默认 " + fecTargetText());
+        nodeFecTargetEdit.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        styleEditInput(nodeFecTargetEdit);
+        editRow(tunnelForm, "FEC 残余丢包目标", nodeFecTargetEdit);
+        editNote(tunnelForm, "空=用全局默认 " + fecTargetText()
+                + " (官方默认 0.001); 填值只对本节点生效, "
+                + "如烂线路 0.0005 强力、"
+                + "0.0001 极致 (越小补越多、越费流量)。");
         // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 Chrome
         // QUIC, 伪装域名默认留空自己填)。look-name 只在选 QUIC/TLS 时露。
         Spinner nodeDisguiseSpinner = spinner(DISGUISE_LABELS,
@@ -3604,6 +3617,18 @@ public class MainActivity extends Activity {
                         if (!tunAddr.isEmpty())
                             parseTunAddr(tunAddr); // 坏值保存时就报
                         n.put("tunAddr", tunAddr);
+                        String nodeFecTarget = nodeFecTargetEdit.getText()
+                                .toString().trim();
+                        if (!nodeFecTarget.isEmpty()) {
+                            if (!validFecTarget(nodeFecTarget))
+                                throw new Exception("FEC 残余丢包目标须 "
+                                        + "0 到 0.1 之间 (不含 0), 如 "
+                                        + "0.001/0.0005, 当前 "
+                                        + nodeFecTarget);
+                            nodeFecTarget = normalizeFecTarget(
+                                    nodeFecTarget);
+                        }
+                        n.put("fecTarget", nodeFecTarget);
                         JSONObject adv = new JSONObject();
                         // 界面已删的高级键保留旧值不丢; 旧 TOML-only
                         // 节点的过期表单 adv 不带入 (以 TOML 为准)。
@@ -4775,6 +4800,43 @@ public class MainActivity extends Activity {
         }
     }
 
+    // 节点级 FEC target 覆盖: 节点字段 fecTarget 空=用全局默认
+    // (设置 fecTarget, 默认 0.001); 填值=该节点单独值 (烂线路
+    // 0.0005 强力, 干净线路 0.001)。存量节点无此字段=全局, 不迁移。
+    // 高级 TOML/adv 里写了 fec.target 仍粘贴优先 (最高), 其次节点
+    // 字段, 最后全局。校验范围同全局: (0, 0.1]。
+    private static boolean validFecTarget(String v) {
+        try {
+            java.math.BigDecimal d = new java.math.BigDecimal(
+                    v == null ? "" : v.trim());
+            return d.signum() > 0
+                    && d.compareTo(new java.math.BigDecimal("0.1")) <= 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String nodeFecTarget(JSONObject n) {
+        return n == null ? "" : n.optString("fecTarget", "").trim();
+    }
+
+    // 生效 FEC target + 来源 (日志/配置共用, 防显示与实际不一致)。
+    // 返回 [值, 来源]: 高级TOML/节点覆盖/全局默认。
+    private String[] effectiveFecTarget(JSONObject node) {
+        String toml = advTomlSectionValue(node, "fec.target");
+        if (!toml.isEmpty())
+            return new String[]{normalizeFecTarget(toml), "高级TOML"};
+        if (!advLegacyTomlOnly(node)) {
+            String adv = advVal(node, "fec.target");
+            if (!adv.isEmpty())
+                return new String[]{normalizeFecTarget(adv), "高级参数"};
+        }
+        String own = nodeFecTarget(node);
+        if (!own.isEmpty())
+            return new String[]{normalizeFecTarget(own), "节点覆盖"};
+        return new String[]{fecTargetText(), "全局默认"};
+    }
+
     private String settingsSignature() {
         if (runningIntegrated()) {
             // 集成核心只吃规则模式/IPv6/心跳/分应用; DNS、SOCKS
@@ -5349,7 +5411,9 @@ public class MainActivity extends Activity {
                     + " UDP(datagram)=" + (nodeStreamsUdp(n) ? "开" : "关")
                     + "; 服务端未开/旧版 rc2~rc2.5 时自动退包模式不断连");
             String logLook = nodeLook(n);
-            LogBus.add("FEC target=" + fecTargetText() + " (残余丢包预算)"
+            String[] effFec = effectiveFecTarget(n);
+            LogBus.add("FEC target=" + effFec[0] + " (" + effFec[1]
+                    + ", 残余丢包预算)"
                     + (!logLook.isEmpty() && !"none".equals(logLook)
                             ? ", look=" + logLook + " 伪装 (obfs 关, 不共用)"
                             : nodeObfs(n)
@@ -5853,7 +5917,8 @@ i.putExtra("integrated", tsu);
                         : "enabled = " + nodeFec(node) + "\n")
                 + (advVal(node, "fec.target").isEmpty()
                         && !advTomlHasKey(node, "fec.target")
-                        ? "target = " + fecTargetText() + "\n" : "")
+                        ? "target = " + effectiveFecTarget(node)[0]
+                                + "\n" : "")
                 + advLines(node, "fec")
                 + "\n[obfs]\n"
                 + (advTomlHasKey(node, "obfs.enabled") ? ""
@@ -7126,6 +7191,8 @@ i.putExtra("integrated", tsu);
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
             sb.append(" · 隧道地址=").append(tunAddr);
+        if (!nodeFecTarget(n).isEmpty())
+            sb.append(" · FEC target=").append(nodeFecTarget(n));
         if (!n.optString("advToml", "").trim().isEmpty())
             sb.append(" · TOML");
         if (!nodeParams(n).optString("via", "").trim().isEmpty())
@@ -7759,6 +7826,21 @@ i.putExtra("integrated", tsu);
                 String tunAddr = p.optString("x-tun-addr", "").trim();
                 if (!tunAddr.isEmpty()) parseTunAddr(tunAddr);
                 p.remove("x-tun-addr");
+                // 节点 FEC target 覆盖: 官方链接无此参, x-fec-target
+                // 扩展 (官方忽略未知参); fec-target 别名兼容导入。
+                String linkFecTarget = p.optString("x-fec-target", "")
+                        .trim();
+                if (linkFecTarget.isEmpty())
+                    linkFecTarget = p.optString("fec-target", "").trim();
+                if (!linkFecTarget.isEmpty()) {
+                    if (!validFecTarget(linkFecTarget))
+                        throw new Exception("tsubasa 链接 x-fec-target 须 "
+                                + "0 到 0.1 之间 (不含 0), 当前 "
+                                + linkFecTarget);
+                    linkFecTarget = normalizeFecTarget(linkFecTarget);
+                }
+                p.remove("x-fec-target");
+                p.remove("fec-target");
                 p.remove("x-transport");
                 p.remove("password");
                 p.remove("fec");
@@ -7782,6 +7864,7 @@ i.putExtra("integrated", tsu);
                 n.put("streamsUdp", streamsUdp);
                 n.put("transport", transport);
                 n.put("tunAddr", tunAddr);
+                n.put("fecTarget", linkFecTarget);
                 JSONObject advObj = new JSONObject();
                 if (!advJson.isEmpty()) {
                     // 解析失败必须报错, 不能静默吞掉装没高级参数。
@@ -8266,6 +8349,9 @@ i.putExtra("integrated", tsu);
                         .append("&streams_udp=")
                         .append(nodeStreamsUdp(n) ? "1" : "0")
                         .append("&transport=").append(nodeTransport(n));
+                if (!nodeFecTarget(n).isEmpty())
+                    sb.append("&x-fec-target=")
+                            .append(urlEncode(nodeFecTarget(n)));
                 JSONObject advOut = new JSONObject(nodeAdv(n).toString());
                 // 粘贴优先: 导出 look/look-name 按实际生效值。
                 String outLook = advTomlMode(n) ? advTomlTopValue(
@@ -8298,6 +8384,7 @@ i.putExtra("integrated", tsu);
                                             && !"none".equals(outLook))));
                 String extra = queryText(p, "password", "fec", "obfs",
                         "cc", "streams", "streams_udp", "transport",
+                        "x-fec-target", "fec-target",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
@@ -8425,6 +8512,8 @@ i.putExtra("integrated", tsu);
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
             q.add("x-tun-addr=" + urlEncode(tunAddr));
+        if (!nodeFecTarget(n).isEmpty())
+            q.add("x-fec-target=" + urlEncode(nodeFecTarget(n)));
         advOut.remove("look");
         advOut.remove("look-name");
         advOut.remove("obfs.prefix");
@@ -8439,7 +8528,7 @@ i.putExtra("integrated", tsu);
         }
         String extra = queryText(params, "password", "fec", "obfs",
                 "cc", "streams", "streams_udp", "transport", "x-transport",
-                "x-tun-addr",
+                "x-tun-addr", "x-fec-target", "fec-target",
                 "adv", "adv_mode", "adv_toml", "look", "sni", "via");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
@@ -10540,11 +10629,18 @@ i.putExtra("integrated", tsu);
                             + " 个节点 type 不合法");
                 }
             }
-            for (String fk : new String[]{"password", "remark"}) {
+            for (String fk : new String[]{"password", "remark",
+                    "fecTarget", "tunAddr"}) {
                 if (n.has(fk) && !(n.opt(fk) instanceof String)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 " + fk + " 不是字符串");
                 }
+            }
+            if (n.has("fecTarget")
+                    && !n.optString("fecTarget", "").trim().isEmpty()
+                    && !validFecTarget(n.optString("fecTarget", ""))) {
+                throw new Exception("备份损坏: 第 " + (i + 1)
+                        + " 个节点 fecTarget 超范围");
             }
             if (n.has("params")) {
                 JSONObject params = n.optJSONObject("params");

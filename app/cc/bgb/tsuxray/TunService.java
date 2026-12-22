@@ -243,6 +243,39 @@ public class TunService extends VpnService {
                         public void onCapabilitiesChanged(
                                 Network network,
                                 NetworkCapabilities caps) {
+                            // caps 变化含带宽估计等高频更新, 每次
+                            // 全量扫描 (getAllNetworks + 逐个
+                            // getNetworkCapabilities binder IPC)
+                            // 是纯浪费且静默无日志。用回调自带的
+                            // caps 先判, 不扫:
+                            // - 已绑网络仍 INTERNET+已验证: 最优
+                            //   不变, return (变差丢验证时落到
+                            //   下面重扫; 消失有 onLost)。
+                            // - 非绑网络: 只有已验证 WiFi/有线
+                            //   可能抢过当前绑定才重扫 (新网络
+                            //   出现有 onAvailable; 蜂窝带宽
+                            //   更新直接 return)。
+                            Network bound = boundPhysicalNetwork;
+                            boolean validated = caps != null
+                                    && caps.hasCapability(
+                                        NetworkCapabilities
+                                            .NET_CAPABILITY_VALIDATED);
+                            if (bound != null
+                                    && network.equals(bound)) {
+                                if (validated && caps.hasCapability(
+                                        NetworkCapabilities
+                                            .NET_CAPABILITY_INTERNET)) {
+                                    return;
+                                }
+                            } else if (bound != null && !(validated
+                                    && (caps.hasTransport(
+                                            NetworkCapabilities
+                                                .TRANSPORT_WIFI)
+                                        || caps.hasTransport(
+                                            NetworkCapabilities
+                                                .TRANSPORT_ETHERNET)))) {
+                                return;
+                            }
                             bindPhysicalNetwork(token, false);
                         }
                     };

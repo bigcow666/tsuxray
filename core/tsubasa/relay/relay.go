@@ -2377,33 +2377,56 @@ func (c *Client) holdUntilRetune(ctx context.Context, retune time.Duration, base
 	}
 }
 
-// ackIdleAfter is how long application traffic must stay flat before the
-// client's ack loop stretches its tick from pathTick to ackIdleTick, saving
-// idle wakeups. The hysteresis keeps a brief gap between bursts from
-// flapping the tick. Nothing the loop sends is reduced or re-timed in
-// cadence: path keepalives stay due on the same schedule (probeIdle is
-// 5s, so an idle tick lands a due probe at most ackIdleTick late), ACK
-// reports keep their ackEvery cadence, and traffic moving flips the tick
-// back to pathTick at the next wake, at most ackIdleTick later.
+// The client's ack loop stretches its tick from pathTick to ackIdleTick
+// while application traffic is light, saving wakeups: at pathTick it wakes
+// 100 times a second even for a few KB/s of background chatter. The gate
+// goes by rate over a sampling window, not by whether the counter moved:
+// below ackSlowRate it stretches, above ackFastRate it returns to
+// pathTick, and between the two it keeps whichever state it is in, so a
+// rate hovering near one threshold cannot flap the tick. Nothing the loop
+// sends is reduced: path keepalives stay due on the same schedule
+// (probeIdle is 5s, so a stretched tick lands a due probe at most
+// ackIdleTick late) and ACK reports keep their ackEvery cadence, landed
+// at most ackIdleTick late while light — the server's RTT estimate does
+// not need 10ms freshness at a few KB/s, and a burst flips the tick back
+// at the next window. The one schedule a stretched tick would starve is
+// a trial path's probeNew keepalives, which this loop emits: while the
+// link is fast-probing (an unjudged trial path), the tick stays at
+// pathTick whatever the rate, or the trial is measured at a tenth of
+// the assumed rate and drags to the explorer's limit unjudged.
 const (
-	ackIdleAfter = 2 * time.Second
-	ackIdleTick  = 100 * time.Millisecond
+	ackIdleTick   = 100 * time.Millisecond
+	ackRateWindow = 500 * time.Millisecond
+	ackSlowRate   = 50 * 1024  // bytes/s: below this, stretch
+	ackFastRate   = 100 * 1024 // bytes/s: above this, busy tick
 )
 
 // ackTickGate picks the ack loop's next tick from the application byte
 // counters (streams and datagrams both count there; keepalives and probes
 // do not move them, so they cannot hold it busy).
 type ackTickGate struct {
-	seen    uint64
-	seenSet bool
-	changed time.Time // when the counter last moved
+	anchorTime    time.Time
+	anchorTraffic uint64
+	anchored      bool
+	slow          bool
 }
 
-func (g *ackTickGate) tick(now time.Time, traffic uint64) time.Duration {
-	if !g.seenSet || traffic != g.seen {
-		g.seen, g.seenSet, g.changed = traffic, true, now
+// tick picks the next tick; fastProbing (a trial path on the probeNew
+// schedule) holds it at pathTick regardless of the traffic rate.
+func (g *ackTickGate) tick(now time.Time, traffic uint64, fastProbing bool) time.Duration {
+	if !g.anchored || traffic < g.anchorTraffic {
+		g.anchorTime, g.anchorTraffic, g.anchored = now, traffic, true
+	} else if elapsed := now.Sub(g.anchorTime); elapsed >= ackRateWindow {
+		rate := float64(traffic-g.anchorTraffic) / elapsed.Seconds()
+		switch {
+		case rate < ackSlowRate:
+			g.slow = true
+		case rate > ackFastRate:
+			g.slow = false
+		}
+		g.anchorTime, g.anchorTraffic = now, traffic
 	}
-	if now.Sub(g.changed) >= ackIdleAfter {
+	if g.slow && !fastProbing {
 		return ackIdleTick
 	}
 	return pathTick
@@ -2411,9 +2434,9 @@ func (g *ackTickGate) tick(now time.Time, traffic uint64) time.Duration {
 
 // ackLoop periodically ACKs what the client has received, so the server can
 // estimate the server->client RTT and delivery rate. It also emits the
-// path keepalives that are due; while traffic moves it ticks every
-// pathTick exactly as before, and only stretches the tick once traffic
-// has been flat for ackIdleAfter (see ackTickGate).
+// path keepalives that are due; while traffic is heavy it ticks every
+// pathTick exactly as before, and stretches the tick while the rate is
+// light (see ackTickGate).
 func (c *Client) ackLoop(ctx context.Context) {
 	ackEvery := c.cfg.ackEvery()
 	var gate ackTickGate
@@ -2430,6 +2453,7 @@ func (c *Client) ackLoop(ctx context.Context) {
 			c.mu.Lock()
 			tun, l := c.tun, c.link
 			c.mu.Unlock()
+			fastProbing := false
 			if tun != nil && l != nil {
 				for _, w := range l.PathProbes() {
 					_, _ = tun.Write(w)
@@ -2455,8 +2479,9 @@ func (c *Client) ackLoop(ctx context.Context) {
 						c.cfg.logf("paths (* carries traffic): %s", line)
 					}
 				}
+				fastProbing = l.FastProbing()
 			}
-			t.Reset(gate.tick(now, c.up.Load()+c.down.Load()))
+			t.Reset(gate.tick(now, c.up.Load()+c.down.Load(), fastProbing))
 		}
 	}
 }

@@ -5,35 +5,48 @@ import (
 	"time"
 )
 
-// The ack loop may stretch its tick only after traffic has been flat for
-// ackIdleAfter; any movement flips straight back to pathTick, and a brief
-// gap between bursts never stretches it.
-func TestAckTickGateHysteresis(t *testing.T) {
+// The ack loop stretches its tick while the traffic rate is light
+// (< ackSlowRate over the sampling window), returns to pathTick when the
+// rate is heavy (> ackFastRate), and keeps its state between the two
+// thresholds so a borderline rate cannot flap it.
+func TestAckTickGateRate(t *testing.T) {
 	var g ackTickGate
 	t0 := time.Unix(1000, 0)
-	if d := g.tick(t0, 100); d != pathTick {
+	// First window not yet sampled: busy tick.
+	if d := g.tick(t0, 0, false); d != pathTick {
 		t.Fatalf("first tick = %v, want %v", d, pathTick)
 	}
-	// Brief gap: still busy tick.
-	if d := g.tick(t0.Add(500*time.Millisecond), 100); d != pathTick {
-		t.Fatalf("brief gap tick = %v, want %v", d, pathTick)
+	// Light traffic: 10KB in the 500ms window = 20KB/s < 50KB/s: stretch.
+	if d := g.tick(t0.Add(500*time.Millisecond), 10*1024, false); d != ackIdleTick {
+		t.Fatalf("light tick = %v, want %v", d, ackIdleTick)
 	}
-	// Traffic moves: the flat clock restarts.
-	if d := g.tick(t0.Add(1500*time.Millisecond), 200); d != pathTick {
-		t.Fatalf("moved tick = %v, want %v", d, pathTick)
+	// Still light (flat): stays stretched.
+	if d := g.tick(t0.Add(time.Second), 10*1024, false); d != ackIdleTick {
+		t.Fatalf("flat tick = %v, want %v", d, ackIdleTick)
 	}
-	if d := g.tick(t0.Add(3*time.Second), 200); d != pathTick {
-		t.Fatalf("1.5s flat tick = %v, want %v", d, pathTick)
+	// Borderline 75KB/s (37.5KB per window): hysteresis keeps slow.
+	if d := g.tick(t0.Add(1500*time.Millisecond), 10*1024+37500, false); d != ackIdleTick {
+		t.Fatalf("borderline-from-slow tick = %v, want %v", d, ackIdleTick)
 	}
-	// Flat for ackIdleAfter: stretch.
-	if d := g.tick(t0.Add(3500*time.Millisecond), 200); d != ackIdleTick {
-		t.Fatalf("idle tick = %v, want %v", d, ackIdleTick)
+	// Heavy: 200KB in a window = 400KB/s > 100KB/s: busy tick.
+	if d := g.tick(t0.Add(2*time.Second), 10*1024+37500+200*1024, false); d != pathTick {
+		t.Fatalf("heavy tick = %v, want %v", d, pathTick)
 	}
-	if d := g.tick(t0.Add(30*time.Second), 200); d != ackIdleTick {
-		t.Fatalf("still idle tick = %v, want %v", d, ackIdleTick)
+	// Borderline again from the busy side: hysteresis keeps busy.
+	if d := g.tick(t0.Add(2500*time.Millisecond), 10*1024+37500+200*1024+37500, false); d != pathTick {
+		t.Fatalf("borderline-from-busy tick = %v, want %v", d, pathTick)
 	}
-	// Traffic resumes: immediate busy tick.
-	if d := g.tick(t0.Add(30*time.Second), 201); d != pathTick {
-		t.Fatalf("resumed tick = %v, want %v", d, pathTick)
+	// Light again: stretch.
+	if d := g.tick(t0.Add(3*time.Second), 10*1024+37500+200*1024+37500+1024, false); d != ackIdleTick {
+		t.Fatalf("light again tick = %v, want %v", d, ackIdleTick)
+	}
+	// A trial path on the probeNew schedule holds the busy tick even
+	// while the rate is light, so its probes are not starved; once the
+	// trial is judged the stretched tick resumes at once.
+	if d := g.tick(t0.Add(3500*time.Millisecond), 10*1024+37500+200*1024+37500+1024, true); d != pathTick {
+		t.Fatalf("fast-probing tick = %v, want %v", d, pathTick)
+	}
+	if d := g.tick(t0.Add(4*time.Second), 10*1024+37500+200*1024+37500+1024, false); d != ackIdleTick {
+		t.Fatalf("after trial tick = %v, want %v", d, ackIdleTick)
 	}
 }

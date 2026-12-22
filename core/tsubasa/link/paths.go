@@ -723,6 +723,38 @@ func (l *Link) activeStates() []*pathState {
 	return out
 }
 
+// FastProbing says whether some open path is on the probeNew schedule --
+// not measured yet, or, where paths are tried and exchanged, not yet
+// judged -- so the caller must come round every probeNew for the trial to
+// be measured at the rate judgeSamples assumes. A caller that stretches
+// its tick while traffic is light must not stretch it while this holds:
+// at a tenth of the probe rate a trial takes ten times as long to judge
+// and runs into the explorer's trial limit still unjudged, keeping the
+// extra paths (and their probes and reports) open the whole while.
+func (l *Link) FastProbing() bool {
+	ps := &l.ps
+	if !ps.multi.Load() {
+		return false
+	}
+	now := time.Now()
+	if now.UnixNano()-ps.lastData.Load() >= int64(busyFor) {
+		return false // not busy: probes run at probeIdle, nothing to starve
+	}
+	active := *ps.active.Load()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for i := range ps.send {
+		s := &ps.send[i]
+		if !s.open || isActive(active, uint8(i)) || ps.deadLocked(i, now) {
+			continue
+		}
+		if l.paths[i].est.LossSamples() < joinSamples || (ps.carry.Load() > 0 && !s.judged) {
+			return true
+		}
+	}
+	return false
+}
+
 // PathProbes returns the keepalives due now: on every open path that the
 // traffic is not keeping measured. Call it every probeBusy or so; it returns
 // nothing on a link with one path.
