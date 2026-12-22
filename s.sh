@@ -25,8 +25,8 @@ CC=0
 IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
-PROFILE=300.07
-SCRIPT_VERSION=9.7.12
+PROFILE=301.01
+SCRIPT_VERSION=9.7.13
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -64,7 +64,7 @@ is_systemd() { [ -d /run/systemd/system ]; }
 is_alpine() { [ -f /etc/alpine-release ]; }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; PROFILE=300.07
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; PROFILE=301.01
     if [ -f "$CONF" ]; then
         # shellcheck disable=SC1090
         . "$CONF"
@@ -73,8 +73,8 @@ load_conf() {
         # fake-TCP 安卓客户端要 root 用不了, 选项已去掉: 旧配置
         # 开着也强制关, 下次写服务改真 TCP 监听 (-tcp-listen)。
         FAKETCP=0
-        # 只保留最新档: 旧配置一律按 300.07
-        PROFILE=300.07
+        # 只保留最新档: 旧配置一律按 301.01
+        PROFILE=301.01
         # 记住上次多端口数量: 当前多端口就以当前为准; 旧配置没有/无效默认8
         case "$LAST_PORTS" in ''|*[!0-9]*) LAST_PORTS=8;; esac
         if [ "$LAST_PORTS" -lt 2 ] || [ "$LAST_PORTS" -gt 64 ]; then LAST_PORTS=8; fi
@@ -204,12 +204,12 @@ download_bin() {
         aarch64|arm64) arch=arm64;;
         *) die "不支持的架构 $(uname -m)"; return 1;;
     esac
-    # 固定版本, 拉本仓库镜像, 不追上游最新 (保稳定); 只保留最新档 300.07
+    # 固定版本, 拉本仓库镜像, 不追上游最新 (保稳定); 只保留最新档 301.01
     local ver sha
-    tag=tsubasa-v300.07; ver=300.07
+    tag=tsubasa-v301.01; ver=301.01
     case "$arch" in
-        amd64) sha=15e02cb095647a850a4615cbf1d16bef111015e26a2f0d61f7fd8b34e497608a;;
-        arm64) sha=9638205add8f8a233186a53bceb826b645c6bb6ad26481b4ed1f302fb1bd21d9;;
+        amd64) sha=56313080c510659da7604eac8027a27171dadcd7a2dc9b107da2b96a8f2aa6d5;;
+        arm64) sha=67b82bb9e0af72118098cd2b3365ed3d33e6afbca19d6fdd33287406d8142c80;;
     esac
     echo "下载 tsubasa $ver (linux-$arch, 本仓库固定版)..."
     url="https://github.com/bigcow666/tsuxray/releases/download/$tag/tsubasa-$ver-linux-$arch.tar.gz"
@@ -351,31 +351,31 @@ bin_version() { "$BIN" -version 2>/dev/null | head -n1; }
 # 旧版迁移提示: 默认新功能全开 (多端口8等)
 do_migrate_prompt() {
     local ver; ver=$(bin_version)
-    case "$ver" in *300.07*) return 0;; esac
+    case "$ver" in *301.01*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
-    echo "最新版 300.07: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair、隧道内 IPv6、客户端互通"
+    echo "最新版 301.01: streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair、隧道内 IPv6、客户端互通"
     echo "注意: 旧 App 连新服务端自动退包模式不断连。"
     echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) + TCP $PORT, 不放行则只有首端口可用。"
-    ask "是否更新至最新版 300.07 并启用新功能? (Y/n)" "Y"
+    ask "是否更新至最新版 301.01 并启用新功能? (Y/n)" "Y"
     case "$REPLY" in n|N) echo "已取消更新, 保持旧版"; return 1;; esac
     PORTS=8
-    echo "更新至 300.07, 新功能默认启用 (菜单 [4] 可改)"
+    echo "更新至 301.01, 新功能默认启用 (菜单 [4] 可改)"
     return 0
 }
 
 choose_profile() {
     echo "请选择内核版本:"
-    echo " 1. 配置 300.07 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
-    echo "    备注: 300.07 支持隧道内 IPv6、客户端互通, 空闲断线自动重连"
+    echo " 1. 配置 301.01 (look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
+    echo "    备注: 301.01 支持隧道内 IPv6、客户端互通, 空闲断线自动重连"
     echo " 0. 返回"
     ask "选择" "1"
     case "$REPLY" in
         0) return 1;;
-        *) PROFILE=300.07
+        *) PROFILE=301.01
            if [ "${1:-}" = "fresh" ]; then
                LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
            fi
-           echo "已选 配置 300.07";;
+           echo "已选 配置 301.01";;
     esac
 }
 
@@ -411,15 +411,15 @@ do_update_latest() {
     else
         load_conf
     fi
-    PROFILE=300.07
+    PROFILE=301.01
     save_conf
-    echo "一键更新到最新版 300.07，沿用旧端口 $PORT 和旧密码"
+    echo "一键更新到最新版 301.01，沿用旧端口 $PORT 和旧密码"
     install_deps || { die "依赖安装失败"; return; }
     download_bin || return
     write_service || return
     svc restart
     sleep 2
-    svc_running && echo "已更新到 300.07，服务运行中" || echo "服务未起来，看日志菜单 [9]"
+    svc_running && echo "已更新到 301.01，服务运行中" || echo "服务未起来，看日志菜单 [9]"
     show_link
 }
 
@@ -538,7 +538,7 @@ do_toggle_port_mode() {
     installed || { echo "未安装，先选 [1] 安装/更新"; return; }
     load_conf
     local _old_profile="$PROFILE"
-    PROFILE=300.07
+    PROFILE=301.01
     if [ "$PORTS" = "1" ]; then
         while true; do
             ask "多端口数量 (2-64, 回车用上次 $LAST_PORTS 个, 例如 16 就是 UDP $PORT-$((PORT+15)))" "$LAST_PORTS"
@@ -548,15 +548,15 @@ do_toggle_port_mode() {
             fi
             PORTS="$REPLY"; LAST_PORTS="$PORTS"; break
         done
-        echo "已切多端口$PORTS 个: 内核 300.07, UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT, 端口跳跃保持 $(hop_disp)"
+        echo "已切多端口$PORTS 个: 内核 301.01, UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT, 端口跳跃保持 $(hop_disp)"
         echo "安全组放行 UDP $PORT-$((PORT+PORTS-1)) + TCP $PORT"
     else
         LAST_PORTS="$PORTS"
         PORTS=1
-        echo "已切单端口: 内核 300.07, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp), 上次多端口 $LAST_PORTS 个已记住"
+        echo "已切单端口: 内核 301.01, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp), 上次多端口 $LAST_PORTS 个已记住"
         echo "安全组只放行 UDP+TCP $PORT"
     fi
-    if [ "$_old_profile" != "300.07" ]; then
+    if [ "$_old_profile" != "301.01" ]; then
         save_conf
         install_deps || { die "依赖安装失败"; return; }
         download_bin || return
@@ -720,7 +720,7 @@ menu() {
         elif legacy_installed; then echo "状态: 已安装（旧版迁移待确认，选 [1] 沿用旧密码端口）"
         else echo "状态: 未安装"; fi
         echo " 1. 安装/更新"
-        echo " 2. 一键更新到最新版 (300.07)"
+        echo " 2. 一键更新到最新版 (301.01)"
         echo " 3. 查看状态与导入链接"
         echo " 4. 功能设置 (多端口/max-rate/look/端口跳跃时间 等)"
         load_conf
