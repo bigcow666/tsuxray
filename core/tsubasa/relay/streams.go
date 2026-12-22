@@ -53,13 +53,22 @@ var ErrOldStreams = fmt.Errorf("%w this build reads: it is 1.0.0-rc.2 to rc.2.5,
 
 // noStreams is why the current session carries no streams.
 func (c *Client) noStreams() error {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
-	if l != nil && l.PeerAnnounced(crypto.CapOldStream) && !l.Has(crypto.CapStream) {
+	if c.PeerOldStreams() {
 		return ErrOldStreams
 	}
 	return ErrNoStreams
+}
+
+// PeerOldStreams says whether the current session's peer announced the
+// streams of 1.0.0-rc.2 (crypto.CapOldStream) and not this build's
+// (crypto.CapStream): such a peer takes streams this build cannot speak,
+// so the session carries packets only. False with no session, and for a
+// peer that announced neither -- one that simply does not take streams.
+func (c *Client) PeerOldStreams() bool {
+	c.mu.Lock()
+	l := c.link
+	c.mu.Unlock()
+	return l != nil && l.PeerAnnounced(crypto.CapOldStream) && !l.Has(crypto.CapStream)
 }
 
 // ---- server ----
@@ -502,18 +511,18 @@ func (c *Client) StreamsOpen() int {
 	return cs.conn.Stats().Streams
 }
 
-// streamCounters is the client stream connection's lost, stripe-rebuilt and
-// lately-lost-share figures, and its downlink account, for Stats. It peeks
-// at the connection that is there and starts none.
-func (c *Client) streamCounters() (lost, rebuilt uint64, loss float64, dlDirect, dlRecovered, dlMissing uint64) {
+// streamCounters is the client stream connection's sent, lost,
+// stripe-rebuilt and lately-lost-share figures, and its downlink account,
+// for Stats. It peeks at the connection that is there and starts none.
+func (c *Client) streamCounters() (sent, lost, rebuilt uint64, loss float64, dlDirect, dlRecovered, dlMissing uint64) {
 	c.streamMu.Lock()
 	cs := c.streams
 	c.streamMu.Unlock()
 	if cs == nil {
-		return 0, 0, 0, 0, 0, 0
+		return 0, 0, 0, 0, 0, 0, 0
 	}
 	st := cs.conn.Stats()
-	return st.Lost, st.Rebuilt, st.PacketLoss, st.DlDirect, st.DlRecovered, st.DlMissing
+	return st.SentPackets, st.Lost, st.Rebuilt, st.PacketLoss, st.DlDirect, st.DlRecovered, st.DlMissing
 }
 
 // ---- stream watchdog and wake probe ----

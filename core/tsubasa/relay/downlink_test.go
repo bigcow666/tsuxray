@@ -55,7 +55,7 @@ func TestStatsDownlinkAggregatesStreamAndLink(t *testing.T) {
 	defer srvConn.Close()
 
 	c := &Client{link: cliLink, streams: &clientStreams{conn: cliConn}}
-	if st := c.Stats(); st.DlExpected != 0 {
+	if st := c.Stats(); st.DlExpected != 0 || st.StreamSent != 0 {
 		t.Fatalf("account before traffic: %+v", st)
 	}
 
@@ -102,5 +102,11 @@ func TestStatsDownlinkAggregatesStreamAndLink(t *testing.T) {
 	if lDirect != 1 || sst.DlDirect == 0 || st.DlMissing != 0 || st.DlRecovered != 0 {
 		t.Fatalf("link direct %d, stream direct %d, recovered %d, missing %d",
 			lDirect, sst.DlDirect, st.DlRecovered, st.DlMissing)
+	}
+	// StreamSent is the connection's own sent-packet count (the reports
+	// the reading above sent back included), read a moment before sst:
+	// never ahead of it, and not zero once packets have gone.
+	if st.StreamSent == 0 || st.StreamSent > sst.SentPackets {
+		t.Fatalf("stream sent %d, connection sent %d", st.StreamSent, sst.SentPackets)
 	}
 }

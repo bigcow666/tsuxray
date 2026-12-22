@@ -13,6 +13,18 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 301.01 — 2026-12-21
+
+yamabiko 301.01 and a server of 300.07, 300.05, 300.04 or 1.0.0-rc.3 work
+together; nothing on the wire changed.
+
+- **Error correction on a Mac with an Apple processor is about two and a
+  half times as fast** where repairs are made three at a time, using the
+  processor's matrix unit, and on any arm64 a little faster. The numbers
+  are in tsubasa's changelog.
+- **A stream packet's frames take no allocation** as it arrives or is
+  rebuilt (by PatchouliTC).
+
 ## 300.07 — 2026-12-20
 
 yamabiko 300.07 and a server of 300.05, 300.04 or 1.0.0-rc.3 work together;

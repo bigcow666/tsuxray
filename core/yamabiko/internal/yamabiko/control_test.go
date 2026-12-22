@@ -637,18 +637,66 @@ func TestControlStatusStreams(t *testing.T) {
 	if !ok {
 		t.Fatalf("no streams object in %v", root)
 	}
-	if streams["available"] != false || streams["datagrams"] != false || streams["open"] != float64(0) {
+	if streams["available"] != false || streams["datagrams"] != false || streams["peer_old"] != false || streams["open"] != float64(0) {
 		t.Errorf("streams = %v, want all false/zero", streams)
+	}
+	if ports, ok := root["server_ports"].([]any); !ok || len(ports) != 0 {
+		t.Errorf("server_ports = %v, want an empty array", root["server_ports"])
+	}
+	if _, ok := root["paths"]; ok {
+		t.Errorf("paths = %v, want absent for a transport that reports none", root["paths"])
 	}
 	stats, ok := root["stats"].(map[string]any)
 	if !ok {
 		t.Fatalf("no stats object in %v", root)
 	}
 	for _, k := range []string{"dl_expected", "dl_direct", "dl_recovered", "dl_missing",
-		"delivered", "stream_loss_pct", "fec_delivered", "fec_recovered", "fec_loss_pct",
+		"delivered", "stream_sent", "stream_loss_pct", "fec_delivered", "fec_recovered", "fec_loss_pct",
 		"rtt_ms", "min_rtt_ms"} {
 		if _, ok := stats[k]; !ok {
 			t.Errorf("stats lacks %s", k)
 		}
+	}
+}
+
+// reportingTransport is a transport that reports its server's ports, an
+// old peer, and a session of one path.
+type reportingTransport struct{ *fakeControlTransport }
+
+func (*reportingTransport) ServerPorts() []uint16  { return []uint16{4000, 4001} }
+func (*reportingTransport) PeerOldStreams() bool   { return true }
+func (*reportingTransport) Paths() []link.PathStat { return []link.PathStat{{ID: 0, Active: true}} }
+
+// The status carries the server's ports and the old-peer flag a
+// transport reports, and a session of one path still gets its paths
+// entry: the phone application reads all three.
+func TestControlStatusPortsPeerOldAndOnePath(t *testing.T) {
+	h := newControl(&reportingTransport{&fakeControlTransport{}}, []string{"a"}, "", nil, nil, nil, nil)
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	req.Host = "127.0.0.1:9301"
+	req.RemoteAddr = "127.0.0.1:5000"
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d", rr.Code)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &root); err != nil {
+		t.Fatal(err)
+	}
+	ports, ok := root["server_ports"].([]any)
+	if !ok || len(ports) != 2 || ports[0] != float64(4000) || ports[1] != float64(4001) {
+		t.Errorf("server_ports = %v, want [4000 4001]", root["server_ports"])
+	}
+	streams, ok := root["streams"].(map[string]any)
+	if !ok || streams["peer_old"] != true {
+		t.Errorf("streams = %v, want peer_old true", root["streams"])
+	}
+	paths, ok := root["paths"].([]any)
+	if !ok || len(paths) != 1 {
+		t.Fatalf("paths = %v, want one entry for a one-path session", root["paths"])
+	}
+	if entry, ok := paths[0].(map[string]any); !ok || entry["id"] != float64(0) || entry["active"] != true {
+		t.Errorf("paths[0] = %v, want id 0 active", paths[0])
 	}
 }

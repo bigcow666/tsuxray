@@ -21,7 +21,7 @@ func sampleStats() (relay.Stats, []link.HopStatus) {
 		LastRTT: 40 * time.Millisecond, MinRTT: 30 * time.Millisecond,
 		BtlBw: 12_500_000, // bytes/s -> 100 Mbit/s
 		Loss:  0.02, Window: sizing.Window{Lo: 312, Hi: 532},
-		MaxWire: 1452, Delivered: 1000, Recovered: 20,
+		MaxWire: 1452, Delivered: 1000, Recovered: 20, StreamSent: 4321,
 		DlExpected: 1100, DlDirect: 1000, DlRecovered: 80, DlMissing: 20,
 		BytesUp: 123456, BytesDown: 7890123, Secured: true,
 	}
@@ -56,6 +56,9 @@ func TestJSONSnapshot(t *testing.T) {
 	if j.DlExpected != j.DlDirect+j.DlRecovered+j.DlMissing {
 		t.Fatalf("downlink identity broken in snapshot: %+v", j)
 	}
+	if j.StreamSent != 4321 {
+		t.Fatalf("stream sent %d, want 4321", j.StreamSent)
+	}
 	if j.BytesUp != 123456 || j.BytesDown != 7890123 || !j.Secured {
 		t.Fatalf("traffic %d up, %d down, secured %v", j.BytesUp, j.BytesDown, j.Secured)
 	}
@@ -71,6 +74,7 @@ func TestPrometheus(t *testing.T) {
 		"tsubasa_window_hi 532",
 		"tsubasa_delivered_total 1000",
 		"tsubasa_recovered_total 20",
+		"tsubasa_stream_sent_total 4321",
 		"tsubasa_dl_expected_total 1100",
 		"tsubasa_dl_direct_total 1000",
 		"tsubasa_dl_recovered_total 80",

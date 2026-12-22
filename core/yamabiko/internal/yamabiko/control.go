@@ -109,10 +109,11 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 	return targets, valid, nil
 }
 
-// pathsJSON is the status entry for a session with several paths: for each,
-// whether this end sends the session's traffic on it, and the loss and round
-// trip it has measured there. loss (of what this end sent) and recv_loss (of
-// what arrived, stream packets included) are absent until there is a figure.
+// pathsJSON is the status entry for a session's paths, one path included:
+// for each, whether this end sends the session's traffic on it, and the
+// loss and round trip it has measured there. loss (of what this end sent)
+// and recv_loss (of what arrived, stream packets included) are absent
+// until there is a figure.
 func pathsJSON(paths []link.PathStat) []map[string]any {
 	out := make([]map[string]any, len(paths))
 	for i, p := range paths {
@@ -182,21 +183,39 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		// The streams negotiation, as the phone application reads it:
 		// whether this session carries streams and datagrams on them,
-		// and how many streams are open. A transport with no streams
-		// (the TCP stream transport) reports false and zero.
-		streams := map[string]any{"available": false, "datagrams": false, "open": 0}
+		// whether the peer is an old release whose streams this build
+		// cannot speak (peer_old: it announced the rc.2 stream
+		// capabilities and not the current ones, so the session fell
+		// back to packets), and how many streams are open. A transport
+		// with no streams (the TCP stream transport) reports false
+		// and zero.
+		streams := map[string]any{"available": false, "datagrams": false, "peer_old": false, "open": 0}
 		if so, ok := cli.(streamOpener); ok {
 			streams["available"] = so.StreamsAvailable()
 		}
 		if do, ok := cli.(datagramOpener); ok {
 			streams["datagrams"] = do.DatagramsAvailable()
 		}
+		if po, ok := cli.(interface{ PeerOldStreams() bool }); ok {
+			streams["peer_old"] = po.PeerOldStreams()
+		}
 		if oc, ok := cli.(interface{ StreamsOpen() int }); ok {
 			streams["open"] = oc.StreamsOpen()
 		}
 		m["streams"] = streams
+		// The ports the current session's server said it has, as it
+		// gave them. Empty until it has said so: before the first
+		// handshake, a server of one port, or a transport with no
+		// such report (the TCP stream transport).
+		serverPorts := []uint16{}
+		if sp, ok := cli.(interface{ ServerPorts() []uint16 }); ok {
+			if ports := sp.ServerPorts(); len(ports) > 0 {
+				serverPorts = ports
+			}
+		}
+		m["server_ports"] = serverPorts
 		if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
-			if paths := p.Paths(); len(paths) > 1 {
+			if paths := p.Paths(); len(paths) >= 1 {
 				m["paths"] = pathsJSON(paths)
 			}
 		}

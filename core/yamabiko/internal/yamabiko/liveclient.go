@@ -587,6 +587,31 @@ func (l *liveClient) Paths() []link.PathStat {
 	return nil
 }
 
+// ServerPorts is the ports the active client's server said it has, for
+// the control plane; none from a transport with no such report.
+func (l *liveClient) ServerPorts() []uint16 {
+	if sp, ok := l.run().t.(interface{ ServerPorts() []uint16 }); ok {
+		return sp.ServerPorts()
+	}
+	return nil
+}
+
+// PeerOldStreams says whether the active client's peer announced only
+// the old (rc.2) stream capabilities, for the control plane.
+// StreamsOpen is the active client's open stream count, for the
+// control plane.
+func (l *liveClient) StreamsOpen() int {
+	if so, ok := l.run().t.(interface{ StreamsOpen() int }); ok {
+		return so.StreamsOpen()
+	}
+	return 0
+}
+
+func (l *liveClient) PeerOldStreams() bool {
+	po, ok := l.run().t.(interface{ PeerOldStreams() bool })
+	return ok && po.PeerOldStreams()
+}
+
 // Streams go on the client the destination's lane has: the active one's,
 // for a destination of no lane.
 func (l *liveClient) StreamsAvailable() bool {

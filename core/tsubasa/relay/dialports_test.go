@@ -19,7 +19,7 @@ import (
 // one port, or one not heard from, leaves the address the client was given.
 func TestTheNextHandshakeGoesToAPortFoundAnswering(t *testing.T) {
 	server := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 4000}
-	c := &Client{}
+	c := &Client{sessionOf: server.String()}
 	at := func(port int) *net.UDPAddr { return &net.UDPAddr{IP: server.IP, Port: port} }
 	if got := c.dialAddr(server); got.Port != 4000 {
 		t.Fatalf("with nothing heard the handshake goes to %d", got.Port)
@@ -27,7 +27,18 @@ func TestTheNextHandshakeGoesToAPortFoundAnswering(t *testing.T) {
 	if next := c.dialFailed(server, server); next != 0 || c.dialAddr(server).Port != 4000 {
 		t.Fatal("a server not heard from has no other port to go to")
 	}
+	if got := c.ServerPorts(); len(got) != 0 {
+		t.Fatalf("with nothing heard the server's ports are %v", got)
+	}
 	c.learnPorts(server, []uint16{4000, 4001, 4002})
+	if got := c.ServerPorts(); len(got) != 3 || got[0] != 4000 || got[1] != 4001 || got[2] != 4002 {
+		t.Fatalf("the server's ports are %v, want [4000 4001 4002]", got)
+	} else {
+		got[0] = 9999 // a copy: writing it must not reach the plan
+		if c.ServerPorts()[0] != 4000 {
+			t.Fatal("ServerPorts hands out the plan's own slice")
+		}
+	}
 	for _, want := range []int{4001, 4002, 4000, 4001} {
 		tried := c.dialAddr(server)
 		if next := c.dialFailed(server, tried); int(next) != want || c.dialAddr(server).Port != want {
@@ -45,6 +56,9 @@ func TestTheNextHandshakeGoesToAPortFoundAnswering(t *testing.T) {
 	c.learnPorts(server, []uint16{4000})
 	if c.dialAddr(server).Port != 4000 || c.dialFailed(server, at(4000)) != 0 {
 		t.Fatal("a server that now has one port is not reached at the address given")
+	}
+	if got := c.ServerPorts(); len(got) != 0 {
+		t.Fatalf("a server of one port reports ports %v", got)
 	}
 }
 

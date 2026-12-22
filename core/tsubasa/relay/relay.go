@@ -2517,9 +2517,13 @@ type Stats struct {
 	Delivered uint64 // handed up: application datagrams and stream packets
 	Recovered uint64 // of those, rebuilt without a retransmission: FEC reconstructions and stream tail-repair rebuilds (loss masked)
 	// The stream connection's own counters, zero while there is none:
-	// packets it found lost on the way out (and sent again), packets it
-	// rebuilt from the peer's tail repairs, and the share of its packets
-	// lost lately, as its sender-side fate sharing measures it.
+	// packets handed to its send path, every kind (data, repairs,
+	// reports, probes), packets it found lost on the way out (and sent
+	// again), packets it rebuilt from the peer's tail repairs, and the
+	// share of its packets lost lately, as its sender-side fate sharing
+	// measures it. Like Delivered, they are the current connection's: a
+	// rotation restarts them.
+	StreamSent                 uint64
 	StreamLost, StreamRebuilt  uint64
 	FecDelivered, FecRecovered uint64 // FEC-generation datagrams only (streams bypass FEC)
 	// The downlink account: every application data packet classified
@@ -2546,12 +2550,12 @@ func (c *Client) Stats() Stats {
 	c.mu.Lock()
 	l := c.link
 	c.mu.Unlock()
+	streamSent, streamLost, streamRebuilt, streamLoss, sDlDirect, sDlRecovered, sDlMissing := c.streamCounters()
 	if l == nil {
-		return Stats{BytesUp: c.up.Load(), BytesDown: c.down.Load()}
+		return Stats{StreamSent: streamSent, BytesUp: c.up.Load(), BytesDown: c.down.Load()}
 	}
 	delivered, recovered := l.Delivery()
 	fecDelivered, fecRecovered := l.FecDelivery()
-	streamLost, streamRebuilt, streamLoss, sDlDirect, sDlRecovered, sDlMissing := c.streamCounters()
 	recovered += streamRebuilt
 	lDlDirect, lDlRecovered, lDlMissing := l.Downlink()
 	dlDirect := sDlDirect + lDlDirect
@@ -2576,6 +2580,7 @@ func (c *Client) Stats() Stats {
 		MaxWire:       p.MaxWire,
 		Delivered:     delivered,
 		Recovered:     recovered,
+		StreamSent:    streamSent,
 		StreamLost:    streamLost,
 		StreamRebuilt: streamRebuilt,
 		StreamLoss:    streamLoss,

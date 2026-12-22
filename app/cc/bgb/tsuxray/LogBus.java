@@ -186,6 +186,31 @@ public final class LogBus {
 
     public static synchronized List<String> snapshot() { return new ArrayList<>(LINES); }
 
+    // 导出用完整日志: 落盘文件 (滚动 512KB, 含上次进程的)
+    // 比内存 500 行全, 优先读文件; 先 flush 保证尾部不缺。
+    // 文件不存在/为空时回退内存快照。
+    public static synchronized String exportText() {
+        flushWriterLocked();
+        if (logFile != null && logFile.isFile() && logFile.length() > 0) {
+            try {
+                byte[] data = new byte[(int) logFile.length()];
+                try (java.io.FileInputStream in =
+                             new java.io.FileInputStream(logFile)) {
+                    int off = 0;
+                    int n;
+                    while (off < data.length
+                            && (n = in.read(data, off, data.length - off)) > 0) {
+                        off += n;
+                    }
+                    return new String(data, 0, off, StandardCharsets.UTF_8);
+                }
+            } catch (Exception ignored) {}
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : LINES) sb.append(line).append('\n');
+        return sb.toString();
+    }
+
     // 连接行分类: 0=普通日志照常, 1=普通连接行限流, 2=异常连接行
     // 优先限流, 3=Xray 逐连接噪声只聚合计数。
     private static int classify(String line) {

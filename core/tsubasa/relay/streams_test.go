@@ -248,6 +248,9 @@ func TestStreamsAreNotOpenedWithAnEndOfTheOldOnes(t *testing.T) {
 		if cli.StreamsAvailable() || cli.DatagramsAvailable() {
 			t.Errorf("old server %v: streams are offered", oldServer)
 		}
+		if got := cli.PeerOldStreams(); got != oldServer {
+			t.Errorf("old server %v: PeerOldStreams %v", oldServer, got)
+		}
 		_, err := cli.OpenStream("echo.test:7")
 		_, errUDP := cli.OpenUDP("echo.test:7")
 		if oldServer {

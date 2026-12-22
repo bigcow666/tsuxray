@@ -11,8 +11,11 @@ import android.content.res.Configuration;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -36,6 +39,7 @@ import android.os.Process;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
+import android.util.LruCache;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -189,6 +193,10 @@ public class MainActivity extends Activity {
     // 心跳三档: 0 省电 10 秒 (默认) 1 均衡 5 秒 2 快速 2 秒。
     private static final String[] HEARTBEAT_MODES =
             {"省电 10 秒 (默认)", "均衡 5 秒", "快速 2 秒"};
+    // 核心内存上限三档: 0 不限制 (默认) 1 128MB (低内存设备) 2 256MB (宽松)。
+    // 64MB 档已删 (太小), 旧值迁移见 migrateMemLimitModes。
+    private static final String[] MEM_LIMIT_MODES =
+            {"不限制 (默认)", "128MB (低内存设备)", "256MB (宽松)"};
     // fake-TCP 要 raw socket (CAP_NET_RAW/root), 安卓无 root 用不了,
     // 选项去掉; 旧节点/旧链接的 faketcp 转 tcp、faketcp-auto 转
     // auto (auto 回退真 TCP), 见 androidTransport。
@@ -236,8 +244,8 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (300.07)";
-    private static final String VER_TSUBASA = "tsubasa (300.07)";
+    private static final String VER_YAMABIKO = "yamabiko (301.01)";
+    private static final String VER_TSUBASA = "tsubasa (301.01)";
     private static final String VER_XRAY_BUILTIN = "v26.11.9";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -306,7 +314,7 @@ public class MainActivity extends Activity {
     private Switch smartDnsSwitch;
     private Switch bootSwitch;
     private Switch wakeLockSwitch;
-    private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner;
+    private Spinner ruleSpinner, appSpinner, logSpinner, ipv6Spinner, heartbeatSpinner, memSpinner;
     private TextView appEntrySummary, versionView, updateView, geodataView;
     private Button geodataBtn;
     private EditText webdavUrlInput, webdavUserInput, webdavPassInput;
@@ -320,7 +328,34 @@ public class MainActivity extends Activity {
     private boolean appModeSyncing;
     private final List<AppItem> allApps = new ArrayList<>();
     private final List<AppItem> shownApps = new ArrayList<>();
+    // 分应用图标: 懒加载 + 小图 + LruCache (最近 64 个)。
+    // 以前 loadAppsAsync 对全部已装应用 (含系统应用几百个)
+    // 全尺寸预加载图标常驻 AppItem, 主进程 Native 堆涨到
+    // 122MB; 显示只有 40dp, 现在滚动到哪加载哪, 合成一张
+    // 显示尺寸小图进缓存, 常驻最多 64 张约几 MB。
+    private static final LruCache<String, Bitmap> appIconCache =
+            new LruCache<>(64);
+    private static final Set<String> appIconLoading =
+            Collections.synchronizedSet(new HashSet<>());
+    private static final ExecutorService appIconPool =
+            Executors.newFixedThreadPool(2);
     private final Set<String> checkedPkgs = new HashSet<>();
+    // 白名单清到 0 挂起: 旧 TUN 继续跑, 等自动选中/勾回非空
+    // 一轮切换; 5 秒仍为 0 才停 TUN 提示。避免 0->非空两轮
+    // 杀-重建竞态 EPERM (名单 0 时 Android 语义是全应用进 VPN,
+    // 自己 uid 规则翻转叠加旧规则未拆完)。
+    private final Runnable emptyWhitelistHold = () -> {
+        if (!CoreService.running) return;
+        if (prefs.getInt("appMode", 0) != 1 || !checkedPkgs.isEmpty())
+            return;
+        LogBus.add("白名单为空已挂起 5 秒仍无选中应用, 停止 TUN");
+        toast("白名单为空, 没有选中应用, 已停止");
+        cancelAutoRestart();
+        Intent i = new Intent(this, CoreService.class);
+        i.setAction(CoreService.ACTION_STOP);
+        startService(i);
+        toggleButton.postDelayed(this::refreshHome, 500);
+    };
     private AppAdapter appAdapter;
 
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
@@ -388,8 +423,11 @@ public class MainActivity extends Activity {
 
     private static class AppItem {
         String name, pkg;
-        Drawable icon;
         boolean system;
+        // name 是否已取到真 label; 系统应用默认不取时为 false,
+        // name 暂为包名, 开显示系统应用时再补取。
+        boolean nameLoaded;
+        long updateTime;
     }
 
     // 老用户直连 DNS 旧默认 223.5.5.5 一次性迁移到 DoH 新默认;
@@ -429,6 +467,20 @@ public class MainActivity extends Activity {
         LogBus.add("智能 DNS 已默认关闭 (设置→规则与分应用可手动打开)");
     }
 
+    // 核心内存上限默认改为不限制。旧迁移曾把无存量值或
+    // 旧默认写成 128MB, 且无法区分存量 128 是手动选择还是
+    // 旧默认残留; 新标记首次出现时统一重置为 0(不限制)。
+    // 标记置位后不再动, 之后手动选 128/256 会正常保留。
+    // TunService 开机自启先于本页时那边也做同一迁移,
+    // 两边谁先跑谁落盘。
+    private void migrateMemLimitModes() {
+        if (prefs.getBoolean("memLimitDefaultFreeMigrated", false)) return;
+        prefs.edit()
+                .putBoolean("memLimitNo64Migrated", true)
+                .putBoolean("memLimitDefaultFreeMigrated", true)
+                .putInt("memLimitMode", 0).apply();
+    }
+
     // 界面整体缩放系数: 设计宽 400dp 基准, 按实际屏宽等比
     // (边框圆角/描边/按钮/导航/字号一起缩放), 钳 0.88~1.12
     // 防极端屏宽压扁或撑爆; 系统字体缩放 fontScale 仍叠加生效。
@@ -455,6 +507,7 @@ public class MainActivity extends Activity {
         }
         migrateDnsDirectDefault();
         migrateSmartDnsDefaultOff();
+        migrateMemLimitModes();
         applyThemeColors();
         migrateLegacyCore();
         // 下载核心能力门控 (更新 App 后旧选择自动失效也靠这里):
@@ -900,6 +953,10 @@ public class MainActivity extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(16), dp(16), dp(16), dp(16));
         page.setBackgroundColor(BG);
+        // 标题与三按钮同一行, 按钮用紧凑小尺寸 (用户看过
+        // 原版大胶囊截图后定: 用小的, 靠右方便右手)。
+        // 防误点清空: 清空与复制之间略拉开间距, 清空文字
+        // 弱化一档 (SUB), 不加确认弹窗。
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -925,13 +982,37 @@ public class MainActivity extends Activity {
             cm.setPrimaryClip(ClipData.newPlainText("tsubasa-log", all));
             toast("已复制全部日志");
         });
-        head.addView(copy);
+        Button export = smallButton("导出");
+        export.setOnClickListener(v -> exportLog(v));
         Button clear = smallButton("清空");
         clear.setOnClickListener(v -> {
             LogBus.clear();
             logView.setText("");
         });
-        head.addView(clear);
+        // 按钮顺序: 清空最左, 然后全部复制、导出。紧凑尺寸:
+        // 等高 40dp、字号 13 随 uiScale、左右内边距 14dp、
+        // 系统默认最小宽高清零, 基线与标题居中对齐。
+        // 间距: 清空与复制 10dp (略大防误点, 用户嫌 20dp
+        // 太大拉小), 复制与导出 6dp, 接近均匀。
+        clear.setTextColor(SUB);
+        Button[] btns = {clear, copy, export};
+        int[] gaps = {0, 10, 6};
+        for (int i = 0; i < btns.length; i++) {
+            Button b = btns[i];
+            b.setTextSize(13 * uiScale);
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setMinHeight(0);
+            b.setMinimumHeight(0);
+            b.setIncludeFontPadding(false);
+            b.setGravity(Gravity.CENTER);
+            b.setPadding(dp(14), 0, dp(14), 0);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+            blp.leftMargin = dp(gaps[i]);
+            b.setLayoutParams(blp);
+            head.addView(b);
+        }
         head.setPadding(0, 0, 0, dp(10));
         page.addView(head);
         logView = new TextView(this);
@@ -950,6 +1031,113 @@ public class MainActivity extends Activity {
         page.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return page;
+    }
+
+    // 日志导出两种方式: 保存到文件 (用户选位置, 分身里分享
+    // 不到时用这个) 或系统分享发送。内容一致, 都是完整日志
+    // (落盘文件优先, 见 LogBus.exportText) 带版本头。
+    private void exportLog(View anchor) {
+        // 与节点页 ⋮ 菜单同一造型: 圆角卡片 + 主题色,
+        // 不用系统样式选择框。
+        // 弹窗收窄 (168dp 刚好容纳五字); 两项文字左对齐
+        // 彼此对齐, 文字块整体在弹窗内居中 (不是每行各自
+        // 文字居中), 用户 23:06 定。
+        showThemedMenu(anchor, new String[]{"保存到文件", "分享发送"},
+                -1, 168, true, pick -> {
+                    if (pick == 0) saveLogLocal();
+                    else shareLog();
+                });
+    }
+
+    private void saveLogLocal() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.setType("text/plain");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_TITLE, "tsuxray-log-"
+                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                        .format(new Date()) + ".txt");
+        try {
+            startActivityForResult(i, 22);
+        } catch (Exception e) {
+            toast("打不开文件选择器: " + e.getMessage());
+        }
+    }
+
+    private void writeLogLocal(Uri uri) {
+        new Thread(() -> {
+            try {
+                String text = LogBus.exportText();
+                if (text.trim().isEmpty()) {
+                    runOnUiThread(() -> toast("日志为空"));
+                    return;
+                }
+                String stamp = new SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", Locale.US).format(new Date());
+                String header = "TsuXray 日志导出 " + stamp
+                        + " 版本 " + currentVersionName() + "\n";
+                try (OutputStream os = getContentResolver()
+                        .openOutputStream(uri, "wt")) {
+                    if (os == null) throw new Exception("无法打开目标文件");
+                    os.write(header.getBytes(StandardCharsets.UTF_8));
+                    os.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+                runOnUiThread(() -> toast("日志已保存"));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
+            }
+        }, "log-save").start();
+    }
+
+    // 分享发送: 写 cacheDir/log-exports/ 带时间文件, 经系统
+    // 分享发送。旧导出文件只留最新一份, 防缓存堆积。
+    private void shareLog() {
+        new Thread(() -> {
+            try {
+                String text = LogBus.exportText();
+                if (text.trim().isEmpty()) {
+                    runOnUiThread(() -> toast("日志为空"));
+                    return;
+                }
+                String stamp = new SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", Locale.US).format(new Date());
+                String name = "tsuxray-log-" + stamp + ".txt";
+                File dir = new File(getCacheDir(),
+                        LogExportProvider.EXPORT_DIR);
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new Exception("无法创建导出目录");
+                }
+                File[] olds = dir.listFiles();
+                if (olds != null) {
+                    for (File old : olds) {
+                        if (!old.getName().equals(name)) old.delete();
+                    }
+                }
+                File f = new File(dir, name);
+                String header = "TsuXray 日志导出 " + stamp
+                        + " 版本 " + currentVersionName() + "\n";
+                try (FileOutputStream out = new FileOutputStream(f)) {
+                    out.write(header.getBytes(StandardCharsets.UTF_8));
+                    out.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+                Uri uri = Uri.parse("content://"
+                        + LogExportProvider.AUTHORITY + "/" + name);
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.putExtra(Intent.EXTRA_SUBJECT, name);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(Intent.createChooser(
+                                send, "导出日志"));
+                    } catch (Exception e) {
+                        toast("打不开分享: " + e.getMessage());
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("导出失败: " + e.getMessage()));
+            }
+        }, "log-export").start();
     }
 
     private View buildSettingsPage() {
@@ -1055,6 +1243,10 @@ public class MainActivity extends Activity {
         heartbeatSpinner = spinner(HEARTBEAT_MODES,
                 prefs.getInt("heartbeatMode", 0));
         coreCard.addView(heartbeatSpinner);
+        coreCard.addView(label("核心内存上限 (防爆内存, 低内存设备可选 128MB; 改后自动重连生效)"));
+        memSpinner = spinner(MEM_LIMIT_MODES,
+                prefs.getInt("memLimitMode", 0));
+        coreCard.addView(memSpinner);
         coreCard.addView(label("FEC 残余丢包目标 (默认 0.0005 强力, "
                 + "0.001 均衡, 0.0001 极致; 越小补越多、越费流量)"));
         fecTargetInput = input(prefs.getString("fecTarget", "0.0005"), "0.0005");
@@ -1242,6 +1434,7 @@ public class MainActivity extends Activity {
                                 "showSystemApps", false);
                         prefs.edit().putBoolean("showSystemApps", show)
                                 .apply();
+                        if (show) ensureSystemLabelsAsync();
                         filterApps();
                         toast(show ? "已显示系统应用" : "已隐藏系统应用");
                     }
@@ -1370,26 +1563,117 @@ public class MainActivity extends Activity {
         else filterApps();
     }
 
+    // 应用名缓存落盘: 以前 loadAppsAsync 对全部已装应用
+    // (含系统约 604 个) 逐个 getApplicationLabel, 加载各家
+    // Resources, 进分应用页 Native 堆 12MB 跳 66MB、Assets
+    // 33 涨 604。包名清单本身不加载资源 (自动选中只用包名
+    // 不受影响); label 走缓存: 包名+更新时间+locale 全对
+    // 才命中, 新装/更新改名/换语言才重取单个; 系统应用
+    // 默认不取, 开显示系统应用才补取 (同样走缓存)。
+    private File appLabelCacheFile() {
+        return new File(getFilesDir(), "app-labels.tsv");
+    }
+
+    private String appLabelLocaleTag() {
+        return getResources().getConfiguration().getLocales()
+                .toLanguageTags();
+    }
+
+    // 读缓存: 首行 locale, 其后每行 包名\t更新时间\t名字。
+    // locale 不符整份作废 (换语言名字要重取)。
+    private Map<String, String[]> readAppLabelCache() {
+        Map<String, String[]> map = new HashMap<>();
+        File f = appLabelCacheFile();
+        if (!f.isFile()) return map;
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String head = r.readLine();
+            if (head == null || !head.equals(appLabelLocaleTag()))
+                return map;
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] parts = line.split("\t", 3);
+                if (parts.length == 3) map.put(parts[0],
+                        new String[]{parts[1], parts[2]});
+            }
+        } catch (Exception ignored) {
+            map.clear();
+        }
+        return map;
+    }
+
+    // 写缓存: 只写已取到名字的应用, 已卸载包名自然清掉。
+    private void writeAppLabelCache(List<AppItem> list) {
+        File f = appLabelCacheFile();
+        File tmp = new File(getFilesDir(), "app-labels.tsv.tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            StringBuilder sb = new StringBuilder();
+            sb.append(appLabelLocaleTag()).append('\n');
+            for (AppItem it : list) {
+                if (!it.nameLoaded) continue;
+                sb.append(it.pkg).append('\t').append(it.updateTime)
+                        .append('\t')
+                        .append(it.name.replace('\t', ' ')
+                                .replace('\n', ' ').replace('\r', ' '))
+                        .append('\n');
+            }
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            return;
+        }
+        if (!tmp.renameTo(f)) tmp.delete();
+    }
+
+    // 给单个应用定名字: 缓存命中 (更新时间一致) 直接用;
+    // 系统应用且未开显示时不取, name 暂为包名待补;
+    // 其余 getApplicationLabel 取真名。返回缓存是否变化。
+    private boolean resolveAppLabel(PackageManager pm, ApplicationInfo ai,
+            AppItem it, Map<String, String[]> cache, boolean showSystem) {
+        String[] hit = cache.get(it.pkg);
+        if (hit != null && hit[0].equals(String.valueOf(it.updateTime))) {
+            it.name = hit[1];
+            it.nameLoaded = true;
+            return false;
+        }
+        if (it.system && !showSystem) {
+            it.name = it.pkg;
+            it.nameLoaded = false;
+            return hit != null;
+        }
+        CharSequence label = pm.getApplicationLabel(ai);
+        it.name = label == null ? it.pkg : label.toString();
+        it.nameLoaded = true;
+        return true;
+    }
+
     private void loadAppsAsync() {
         toast("加载应用列表…");
         new Thread(() -> {
             PackageManager pm = getPackageManager();
-            List<ApplicationInfo> infos = pm.getInstalledApplications(0);
+            boolean showSystem = prefs.getBoolean("showSystemApps", false);
+            Map<String, String[]> cache = readAppLabelCache();
+            List<PackageInfo> infos = pm.getInstalledPackages(0);
             List<AppItem> list = new ArrayList<>();
-            for (ApplicationInfo ai : infos) {
-                if (ai.packageName.equals(getPackageName())) continue;
+            boolean cacheChanged = false;
+            for (PackageInfo pi : infos) {
+                ApplicationInfo ai = pi.applicationInfo;
+                if (ai == null || ai.packageName.equals(getPackageName()))
+                    continue;
                 AppItem it = new AppItem();
                 it.pkg = ai.packageName;
+                it.updateTime = pi.lastUpdateTime;
                 // 纯系统应用默认隐藏; 更新过的系统应用 (Chrome 等)
                 // 按普通应用显示。
                 it.system = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
                         && (ai.flags
                             & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
-                CharSequence label = pm.getApplicationLabel(ai);
-                it.name = label == null ? ai.packageName : label.toString();
-                try { it.icon = pm.getApplicationIcon(ai); } catch (Exception ignored) {}
+                if (resolveAppLabel(pm, ai, it, cache, showSystem))
+                    cacheChanged = true;
                 list.add(it);
             }
+            // 缓存里有已卸载包名也要清: 条数对不上就重写。
+            if (cacheChanged || cache.size() != countLoadedLabels(list))
+                writeAppLabelCache(list);
             Collections.sort(list, (a, b) -> a.name.compareToIgnoreCase(b.name));
             runOnUiThread(() -> {
                 allApps.clear();
@@ -1397,6 +1681,42 @@ public class MainActivity extends Activity {
                 filterApps();
             });
         }, "load-apps").start();
+    }
+
+    private int countLoadedLabels(List<AppItem> list) {
+        int n = 0;
+        for (AppItem it : list) if (it.nameLoaded) n++;
+        return n;
+    }
+
+    // 开显示系统应用时补取未取名字的系统应用 (走缓存),
+    // 取完重排+刷新; 搜索此时才能按系统应用名字搜到,
+    // 未补取前只能按包名搜 (系统应用默认隐藏不影响)。
+    private void ensureSystemLabelsAsync() {
+        boolean any = false;
+        for (AppItem it : allApps)
+            if (it.system && !it.nameLoaded) { any = true; break; }
+        if (!any) return;
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            Map<String, String[]> cache = readAppLabelCache();
+            boolean changed = false;
+            for (AppItem it : allApps) {
+                if (!it.system || it.nameLoaded) continue;
+                try {
+                    ApplicationInfo ai = pm.getApplicationInfo(it.pkg, 0);
+                    if (resolveAppLabel(pm, ai, it, cache, true))
+                        changed = true;
+                } catch (Exception ignored) {
+                    it.name = it.pkg;
+                    it.nameLoaded = true;
+                }
+            }
+            if (changed) writeAppLabelCache(allApps);
+            Collections.sort(allApps,
+                    (a, b) -> a.name.compareToIgnoreCase(b.name));
+            runOnUiThread(this::filterApps);
+        }, "load-system-labels").start();
     }
 
     private void filterApps() {
@@ -1409,6 +1729,44 @@ public class MainActivity extends Activity {
                     || it.pkg.toLowerCase().contains(q)) shownApps.add(it);
         }
         appAdapter.notifyDataSetChanged();
+    }
+
+    // 图标懒加载: 缓存命中直接设; 未命中先清空 (防复用串图),
+    // 后台加载合成小图进缓存, 回来先核对 ImageView 当前包名
+    // 再设置, 滚动复用后旧结果直接丢弃。
+    private void bindAppIcon(ImageView icon, String pkg) {
+        icon.setTag(pkg);
+        Bitmap cached = appIconCache.get(pkg);
+        if (cached != null) {
+            icon.setImageBitmap(cached);
+            return;
+        }
+        icon.setImageDrawable(null);
+        if (!appIconLoading.add(pkg)) return;
+        int px = Math.max(96, Math.min(192, dp(40)));
+        PackageManager pm = getApplicationContext().getPackageManager();
+        appIconPool.execute(() -> {
+            Bitmap bmp = null;
+            try {
+                Drawable d = pm.getApplicationIcon(pkg);
+                bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                d.setBounds(0, 0, px, px);
+                d.draw(canvas);
+            } catch (Exception ignored) {
+                bmp = null;
+            }
+            appIconLoading.remove(pkg);
+            if (bmp == null) return;
+            appIconCache.put(pkg, bmp);
+            Bitmap result = bmp;
+            runOnUiThread(() -> {
+                if (pkg.equals(icon.getTag())) icon.setImageBitmap(result);
+                // 原行已被复用给别的包时, 可能有新行在等这张图,
+                // 刷新列表让可见行走缓存命中补上, 防空白不补。
+                else if (appAdapter != null) appAdapter.notifyDataSetChanged();
+            });
+        });
     }
 
     // 自动选中需代理应用: 三份名单合并 (用户 2026-12-20 定):
@@ -1996,7 +2354,7 @@ public class MainActivity extends Activity {
                 pkg = (TextView) h[2]; cb = (CheckBox) h[3];
             }
             AppItem it = act.shownApps.get(i);
-            icon.setImageDrawable(it.icon);
+            act.bindAppIcon(icon, it.pkg);
             name.setText(it.name);
             pkg.setText(it.pkg);
             cb.setOnCheckedChangeListener(null);
@@ -2223,6 +2581,15 @@ public class MainActivity extends Activity {
 
     private void showThemedMenu(View anchor, String[] labels, int dangerIndex,
                                 java.util.function.IntConsumer onPick) {
+        showThemedMenu(anchor, labels, dangerIndex, 210, false, onPick);
+    }
+
+    // widthDp/blockCenter 只给日志导出弹窗用 (改窄+文字块
+    // 整体居中), 节点页/分应用页菜单走上面的默认 210dp
+    // 靠左, 不受影响。
+    private void showThemedMenu(View anchor, String[] labels, int dangerIndex,
+                                int widthDp, boolean blockCenter,
+                                java.util.function.IntConsumer onPick) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(roundedStroke(CARD, dp(18), OUTLINE, dp(1)));
@@ -2241,22 +2608,45 @@ public class MainActivity extends Activity {
         wrap.setClipChildren(false);
         wrap.setClipToPadding(false);
         wrap.addView(box);
-        PopupWindow pop = new PopupWindow(wrap, dp(210) + dp(28),
+        PopupWindow pop = new PopupWindow(wrap, dp(widthDp) + dp(28),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
         pop.setElevation(0);
         pop.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
                 Color.TRANSPARENT));
         pop.setOutsideTouchable(true);
+        // 文字块整体居中: 两项左对齐彼此对齐, 按最长一行
+        // 实测宽度算左内边距, 把文字块推到弹窗中间 (含
+        // 系统字体缩放, 不写死, 缩放下不裁切)。168dp 弹窗、
+        // 15sp 五字约 75dp 时左内边距约 40dp。
+        int itemLeftPad = dp(16);
+        if (blockCenter) {
+            android.graphics.Paint paint = new android.graphics.Paint();
+            paint.setTextSize(15 * uiScale
+                    * getResources().getDisplayMetrics().scaledDensity);
+            float maxTextPx = 0;
+            for (String label : labels) {
+                maxTextPx = Math.max(maxTextPx, paint.measureText(label));
+            }
+            int innerPx = dp(widthDp) - dp(12);
+            itemLeftPad = Math.max(dp(16),
+                    (int) ((innerPx - maxTextPx) / 2));
+        }
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             TextView item = text(labels[i], 15,
                     i == dangerIndex ? DANGER : TXT, false);
-            item.setPadding(dp(16), dp(13), dp(16), dp(13));
+            item.setPadding(itemLeftPad, dp(13), dp(16), dp(13));
+            item.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
             item.setBackground(rippleBg(Color.TRANSPARENT, dp(12)));
             item.setOnClickListener(v -> { pop.dismiss(); onPick.accept(idx); });
             box.addView(item);
         }
-        pop.showAsDropDown(anchor, -dp(174), -dp(6));
+        // 窄弹窗: 右缘对齐锚点右缘, 不超出屏幕右缘;
+        // 默认菜单保持原偏移。
+        int xoff = blockCenter
+                ? anchor.getWidth() - (dp(widthDp) + dp(28)) + dp(14)
+                : -dp(174);
+        pop.showAsDropDown(anchor, xoff, -dp(6));
     }
 
     private void showNodeMenu(View anchor, int idx, JSONObject n) {
@@ -3264,6 +3654,12 @@ public class MainActivity extends Activity {
                         if (look.isEmpty())
                             look = adv.optString("look", "").trim();
                         if (!look.isEmpty() && !"none".equals(look)) {
+                            if (!adv.optString("tcp-sni", "").trim()
+                                            .isEmpty()
+                                    || !advTomlTopValue(advTomlText,
+                                            "tcp-sni").isEmpty())
+                                throw new Exception("look 开时不能同时填 "
+                                        + "tcp-sni (伪装域名填 look-name)");
                             String lookName = advTomlTopValue(
                                     advTomlText, "look-name");
                             if (lookName.isEmpty()) lookName =
@@ -3902,7 +4298,11 @@ public class MainActivity extends Activity {
                 double lossPct = 0, streamLossPct = 0;
                 boolean hasStreamLoss = false;
                 if (stats != null) {
-                    streamBase = Math.max(0, stats.optLong("delivered", 0));
+                    // 上行TCP丢包权重分母: 新核心 stream_sent 真计数,
+                    // 旧核心缺字段回退 delivered 旧口径。
+                    streamBase = Math.max(0, stats.has("stream_sent")
+                            ? stats.optLong("stream_sent", 0)
+                            : stats.optLong("delivered", 0));
                     if (stats.has("stream_loss_pct")) {
                         hasStreamLoss = true;
                         streamLossPct = Math.max(0, Math.min(100,
@@ -4368,6 +4768,7 @@ public class MainActivity extends Activity {
                     + prefs.getInt("ruleMode", 0) + "|"
                     + ipv6ModePref() + "|"
                     + prefs.getInt("heartbeatMode", 0) + "|"
+                    + prefs.getInt("memLimitMode", 0) + "|"
                     + fecTargetText() + "|"
                     + prefs.getBoolean("smartDns", false) + "|"
                     + prefs.getString("manualRules", "") + "|"
@@ -4381,6 +4782,7 @@ public class MainActivity extends Activity {
                 + ipv6ModePref() + "|"
                 + prefs.getInt("logLevel", 0) + "|"
                 + prefs.getInt("heartbeatMode", 0) + "|"
+                + prefs.getInt("memLimitMode", 0) + "|"
                 + prefs.getString("manualRules", "") + "|"
                 + prefs.getInt("appMode", 0);
     }
@@ -4395,6 +4797,9 @@ public class MainActivity extends Activity {
         logSpinner.setOnItemSelectedListener(spinnerListener);
         if (heartbeatSpinner != null) {
             heartbeatSpinner.setOnItemSelectedListener(spinnerListener);
+        }
+        if (memSpinner != null) {
+            memSpinner.setOnItemSelectedListener(spinnerListener);
         }
         for (Switch sw : new Switch[]{tunSwitch, smartDnsSwitch}) {
             sw.setOnCheckedChangeListener((b, checked) -> saveSettings());
@@ -4523,6 +4928,9 @@ public class MainActivity extends Activity {
                 && (heartbeatSpinner == null
                     || heartbeatSpinner.getSelectedItemPosition()
                         == prefs.getInt("heartbeatMode", 0))
+                && (memSpinner == null
+                    || memSpinner.getSelectedItemPosition()
+                        == prefs.getInt("memLimitMode", 0))
                 && (appEnableSwitch == null
                     || appModeFromSwitches()
                         == prefs.getInt("appMode", 0))
@@ -4551,6 +4959,9 @@ public class MainActivity extends Activity {
                 .putInt("heartbeatMode", heartbeatSpinner == null
                         ? prefs.getInt("heartbeatMode", 0)
                         : heartbeatSpinner.getSelectedItemPosition())
+                .putInt("memLimitMode", memSpinner == null
+                        ? prefs.getInt("memLimitMode", 0)
+                        : memSpinner.getSelectedItemPosition())
                 // appMode 只由分应用双开关监听器落盘, saveSettings
                 // 不覆写 (开关未同步/页面重建时曾把白名单模式冲成 0)。
                 .putInt("appMode", prefs.getInt("appMode", 0))
@@ -4584,6 +4995,19 @@ public class MainActivity extends Activity {
     // 运行中改配置自动重启生效; 未运行只保存。短时间多次改动合并成一次。
     private void scheduleAutoRestart(String reason) {
         if (suppressAutoRestart || !CoreService.running) return;
+        boolean appListReason = reason.contains("分应用")
+                || reason.contains("自动选中");
+        if (appListReason && prefs.getInt("appMode", 0) == 1
+                && checkedPkgs.isEmpty()) {
+            statusHandler.removeCallbacks(autoRestartRunnable);
+            statusHandler.removeCallbacks(emptyWhitelistHold);
+            LogBus.add("白名单为空: 挂起不重启, 旧 TUN 继续跑"
+                    + " (自动选中/勾回后一轮切换, 5 秒仍为空则停)");
+            statusHandler.postDelayed(emptyWhitelistHold, 5000);
+            return;
+        }
+        if (appListReason)
+            statusHandler.removeCallbacks(emptyWhitelistHold);
         if (settingsEditing() && reason.contains("设置")) {
             // 编辑中不重启打断输入, 失焦/切页时补上。
             restartQueued = true;
@@ -4604,6 +5028,7 @@ public class MainActivity extends Activity {
     }
 
     private void cancelAutoRestart() {
+        statusHandler.removeCallbacks(emptyWhitelistHold);
         statusHandler.removeCallbacks(autoRestartRunnable);
         manualUdpSwitchPending = false;
         restartInProgress = false;
@@ -4985,6 +5410,11 @@ i.putExtra("integrated", tsu);
             else readBackupLocal(data.getData());
             return;
         }
+        if (requestCode == 22 && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            writeLogLocal(data.getData());
+            return;
+        }
         if (requestCode == 2) {
             boolean restart = pendingVpnRestart;
             pendingVpnRestart = false;
@@ -5347,6 +5777,21 @@ i.putExtra("integrated", tsu);
         boolean singlePath = singlePathTransport(node);
         String topLines = advLines(node, "");
         String pasteTop = advTomlTop(node);
+        // look 有效时不写 tcp-sni (核心校验两者冲突直接拒启):
+        // 表单/粘贴/自动 SNI 全剥, 旧存量节点不重新保存也生效。
+        String effLook = nodeLook(node).trim().toLowerCase(Locale.ROOT);
+        boolean lookOn = !effLook.isEmpty() && !"none".equals(effLook);
+        if (lookOn) {
+            topLines = stripTopKeyLine(topLines, "tcp-sni");
+            pasteTop = stripTopKeyLine(pasteTop, "tcp-sni");
+        }
+        // tun-mtu 钳死 1380 与 TunService establish 对齐 (简单
+        // 可靠: 不跟随配置, 防 netstack 与 TUN 接口 MTU 不一致
+        // 分片/黑洞); 表单/粘贴写了也剥掉统一写 1380。
+        if (integrated) {
+            topLines = stripTopKeyLine(topLines, "tun-mtu");
+            pasteTop = stripTopKeyLine(pasteTop, "tun-mtu");
+        }
         if (singlePath) {
             topLines = stripTopKeyLine(topLines, "paths");
             pasteTop = stripTopKeyLine(pasteTop, "paths");
@@ -5358,9 +5803,7 @@ i.putExtra("integrated", tsu);
                 + (integrated && "tunnel".equals(effectiveRouteIpv6(node))
                         ? "," + nodeTunAddr6(node) + "/64" : "")
                 + "\"\n")
-                + (integrated && advVal(node, "tun-mtu").isEmpty()
-                        && !advTomlHasKey(node, "tun-mtu")
-                        ? "tun-mtu = 1380\n" : "")
+                + (integrated ? "tun-mtu = 1380\n" : "")
                 // 粘贴优先: 粘贴里写了 transport 就用粘贴的 (advTomlTop
                 // 拼入), 表单行不重复写; 没写才用节点表单。
                 + (advTomlHasKey(node, "transport") ? ""
@@ -5380,7 +5823,7 @@ i.putExtra("integrated", tsu);
                 + (advVal(node, "tcp-insecure").isEmpty()
                         && !advTomlHasKey(node, "tcp-insecure")
                         ? "tcp-insecure = true\n" : "")
-                + (advVal(node, "tcp-sni").isEmpty()
+                + (!lookOn && advVal(node, "tcp-sni").isEmpty()
                         && !advTomlHasKey(node, "tcp-sni")
                         ? sniLine(server) : "")
                 + pasteTop
@@ -6251,25 +6694,108 @@ i.putExtra("integrated", tsu);
         validateAdvToml(toml, null);
     }
 
+    // 核心 knownKeys 镜像 (yamabiko main.go): 未知键保存时就拦,
+    // 不等核心启动才拒。socks-keys.<设备>/lanes.<车道> 前缀放行
+    // (整段会被剥离, 见下提示)。
+    private static final java.util.Set<String> ADV_KNOWN_KEYS =
+            new HashSet<>(java.util.Arrays.asList(
+            "password", "server", "tun-addr", "tun", "tun-mtu", "mtu",
+            "window", "policy", "calibrate", "pmtu", "keepalive",
+            "report", "hop", "autotune", "verbose", "metrics",
+            "max-rate", "exits", "active", "control", "control-token",
+            "nodes", "fec.enabled", "fec.gen", "fec.min", "fec.target",
+            "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
+            "obfs.prefix", "look", "look-name", "route.china-direct",
+            "route.domestic", "route.direct", "route.rules",
+            "route.refresh", "route.ipv6", "route.split", "dns",
+            "apps.enabled", "apps.smart-dns", "apps.direct",
+            "apps.smart", "apps.proxy", "transport", "tcp-sni",
+            "tcp-insecure", "socks-listen", "reorder", "paths",
+            "subscription.url", "subscription.updated",
+            "subscription.nodes", "names.enabled", "names.auto",
+            "names.domestic", "names.probe", "names.subnet",
+            "names.remember", "names.serve-stale", "streams.tcp",
+            "streams.udp", "socks.allow", "socks.no-key",
+            "gateway.enabled", "gateway.lan", "android.mode",
+            "android.rules", "android.smart-domains",
+            "android.direct-domains"));
+
     private static void validateAdvToml(String toml, JSONObject adv)
             throws Exception {
+        // 被剥离段落/身份键给提示 (不报错, 整份官方配置可粘):
+        // 扫原文, normalize 后已看不见。
+        {
+            java.util.Set<String> stripped = new java.util.TreeSet<>();
+            String sec0 = "";
+            for (String raw : toml.split("\n")) {
+                String line = raw.trim();
+                String sn = tomlSectionName(line);
+                if (sn != null) {
+                    sec0 = sn;
+                    if (isAdvAppSection(sn)
+                            || sn.startsWith("socks-keys.")
+                            || sn.startsWith("lanes."))
+                        stripped.add("[" + sn + "] 段");
+                    continue;
+                }
+                int eq0 = line.indexOf('=');
+                if (eq0 > 0 && isAdvIdentityKey(sec0,
+                        line.substring(0, eq0).trim()))
+                    stripped.add(line.substring(0, eq0).trim() + " 键");
+            }
+            if (!stripped.isEmpty())
+                LogBus.add("高级 TOML 已自动去掉 (以节点/App 为准): "
+                        + String.join(", ", stripped));
+        }
         String section = "";
-        int depth = 0;
+        String lookVal = "", tcpSniVal = "";
         for (String raw : normalizeAdvToml(toml, false).split("\n")) {
             String line = raw.trim();
-            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
             if (line.isEmpty() || line.startsWith("#")) continue;
             String secName = tomlSectionName(line);
-            if (secName != null) { section = secName; continue; }
+            if (secName != null) {
+                if (secName.contains(".")
+                        && !secName.startsWith("socks-keys.")
+                        && !secName.startsWith("lanes."))
+                    throw new Exception("高级 TOML 不支持嵌套段 ["
+                            + secName + "], 请写单层段");
+                section = secName;
+                continue;
+            }
             int eq = line.indexOf('=');
             if (eq < 0)
                 throw new Exception("高级 TOML 行格式不对: " + line);
             String key = line.substring(0, eq).trim();
+            if (key.contains("."))
+                throw new Exception("高级 TOML 不支持点号键 " + key
+                        + ", 请写成段: [" + key.substring(0,
+                                key.indexOf('.')) + "] 下写 "
+                        + key.substring(key.indexOf('.') + 1));
             String full = section.isEmpty() ? key : section + "." + key;
             String v = line.substring(eq + 1).trim();
-            depth = Math.max(0, tomlBracketDelta(v));
             int hash = v.indexOf(" #");
             if (hash >= 0) v = v.substring(0, hash).trim();
+            if (!ADV_KNOWN_KEYS.contains(full)
+                    && !full.startsWith("socks-keys.")
+                    && !full.startsWith("lanes."))
+                throw new Exception("高级 TOML 未知键: " + full
+                        + " (核心不认, 已拒绝保存)");
+            if (v.startsWith("'"))
+                throw new Exception("高级 TOML " + full
+                        + " 不支持单引号字符串, 请用双引号");
+            if (v.startsWith("\"")
+                    && (v.length() < 2 || !v.endsWith("\"")
+                            || v.endsWith("\\\"")))
+                throw new Exception("高级 TOML " + full
+                        + " 字符串双引号未闭合: " + v);
+            if (v.startsWith("{"))
+                throw new Exception("高级 TOML " + full
+                        + " 不支持内联表 {..}, 请展开成段写法");
+            if (v.startsWith("[") && tomlBracketDelta(v) > 0)
+                throw new Exception("高级 TOML " + full
+                        + " 不支持多行数组, 请写在一行内");
+            if (full.equals("look")) lookVal = v;
+            if (full.equals("tcp-sni")) tcpSniVal = v;
             if (full.matches("(fec|cc|obfs)\\.enabled"
                     + "|streams\\.(tcp|udp)")
                     && !v.equals("true") && !v.equals("false"))
@@ -6280,8 +6806,6 @@ i.putExtra("integrated", tsu);
                 if (tv.length() >= 2 && tv.startsWith("\"")
                         && tv.endsWith("\""))
                     tv = tv.substring(1, tv.length() - 1);
-                // faketcp/faketcp-auto 已由 normalizeAdvToml 转
-                // tcp/auto (安卓要 root 用不了), 这里只认三值。
                 if (!tv.equals("udp") && !tv.equals("tcp")
                         && !tv.equals("auto"))
                     throw new Exception("高级 TOML transport 不合法: "
@@ -6289,6 +6813,11 @@ i.putExtra("integrated", tsu);
                             + " faketcp-auto 自动转 auto)");
             }
         }
+        String lv = lookVal.replace("\"", "").trim();
+        if (!lv.isEmpty() && !"none".equals(lv)
+                && !tcpSniVal.replace("\"", "").trim().isEmpty())
+            throw new Exception("高级 TOML look 开时不能同时写 tcp-sni"
+                    + " (伪装域名填 look-name)");
     }
 
     // TOML 粘贴拆两半: 首个段头前的顶层键插到配置顶层区, 段部分
@@ -8471,10 +9000,23 @@ i.putExtra("integrated", tsu);
         }, "app-update-check").start();
     }
 
+    // 发版说明标记: body 含 [必须升级服务端] (或「必须升级服务端」
+    // 字样) 时, 更新提示醒目警告须同步升服务端。普通版本不带标记。
+    private static boolean needsServerUpgrade(String body) {
+        return body != null && body.contains("必须升级服务端");
+    }
+
     private void showAppUpdateDialog(AppRelease r) {
         String notes = r.body == null ? "" : r.body.trim();
+        boolean serverUpgrade = needsServerUpgrade(notes);
+        notes = notes.replace("[必须升级服务端]", "").trim();
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
+                + (serverUpgrade
+                        ? "\n\n⚠️ 此版本必须同步升级服务端"
+                                + "（服务器跑 s.sh 一键更新到最新版），"
+                                + "否则连不上。"
+                        : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("TsuXray 有新版本")
@@ -9766,11 +10308,13 @@ i.putExtra("integrated", tsu);
             case "webdavUrl": case "webdavUser": case "xrayDlVersion":
                 return 's';
             case "nodeSel": case "ruleMode": case "appMode":
-            case "ipv6Mode": case "heartbeatMode": case "themeMode":
+            case "ipv6Mode": case "heartbeatMode": case "themeMode": case "memLimitMode":
             case "logLevel":
                 return 'i';
             case "tun": case "bootStart": case "smartDns":
-            case "residentWakeLock": case "dnsDirectDohMigrated":
+            case "residentWakeLock": case "memLimitNo64Migrated":
+            case "memLimitDefaultFreeMigrated":
+            case "dnsDirectDohMigrated":
             case "logLevelInfoMigrated": case "smartDnsOffMigrated":
                 return 'b';
             default:

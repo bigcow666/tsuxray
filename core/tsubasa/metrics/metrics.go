@@ -178,6 +178,7 @@ type snapshot struct {
 	Delivered uint64  `json:"delivered"`
 	Recovered uint64  `json:"recovered"`
 	// The stream connection's counters (see relay.Stats).
+	StreamSent    uint64  `json:"stream_sent"`
 	StreamLost    uint64  `json:"stream_lost"`
 	StreamRebuilt uint64  `json:"stream_rebuilt"`
 	StreamLossPct float64 `json:"stream_loss_pct"`
@@ -204,6 +205,7 @@ func jsonSnapshot(s relay.Stats, hs []link.HopStatus) snapshot {
 		RTTms: ms(s.LastRTT), MinRTTms: ms(s.MinRTT), BtlBwMbps: mbps(s.BtlBw),
 		LossPct: s.Loss * 100, LossKnown: s.LossKnown, WindowLo: s.Window.Lo, WindowHi: s.Window.Hi,
 		MaxWire: s.MaxWire, Delivered: s.Delivered, Recovered: s.Recovered,
+		StreamSent: s.StreamSent,
 		StreamLost: s.StreamLost, StreamRebuilt: s.StreamRebuilt,
 		StreamLossPct: s.StreamLoss * 100,
 		FecDelivered:  s.FecDelivered, FecRecovered: s.FecRecovered,
@@ -239,6 +241,7 @@ func prometheus(s relay.Stats, hs []link.HopStatus) string {
 	// counters
 	b.WriteString("# TYPE tsubasa_delivered_total counter\ntsubasa_delivered_total " + strconv.FormatUint(s.Delivered, 10) + "\n")
 	b.WriteString("# TYPE tsubasa_recovered_total counter\ntsubasa_recovered_total " + strconv.FormatUint(s.Recovered, 10) + "\n")
+	b.WriteString("# TYPE tsubasa_stream_sent_total counter\ntsubasa_stream_sent_total " + strconv.FormatUint(s.StreamSent, 10) + "\n")
 	b.WriteString("# TYPE tsubasa_stream_lost_total counter\ntsubasa_stream_lost_total " + strconv.FormatUint(s.StreamLost, 10) + "\n")
 	b.WriteString("# TYPE tsubasa_stream_rebuilt_total counter\ntsubasa_stream_rebuilt_total " + strconv.FormatUint(s.StreamRebuilt, 10) + "\n")
 	b.WriteString("# HELP tsubasa_dl_expected_total downlink application data packets accounted for (direct + recovered + missing)\n# TYPE tsubasa_dl_expected_total counter\ntsubasa_dl_expected_total " + strconv.FormatUint(s.DlExpected, 10) + "\n")

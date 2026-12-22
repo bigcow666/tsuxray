@@ -13,6 +13,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -181,6 +184,15 @@ public class CoreService extends Service {
     // stream 僵死终极保底整重启的最近一次时刻 (跨 TUN 子进程重建
     // 保留, 与核心侧冷却双保险防网络真断时循环重建)。
     private volatile long lastZombieRestartAt = 0;
+    // 内存看门狗: 每分钟查 PSS, 判定只盯 :tun 子进程 (核心
+    // Go 泄漏 GC 清不掉, 只能重启子进程释放), 主进程只打日志
+    // 不参与判定 (界面/图标缓存涨不该误杀核心)。子进程实测
+    // PSS 约 101-131MB (真独占约 31MB), 阈值 300MB 连续 3 次
+    // 才杀 TUN 子进程重建, 10 分钟冷却防循环重建, 只在真泄漏/
+    // 爆内存前触发, 不误杀大流量瞬时占用。
+    private volatile long lastMemRestartAt = 0;
+    private int memOverChecks = 0;
+    private volatile boolean memWatchdogRunning = false;
     private volatile long tunLastHeartbeat = 0;
     private int tunDeadChecks = 0;
     private int tunRebuildCount = 0;
@@ -238,6 +250,7 @@ public class CoreService extends Service {
                 .registerOnSharedPreferenceChangeListener(
                         wakeLockPrefsListener);
         startTunMonitor();
+        startMemWatchdog();
     }
 
     // 查系统记录的进程退出原因 (API 30+, 低版本跳过): :tun 子进程
@@ -412,6 +425,61 @@ public class CoreService extends Service {
                 && !stopRequested && desiredRunning()) {
             rebuildTunNow(a, "智能 DNS 解析失败, 关闭后重启连接");
         }
+    }
+
+
+    private void startMemWatchdog() {
+        if (memWatchdogRunning) return;
+        memWatchdogRunning = true;
+        Thread t = new Thread(() -> {
+            while (memWatchdogRunning) {
+                try { Thread.sleep(60_000); } catch (Exception e) { return; }
+                try { checkMemoryOnce(); } catch (Exception ignored) {}
+            }
+        }, "mem-watchdog");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void checkMemoryOnce() {
+        Stack a = active;
+        if (a == null || !a.integrated || !running || switchInProgress
+                || stopRequested || !desiredRunning()) {
+            memOverChecks = 0;
+            return;
+        }
+        int tp = tunPid;
+        if (tp <= 0) { memOverChecks = 0; return; }
+        ActivityManager am = (ActivityManager)
+                getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) return;
+        android.os.Debug.MemoryInfo[] infos =
+                am.getProcessMemoryInfo(new int[]{
+                        android.os.Process.myPid(), tp});
+        if (infos == null || infos.length < 2) return;
+        int mainKb = infos[0].getTotalPss();
+        int tunKb = infos[1].getTotalPss();
+        int tunMb = tunKb / 1024;
+        if (tunMb > 200) {
+            LogBus.add("内存看门狗: TUN子进程 " + tunMb
+                    + "MB (判定阈值 300MB, 只看子进程), 主进程 "
+                    + mainKb / 1024 + "MB (仅记录不判定)");
+        }
+        if (tunMb < 300) { memOverChecks = 0; return; }
+        memOverChecks++;
+        LogBus.add("内存看门狗: TUN子进程超 300MB 第 "
+                + memOverChecks + "/3 次");
+        if (memOverChecks < 3) return;
+        long now = System.currentTimeMillis();
+        if (now - lastMemRestartAt < 600_000) {
+            LogBus.add("内存看门狗冷却中, 跳过本次重建");
+            memOverChecks = 0;
+            return;
+        }
+        lastMemRestartAt = now;
+        memOverChecks = 0;
+        LogBus.add("内存看门狗: 连续超限, 杀 TUN 子进程重建核心释放内存");
+        rebuildTunNow(a, "内存超限重建核心");
     }
 
     // stream 数据面僵死终极保底 (核心日志 stream-zombie-restart:
@@ -2253,8 +2321,27 @@ public class CoreService extends Service {
     }
 
     // 杀 TUN 子进程清 hev native 状态, 等进程真没了再返回。
+    // 当前 VPN 网络集合 (杀 TUN 前快照, 等拆除只等这几个消失,
+    // 分身/别的 VPN 在场不误等满)。
+    private java.util.Set<Network> vpnNetworks() {
+        java.util.Set<Network> out = new java.util.HashSet<>();
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return out;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps != null && caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_VPN))
+                    out.add(n);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
     private void killTunProcess() {
         tunIntentionalKill = true;
+        java.util.Set<Network> vpnBefore = vpnNetworks();
         int pid = tunPid > 0 ? tunPid : readTunPidFile();
         long t0 = System.currentTimeMillis();
         if (pid > 0 && pidAlive(pid) && pidIsTun(pid)) {
@@ -2275,6 +2362,25 @@ public class CoreService extends Service {
             }
         } else {
             sendTunStop();
+        }
+        // 等旧 VPN 网络拆除再返回建新 TUN: 杀进程只等进程消失
+        // 约 100ms, netd 侧 uid 路由规则未拆完就建新 VPN 会
+        // EPERM 拒写 (连续两轮重建实测)。轮询最多 1 秒。
+        if (!vpnBefore.isEmpty()) {
+            long w0 = System.currentTimeMillis();
+            long deadline = w0 + 1000;
+            while (System.currentTimeMillis() < deadline) {
+                java.util.Set<Network> now = vpnNetworks();
+                now.retainAll(vpnBefore);
+                if (now.isEmpty()) break;
+                try { Thread.sleep(50); } catch (Exception ignored) {}
+            }
+            java.util.Set<Network> left = vpnNetworks();
+            left.retainAll(vpnBefore);
+            LogBus.add(left.isEmpty()
+                    ? "旧 VPN 网络已拆除 (等了 "
+                            + (System.currentTimeMillis() - w0) + "ms)"
+                    : "警告: 旧 VPN 网络 1 秒未拆除, 继续建新 TUN");
         }
         tunPid = 0;
         setTunState("stopped");

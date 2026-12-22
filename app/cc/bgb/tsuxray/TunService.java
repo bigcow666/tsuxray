@@ -1,8 +1,13 @@
 package cc.bgb.tsuxray;
 
+import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Process;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 
@@ -66,6 +71,224 @@ public class TunService extends VpnService {
 
     private void log(String line, long sessionToken) {
         event("log", line, sessionToken);
+    }
+
+    // ---------- 分身双 VPN 共存: :tun 进程绑物理网络 ----------
+    // 主系统与分身同时开 TsuXray 时, 分身底层网络变成主系统
+    // VPN, 分身 socket 的 protect 只能绕分身自己的 TUN, 绕不过
+    // 主系统那层, UDP 发包被系统拒 (operation not permitted,
+    // 上行丢包 65%); 关主系统只开分身正常。解法: 启动核心前
+    // 把 :tun 进程 bindProcessToNetwork 到物理网络 (非 VPN),
+    // 核心新建 socket 直接走物理网, 绕开两个 VPN; builder 同
+    // 时 setUnderlyingNetworks 声明底层是物理网, 不让系统把
+    // 主系统 VPN 当本 VPN 的底层。找不到物理网络时不绑、保持
+    // 原 protect 路径, 日志明示。网络切换靠回调重绑: 已建
+    // socket 不受影响 (绑进程只作用于新建 socket), 核心重连/
+    // hop 新建的 socket 走新物理网, 不比现状差。
+    private volatile Network boundPhysicalNetwork = null;
+    private volatile ConnectivityManager.NetworkCallback physicalCallback = null;
+    private volatile long physicalBoundAtMs = 0;
+    private volatile long protectFailCount = 0;
+    private volatile long lastProtectFailLogMs = 0;
+
+    private ConnectivityManager connectivityManager() {
+        try {
+            return (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // 物理网络挑选与测速 underlyingNetwork 同口径 (归档 67):
+    // 非 VPN + INTERNET, WiFi/有线优先于蜂窝; 已验证权重最高,
+    // 免得无网 WiFi 抢过已验证蜂窝把核心绑到死路上。
+    private Network bestPhysicalNetwork(ConnectivityManager cm) {
+        if (cm == null) return null;
+        try {
+            Network best = null;
+            int bestScore = -1;
+            for (Network net : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null) continue;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    continue;
+                }
+                if (!caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                int score = 0;
+                if (caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    score += 10;
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(
+                                NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    score += 4;
+                } else if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    score += 2;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = net;
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String describeNetwork(ConnectivityManager cm, Network net) {
+        if (net == null) return "无";
+        String kind = "其他";
+        boolean validated = false;
+        try {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    kind = "WiFi";
+                } else if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    kind = "有线";
+                } else if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    kind = "蜂窝";
+                } else if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_VPN)) {
+                    kind = "VPN";
+                }
+                validated = caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            }
+        } catch (Exception ignored) {}
+        return kind + " " + net + (validated ? " 已验证" : " 未验证");
+    }
+
+    // 绑/重绑物理网络。initial=true 是启动时首次绑定 (找不到也
+    // 打日志); 回调触发时只在绑定对象变化时打, 防刷屏。日志带
+    // 距上次绑定的秒数, 能看出 EPERM 是否只出现在启动/切换窗
+    // 口 (用户换节点重连即恢复, 瞬时问题与持续问题要分清)。
+    private synchronized void bindPhysicalNetwork(long sessionToken,
+                                                  boolean initial) {
+        ConnectivityManager cm = connectivityManager();
+        Network best = bestPhysicalNetwork(cm);
+        if (best != null && best.equals(boundPhysicalNetwork)) return;
+        long now = System.currentTimeMillis();
+        long sinceBindSec = physicalBoundAtMs == 0 ? -1
+                : (now - physicalBoundAtMs) / 1000;
+        if (best == null) {
+            if (boundPhysicalNetwork != null) {
+                try { cm.bindProcessToNetwork(null); }
+                catch (Exception ignored) {}
+                log("物理网络绑定: 原绑定的 "
+                        + describeNetwork(cm, boundPhysicalNetwork)
+                        + " 已消失且无其他物理网络, 解除绑定回退"
+                        + " protect 路径 (距上次绑定 " + sinceBindSec
+                        + " 秒)", sessionToken);
+                boundPhysicalNetwork = null;
+                physicalBoundAtMs = now;
+            } else if (initial) {
+                log("物理网络绑定: 找不到物理网络 (只有 VPN 可见?),"
+                        + " 不绑, 保持 protect 路径", sessionToken);
+            }
+            return;
+        }
+        boolean ok = false;
+        try { ok = cm.bindProcessToNetwork(best); }
+        catch (Exception ignored) {}
+        if (ok) {
+            boundPhysicalNetwork = best;
+            physicalBoundAtMs = now;
+            // 底层网络声明同步更新, 系统不再拿别的 VPN 当底层。
+            try { setUnderlyingNetworks(new Network[]{best}); }
+            catch (Exception ignored) {}
+            log("物理网络绑定: :tun 进程已绑 "
+                    + describeNetwork(cm, best)
+                    + (initial ? " (启动绑定)"
+                            : " (网络切换重绑, 距上次绑定 "
+                                    + sinceBindSec + " 秒)"),
+                    sessionToken);
+        } else {
+            log("物理网络绑定: 绑 " + describeNetwork(cm, best)
+                    + " 失败, 保持 protect 路径", sessionToken);
+        }
+    }
+
+    private void registerPhysicalCallback(final long sessionToken) {
+        if (physicalCallback != null) return;
+        ConnectivityManager cm = connectivityManager();
+        if (cm == null) return;
+        try {
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(
+                            NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            ConnectivityManager.NetworkCallback cb =
+                    new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network network) {
+                            bindPhysicalNetwork(token, false);
+                        }
+                        @Override
+                        public void onLost(Network network) {
+                            bindPhysicalNetwork(token, false);
+                        }
+                        @Override
+                        public void onCapabilitiesChanged(
+                                Network network,
+                                NetworkCapabilities caps) {
+                            bindPhysicalNetwork(token, false);
+                        }
+                    };
+            cm.registerNetworkCallback(req, cb);
+            physicalCallback = cb;
+        } catch (Exception e) {
+            log("物理网络绑定: 注册网络回调失败 (" + e
+                    + "), 网络切换时不会自动重绑", sessionToken);
+        }
+    }
+
+    private synchronized void unbindPhysicalNetwork() {
+        ConnectivityManager cm = connectivityManager();
+        if (cm != null && physicalCallback != null) {
+            try { cm.unregisterNetworkCallback(physicalCallback); }
+            catch (Exception ignored) {}
+        }
+        physicalCallback = null;
+        if (cm != null && boundPhysicalNetwork != null) {
+            try { cm.bindProcessToNetwork(null); }
+            catch (Exception ignored) {}
+        }
+        boundPhysicalNetwork = null;
+        physicalBoundAtMs = 0;
+    }
+
+    // protect 包装: 失败限频打日志并计数, 带距绑定秒数区分
+    // 启动/切换窗口的瞬时失败与持续失败。返回值原样给核心,
+    // 核心据此决定 socket 用不用, 行为不变。
+    private boolean protectWithLog(int fd, long sessionToken) {
+        boolean ok = protect(fd);
+        if (!ok) {
+            long count = ++protectFailCount;
+            long now = System.currentTimeMillis();
+            if (count == 1 || now - lastProtectFailLogMs > 60000) {
+                lastProtectFailLogMs = now;
+                long sinceBindSec = physicalBoundAtMs == 0 ? -1
+                        : (now - physicalBoundAtMs) / 1000;
+                log("protect 失败: 累计 " + count + " 次, 当前绑定 "
+                        + (boundPhysicalNetwork == null ? "无"
+                                : boundPhysicalNetwork.toString())
+                        + ", 距上次绑定 " + sinceBindSec + " 秒",
+                        sessionToken);
+            }
+        }
+        return ok;
     }
 
     // 心跳: 主进程靠它判活。安卓 SELinux/hidepid 下主进程看不到
@@ -205,6 +428,24 @@ public class TunService extends VpnService {
         Builder builder = new Builder();
         builder.setSession("TsuXray");
         builder.setMtu(mtu);
+        // 声明底层是物理网络: 分身双 VPN 时不声明, 系统会把
+        // 主系统 VPN 当本 VPN 的底层, 核心发包被那层拒
+        // (EPERM)。找不到物理网络就不声明, 保持系统默认。
+        {
+            ConnectivityManager cm = connectivityManager();
+            Network physical = bestPhysicalNetwork(cm);
+            if (physical != null) {
+                try {
+                    builder.setUnderlyingNetworks(
+                            new Network[]{physical});
+                    log("VPN 底层网络: " + describeNetwork(cm, physical),
+                            sessionToken);
+                } catch (Exception ignored) {}
+            } else {
+                log("VPN 底层网络: 找不到物理网络, 保持系统默认",
+                        sessionToken);
+            }
+        }
         // 对齐 v2rayNG: VPN 网络标 unmetered。不标时系统按底层网络
         // 计费状态上报, TG 等按计费/移动网络分类禁自动下载/自动播
         // 小视频 (手动点播正常, 表现为不慢但不自动播)。
@@ -319,6 +560,12 @@ public class TunService extends VpnService {
             try (FileOutputStream out = new FileOutputStream(f)) {
                 out.write(cfg.getBytes(StandardCharsets.UTF_8));
             }
+            // hev 只连本机 127.0.0.1 的 Xray 入站, 绑物理网络
+            // 不影响回环; 普通节点真正的出站 socket 在 Xray
+            // 子进程, 不在本进程绑定覆盖内 (分身双开普通节点
+            // 仍可能 EPERM, 本次只修集成核心路径)。
+            registerPhysicalCallback(sessionToken);
+            bindPhysicalNetwork(sessionToken, true);
             boolean ok = TProxyService.TProxyStartService(f.getAbsolutePath(), tunFd.getFd());
             running = ok;
             log(ok ? "TUN 已启动, 规则分流生效 (局域网直连), 子进程 pid="
@@ -428,11 +675,41 @@ public class TunService extends VpnService {
                 log("集成核心启动中 (gomobile TUN 直喂, MTU 1380, 配置 "
                         + configFile + ", 子进程 pid=" + Process.myPid() + ")",
                         sessionToken);
+                // Go 堆软上限按设置档位(默认不限制): 设限时接近
+                // 上限会提前 GC, 防泄漏/缓冲无限涨到被系统杀;
+                // 须在 startTun 前调, 核心据此缩小 streams 发送
+                // 缓冲 (limit/32)。看门狗 600MB PSS 连续超限杀
+                // 子进程重建是第二道防线。
+                android.content.SharedPreferences cfgPrefs =
+                        getSharedPreferences("cfg", MODE_PRIVATE);
+                int memMode = cfgPrefs.getInt("memLimitMode", 0);
+                if (!cfgPrefs.getBoolean(
+                        "memLimitDefaultFreeMigrated", false)) {
+                    // 默认改为不限制; 旧迁移残留的 128 无法与
+                    // 手动选择区分, 新标记首次出现时统一清零。
+                    // 开机自启先于设置页时也须在此完成, 避免
+                    // 本次连接仍按残留上限启动。
+                    memMode = 0;
+                    cfgPrefs.edit()
+                            .putBoolean("memLimitNo64Migrated", true)
+                            .putBoolean("memLimitDefaultFreeMigrated", true)
+                            .putInt("memLimitMode", memMode).apply();
+                }
+                long memMb = new long[]{0, 128, 256}[
+                        Math.min(2, Math.max(0, memMode))];
+                try { Mobile.setMemoryLimit(memMb); } catch (Throwable ignored) {}
+                log("核心内存上限: " + (memMb == 0 ? "不限制" : memMb + "MB"),
+                        sessionToken);
+                // 核心建 socket 前先把本进程绑物理网络 (分身双
+                // VPN 共存, 见 bindPhysicalNetwork 注释); protect
+                // 保留作第二道, 失败计数打日志。
+                registerPhysicalCallback(sessionToken);
+                bindPhysicalNetwork(sessionToken, true);
                 Mobile.startTun(config, tunFd.getFd(), new Protector() {
                     @Override
                     public boolean protect(long fd) {
                         // 隧道 socket 必须绕过 VPN 接口, 否则自环。
-                        return TunService.this.protect((int) fd);
+                        return protectWithLog((int) fd, sessionToken);
                     }
                 });
                 if (gen != integratedGen || integratedStopping) {
@@ -566,6 +843,9 @@ public class TunService extends VpnService {
             try { tunFd.close(); } catch (Exception ignored) {}
             tunFd = null;
         }
+        // 解除物理网络绑定与回调: 停 TUN 后本进程 socket 回到
+        // 系统默认路由, 残留绑定会把下次启动前的流量钉在旧网。
+        unbindPhysicalNetwork();
         if (wasActive) {
             log(integratedMode
                     ? "TUN 已停止确认 (集成核心已停, fd 已关闭)"

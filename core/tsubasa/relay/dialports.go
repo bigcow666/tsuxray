@@ -71,3 +71,16 @@ func (c *Client) dialOn(server *net.UDPAddr, port uint16) {
 		p.port = port
 	}
 }
+
+// ServerPorts is the ports the server of the current session said it has,
+// as it gave them (learnPorts). It is nil until that server has said so --
+// before the first handshake, or when it has the one port the client was
+// given, which learnPorts keeps no plan for.
+func (c *Client) ServerPorts() []uint16 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p := c.dial[c.sessionOf]; p != nil {
+		return slices.Clone(p.ports)
+	}
+	return nil
+}
