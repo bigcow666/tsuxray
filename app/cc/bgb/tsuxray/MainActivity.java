@@ -481,6 +481,21 @@ public class MainActivity extends Activity {
                 .putInt("memLimitMode", 0).apply();
     }
 
+    // FEC target 默认改为 0.001 (官方默认/均衡)。存量正好
+    // 0.0005 多为旧默认落盘, 一次性迁到 0.001; 标记置位后
+    // 不再动, 用户之后手动改回 0.0005 也不会被改走。
+    // 其他值不动。须在建设置页输入框前执行。
+    private void migrateFecTargetDefault() {
+        if (prefs.getBoolean("fecTargetMigrated001", false)) return;
+        SharedPreferences.Editor e = prefs.edit()
+                .putBoolean("fecTargetMigrated001", true);
+        if ("0.0005".equals(prefs.getString("fecTarget", null))) {
+            e.putString("fecTarget", "0.001");
+            LogBus.add("FEC target 已改为默认 0.001 (设置里可改回 0.0005)");
+        }
+        e.apply();
+    }
+
     // 界面整体缩放系数: 设计宽 400dp 基准, 按实际屏宽等比
     // (边框圆角/描边/按钮/导航/字号一起缩放), 钳 0.88~1.12
     // 防极端屏宽压扁或撑爆; 系统字体缩放 fontScale 仍叠加生效。
@@ -508,6 +523,7 @@ public class MainActivity extends Activity {
         migrateDnsDirectDefault();
         migrateSmartDnsDefaultOff();
         migrateMemLimitModes();
+        migrateFecTargetDefault();
         applyThemeColors();
         migrateLegacyCore();
         // 下载核心能力门控 (更新 App 后旧选择自动失效也靠这里):
@@ -1247,9 +1263,9 @@ public class MainActivity extends Activity {
         memSpinner = spinner(MEM_LIMIT_MODES,
                 prefs.getInt("memLimitMode", 0));
         coreCard.addView(memSpinner);
-        coreCard.addView(label("FEC 残余丢包目标 (默认 0.0005 强力, "
-                + "0.001 均衡, 0.0001 极致; 越小补越多、越费流量)"));
-        fecTargetInput = input(prefs.getString("fecTarget", "0.0005"), "0.0005");
+        coreCard.addView(label("FEC 残余丢包目标 (默认 0.001 均衡, "
+                + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量)"));
+        fecTargetInput = input(prefs.getString("fecTarget", "0.001"), "0.001");
         fecTargetInput.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         coreCard.addView(fecTargetInput);
@@ -4739,10 +4755,10 @@ public class MainActivity extends Activity {
                 && prefs.getBoolean("runtimeIntegrated", false);
     }
 
-    // FEC target: 用户可改数值, 默认 0.0005 (强力); 0.001 均衡,
+    // FEC target: 用户可改数值, 默认 0.001 (均衡/官方默认); 0.0005 强力,
     // 0.0001 极致。非法/越界回退默认, 规范化去尾零。
     private String fecTargetText() {
-        return normalizeFecTarget(prefs.getString("fecTarget", "0.0005"));
+        return normalizeFecTarget(prefs.getString("fecTarget", "0.001"));
     }
 
     private static String normalizeFecTarget(String s) {
@@ -4751,11 +4767,11 @@ public class MainActivity extends Activity {
                     s == null ? "" : s.trim());
             if (v.signum() <= 0
                     || v.compareTo(new java.math.BigDecimal("0.1")) > 0) {
-                return "0.0005";
+                return "0.001";
             }
             return v.stripTrailingZeros().toPlainString();
         } catch (Exception e) {
-            return "0.0005";
+            return "0.001";
         }
     }
 
@@ -10316,6 +10332,7 @@ i.putExtra("integrated", tsu);
             case "memLimitDefaultFreeMigrated":
             case "dnsDirectDohMigrated":
             case "logLevelInfoMigrated": case "smartDnsOffMigrated":
+            case "fecTargetMigrated001":
                 return 'b';
             default:
                 return 0;
