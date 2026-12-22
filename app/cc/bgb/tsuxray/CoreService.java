@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -184,6 +185,15 @@ public class CoreService extends Service {
     // stream 僵死终极保底整重启的最近一次时刻 (跨 TUN 子进程重建
     // 保留, 与核心侧冷却双保险防网络真断时循环重建)。
     private volatile long lastZombieRestartAt = 0;
+    // 无网挂起 (2026-12-22 TG 断联复盘): 物理网络真消失/未验证
+    // 时核心失败注定, 计入 8 次放弃上限会把自愈烧完, 网络回来
+    // 也不会自己连。无网失败不计数、挂起等主进程网络回调,
+    // 已验证网络恢复立即重建; 僵死整重启同样先查物理网络,
+    // 无网不拆 TUN 空转, 挂起待恢复后执行。
+    private volatile boolean noNetworkSuspended = false;
+    private volatile boolean zombieDeferredNoNetwork = false;
+    private volatile long lastSuspendRetryAt = 0;
+    private ConnectivityManager.NetworkCallback mainNetCallback = null;
     // 内存看门狗: 每分钟查 PSS, 判定只盯 :tun 子进程 (核心
     // Go 泄漏 GC 清不掉, 只能重启子进程释放), 主进程只打日志
     // 不参与判定 (界面/图标缓存涨不该误杀核心)。子进程实测
@@ -251,6 +261,150 @@ public class CoreService extends Service {
                         wakeLockPrefsListener);
         startTunMonitor();
         startMemWatchdog();
+        registerMainNetworkCallback();
+    }
+
+    // 主进程物理网络判读: 非 VPN + INTERNET + 已验证才算有网
+    // (与 TunService 绑定评分同口径, 未验证 WiFi 是死路)。
+    // 查不到 ConnectivityManager 时放行旧行为, 不误挂起。
+    private boolean hasValidatedPhysicalNetwork() {
+        return hasPhysicalNetwork(true);
+    }
+
+    private boolean hasPhysicalInternetNetwork() {
+        return hasPhysicalNetwork(false);
+    }
+
+    private boolean hasPhysicalNetwork(boolean requireValidated) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            for (Network net : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (isPhysicalCaps(caps, requireValidated)) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private static boolean isPhysicalCaps(NetworkCapabilities caps,
+                                          boolean requireValidated) {
+        if (caps == null) return false;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (!caps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return false;
+        }
+        return !requireValidated || caps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    // 进入无网挂起: 不计数、不退避空转, 等网络回调/监视轮询
+    // 发现已验证网络后立即重建。只在状态翻转时打日志/改通知。
+    private void suspendForNoNetwork(String what) {
+        if (!noNetworkSuspended) {
+            // 重试计时从挂起时刻起算, 不让监视轮询立刻空转重建。
+            lastSuspendRetryAt = System.currentTimeMillis();
+            LogBus.add(what + ": 无已验证物理网络, 挂起自愈不计失败"
+                    + "次数, 网络恢复后自动重连");
+            updateNotificationText("TsuXray 等待网络",
+                    "物理网络未恢复, 恢复后自动重连");
+        }
+        noNetworkSuspended = true;
+        running = true;
+    }
+
+    // 主进程网络恢复回调: 以前恢复全靠退避计时撞运气 (最长
+    // 等 80 秒, 放弃后永不恢复)。回调只在挂起/僵死待执行时
+    // 动作, caps 高频更新只读传入 caps 不扫描, 不添发热负担。
+    private void registerMainNetworkCallback() {
+        if (mainNetCallback != null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(
+                            NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            ConnectivityManager.NetworkCallback cb =
+                    new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network network) {
+                            if (!noNetworkSuspended
+                                    && !zombieDeferredNoNetwork) return;
+                            // 新物理网络出现本身就是恢复信号:
+                            // 已验证立即重建, 未验证也给一次
+                            // 尝试 (验证服务被挡时隧道可能已通,
+                            // 失败会重新挂起且不计数), 30 秒
+                            // 节流防网络抖动反复拆 TUN。
+                            boolean validated = false;
+                            try {
+                                ConnectivityManager cm =
+                                        (ConnectivityManager)
+                                        getSystemService(Context
+                                                .CONNECTIVITY_SERVICE);
+                                validated = cm != null && isPhysicalCaps(
+                                        cm.getNetworkCapabilities(network),
+                                        true);
+                            } catch (Exception ignored) {}
+                            if (!validated && System.currentTimeMillis()
+                                    - lastSuspendRetryAt < 30_000) return;
+                            onNetworkRecovered("新物理网络出现");
+                        }
+                        @Override
+                        public void onCapabilitiesChanged(
+                                Network network,
+                                NetworkCapabilities caps) {
+                            if (!noNetworkSuspended
+                                    && !zombieDeferredNoNetwork) return;
+                            if (isPhysicalCaps(caps, true)) {
+                                onNetworkRecovered("物理网络已验证");
+                            }
+                        }
+                    };
+            cm.registerNetworkCallback(req, cb);
+            mainNetCallback = cb;
+        } catch (Exception e) {
+            LogBus.add("主进程网络回调注册失败 (" + e
+                    + "), 无网恢复靠监视轮询");
+        }
+    }
+
+    // 网络恢复: 清挂起与失败计数 (失败是无网造成的, 不是节点
+    // 问题), 僵死待执行的先执行僵死整重启, 核心已死/未就绪
+    // 的立即重建, 已自愈的只清状态不打扰。
+    private void onNetworkRecovered(String why) {
+        boolean zombie = zombieDeferredNoNetwork;
+        if (!noNetworkSuspended && !zombie) return;
+        noNetworkSuspended = false;
+        zombieDeferredNoNetwork = false;
+        lastSuspendRetryAt = System.currentTimeMillis();
+        Stack a = active;
+        if (a == null || stopRequested || switchInProgress
+                || !desiredRunning()) return;
+        a.coreFailures = 0;
+        LogBus.add("物理网络恢复 (" + why + "), 立即重建连接");
+        if (zombie) {
+            // 恢复信号已到 (含未验证尝试): 强制执行, 不再
+            // 被无网检查挡回去空转挂起。
+            onStreamZombieRestart(true);
+            return;
+        }
+        if (a.integrated) {
+            if (!a.ready || !"started".equals(tunState)) {
+                rebuildTunNow(a, "网络恢复重建");
+            }
+        } else if (!a.ready) {
+            startStack(a, false);
+        }
     }
 
     // 查系统记录的进程退出原因 (API 30+, 低版本跳过): :tun 子进程
@@ -489,9 +643,20 @@ public class CoreService extends Service {
     // 一层), 网络/服务端真不可达时不循环重建, 冷却后下次探活/
     // 看门狗再请求。切换中/已停/非期望运行一律不复活。
     private void onStreamZombieRestart() {
+        onStreamZombieRestart(false);
+    }
+
+    private void onStreamZombieRestart(boolean forceNoNetwork) {
         Stack a = active;
         if (a == null || !a.integrated || !running || switchInProgress
                 || stopRequested || !desiredRunning()) return;
+        if (!forceNoNetwork && !hasValidatedPhysicalNetwork()) {
+            // 无网整重启注定失败, 纯耗电拆 TUN: 挂起待网络
+            // 回调恢复后执行, 不占整重启冷却。
+            zombieDeferredNoNetwork = true;
+            suspendForNoNetwork("stream 僵死整重启");
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastZombieRestartAt < 120_000) {
             LogBus.add("stream 僵死整重启冷却中, 跳过本次重建 ("
@@ -661,6 +826,8 @@ public class CoreService extends Service {
         LogBus.add("VPN 权限被撤销, 停止核心, 状态改为未连接");
         stopEpoch++;
         stopRequested = true;
+        noNetworkSuspended = false;
+        zombieDeferredNoNetwork = false;
         pendingRestart = null;
         setDesiredRunning(false);
         tunnelTransport = "";
@@ -689,6 +856,39 @@ public class CoreService extends Service {
             while (monitorRunning) {
                 try { Thread.sleep(monitorMs()); } catch (Exception ignored) {}
                 Stack a = active;
+                // 无网挂起的兜底恢复: 回调漏报时轮询发现已验证
+                // 网络立即重建; 长时间只有未验证网络时每 5 分钟
+                // 给一次尝试 (验证被挡但隧道可通的网络不至
+                // 永久挂起, 失败重新挂起不计数)。只在挂起态
+                // 扫描, 正常运行零开销。
+                if (noNetworkSuspended && a != null && !stopRequested
+                        && !switchInProgress && desiredRunning()) {
+                    if (hasValidatedPhysicalNetwork()) {
+                        onNetworkRecovered("监视轮询");
+                    } else if ((System.currentTimeMillis()
+                                    - lastSuspendRetryAt > 300_000
+                            && hasPhysicalInternetNetwork())
+                            || System.currentTimeMillis()
+                                    - lastSuspendRetryAt > 3_600_000) {
+                        // 未验证网络 5 分钟尝试一次, 1 小时兜底:
+                        // caps 判读再怪 (无 INTERNET 标记等) 也
+                        // 不永久挂起; 无网期间不拆 TUN 空转。
+                        lastSuspendRetryAt = System.currentTimeMillis();
+                        noNetworkSuspended = false;
+                        LogBus.add("物理网络未验证已久, 尝试重建一次"
+                                + " (失败重新挂起不计数)");
+                        a.coreFailures = 0;
+                        if (zombieDeferredNoNetwork) {
+                            zombieDeferredNoNetwork = false;
+                            onStreamZombieRestart(true);
+                        } else if (a.integrated) {
+                            rebuildTunNow(a, "未验证网络尝试重建");
+                        } else if (!a.ready) {
+                            startStack(a, false);
+                        }
+                    }
+                    continue;
+                }
                 // 集成核心启动期间子进程死亡: 还没 started/ready,
                 // 下面的重建判活够不着。starting 超 30 秒且心跳已
                 // 过期判启动失败, 走集成退避重启, 不卡死在 starting。
@@ -746,6 +946,12 @@ public class CoreService extends Service {
                             || System.currentTimeMillis() - tunLastHeartbeat < heartbeatFreshMs()
                             || pidAlive(pid)) continue;
                 }
+                if (!hasValidatedPhysicalNetwork()) {
+                    // 无网重建 TUN 注定握手失败: 挂起等恢复,
+                    // 不计重建次数不拆 TUN 空转。
+                    suspendForNoNetwork("TUN 子进程重建");
+                    continue;
+                }
                 tunRebuildCount++;
                 tunLastRebuildAt = System.currentTimeMillis();
                 LogBus.add("TUN 子进程异常退出 (pid=" + pid
@@ -769,6 +975,8 @@ public class CoreService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopEpoch++;
             stopRequested = true;
+            noNetworkSuspended = false;
+            zombieDeferredNoNetwork = false;
             pendingRestart = null;
             setDesiredRunning(false);
             stopAll();
@@ -800,6 +1008,8 @@ public class CoreService extends Service {
                 switchThreadRunning = true;
             }
             stopRequested = false;
+            noNetworkSuspended = false;
+            zombieDeferredNoNetwork = false;
             switchInProgress = true;
             Thread t = new Thread(() -> switchLoop(intent), "core-switch");
             t.setDaemon(true);
@@ -826,6 +1036,8 @@ public class CoreService extends Service {
                     + ", TUN=" + spec.tunEnabled + ")");
         }
         stopRequested = false;
+        noNetworkSuspended = false;
+        zombieDeferredNoNetwork = false;
         active = spec;
         running = true;
         // 手动连接 (带 specSet) 重置窗口间隔; 开机/系统恢复走自动间隔。
@@ -1594,6 +1806,10 @@ public class CoreService extends Service {
         // 手动停止/撤销后迟到的失败回调不能再排重启复活连接。
         if (stopRequested || !desiredRunning()) return;
         if (s.integratedRestartScheduled) return;
+        if (!hasValidatedPhysicalNetwork()) {
+            suspendForNoNetwork("集成核心异常");
+            return;
+        }
         if (s.coreStableSinceUptime > 0
                 && SystemClock.uptimeMillis() - s.coreStableSinceUptime > 60000) {
             s.coreFailures = 0;
@@ -1621,6 +1837,13 @@ public class CoreService extends Service {
                     if (stopRequested || epoch != stopEpoch || s != active
                             || !desiredRunning() || switchInProgress) return;
                 }
+                if (!hasValidatedPhysicalNetwork()) {
+                    // 退避期间网络消失: 本次失败不计数, 挂起
+                    // 等恢复回调立即重建。
+                    s.coreFailures = Math.max(0, s.coreFailures - 1);
+                    suspendForNoNetwork("集成核心自动重启");
+                    return;
+                }
                 killTunProcess();
                 // 杀进程期间手动停止: 拉起 TUN 前再复查一次。
                 synchronized (CoreService.this) {
@@ -1645,6 +1868,10 @@ public class CoreService extends Service {
         if (stopRequested || !desiredRunning()) return;
         if (s.integrated) {
             scheduleIntegratedRestart(s);
+            return;
+        }
+        if (!hasValidatedPhysicalNetwork()) {
+            suspendForNoNetwork("隧道核心异常");
             return;
         }
         if (s.coreStableSinceUptime > 0
@@ -1672,6 +1899,11 @@ public class CoreService extends Service {
             }
             if (stopRequested || epoch != stopEpoch || s != active
                     || !desiredRunning() || switchInProgress) return;
+            if (!hasValidatedPhysicalNetwork()) {
+                s.coreFailures = Math.max(0, s.coreFailures - 1);
+                suspendForNoNetwork("隧道核心自动重启");
+                return;
+            }
             s.fallbackTried = false;
             startStack(s, false);
         }, "core-auto-restart");
@@ -2477,6 +2709,14 @@ public class CoreService extends Service {
         if (tunReceiver != null) {
             try { unregisterReceiver(tunReceiver); } catch (Exception ignored) {}
             tunReceiver = null;
+        }
+        if (mainNetCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager)
+                        getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(mainNetCallback);
+            } catch (Exception ignored) {}
+            mainNetCallback = null;
         }
         if (!stopRequested) {
             // 服务被系统回收: 核心进程随服务停, 期望状态保留供恢复。

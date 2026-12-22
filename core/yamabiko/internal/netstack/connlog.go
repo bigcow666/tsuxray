@@ -229,7 +229,15 @@ func classifyClose(network string, r spliceResult, engineStopped bool) (reason s
 	case isStreamReset(err):
 		return "stream重置", true // the stream layer aborted it (server dial failed / zombie session), not an app-side RST
 	case isReset(err):
-		return "对端重置", true
+		// Direction matters: a reset read on the app side is the
+		// application RSTing its own socket (its ping timeout on
+		// a half-dead connection), not the far end resetting —
+		// labelling both 对端重置 made the symptom read as the
+		// cause in the 2026-12-22 TG stall log.
+		if r.firstFromRemote {
+			return "对端重置", true
+		}
+		return "应用重置", true
 	default:
 		return side + "错误", true
 	}

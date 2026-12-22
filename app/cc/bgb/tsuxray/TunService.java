@@ -88,6 +88,9 @@ public class TunService extends VpnService {
     private volatile Network boundPhysicalNetwork = null;
     private volatile ConnectivityManager.NetworkCallback physicalCallback = null;
     private volatile long physicalBoundAtMs = 0;
+    // caps 回调触发重扫的节流时刻: 非绑蜂窝变好也要有机会接管
+    // (守卫盲区), 但 caps 高频更新不能每次全量扫描 (发热)。
+    private volatile long lastCapsRescanMs = 0;
     private volatile long protectFailCount = 0;
     private volatile long lastProtectFailLogMs = 0;
 
@@ -101,8 +104,10 @@ public class TunService extends VpnService {
     }
 
     // 物理网络挑选与测速 underlyingNetwork 同口径 (归档 67):
-    // 非 VPN + INTERNET, WiFi/有线优先于蜂窝; 已验证权重最高,
-    // 免得无网 WiFi 抢过已验证蜂窝把核心绑到死路上。
+    // 非 VPN + INTERNET + 已验证, WiFi/有线优先于蜂窝。已验证
+    // 是硬门槛不是权重: 只有未验证 WiFi 时宁可不绑走 protect,
+    // 也不把核心绑到无网 WiFi 的死路上 (2026-12-22 断联复盘);
+    // 验证恢复后回调重扫自动绑上。
     private Network bestPhysicalNetwork(ConnectivityManager cm) {
         if (cm == null) return null;
         try {
@@ -118,11 +123,11 @@ public class TunService extends VpnService {
                         NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     continue;
                 }
-                int score = 0;
-                if (caps.hasCapability(
+                if (!caps.hasCapability(
                         NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    score += 10;
+                    continue;
                 }
+                int score = 10;
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                         || caps.hasTransport(
                                 NetworkCapabilities.TRANSPORT_ETHERNET)) {
@@ -176,13 +181,27 @@ public class TunService extends VpnService {
                                                   boolean initial) {
         ConnectivityManager cm = connectivityManager();
         Network best = bestPhysicalNetwork(cm);
-        if (best != null && best.equals(boundPhysicalNetwork)) return;
+        if (best != null && best.equals(boundPhysicalNetwork)) {
+            // 补绑断言: 系统可能已清掉进程绑定/underlying 声明
+            // (网络抖动/系统回收), best 没变不等于绑定还在。
+            // 这里只由 onAvailable/onLost/节流重扫到达, caps
+            // 高频路径在守卫处已早退, 不会高频 binder IPC。
+            try { cm.bindProcessToNetwork(best); }
+            catch (Exception ignored) {}
+            try { setUnderlyingNetworks(new Network[]{best}); }
+            catch (Exception ignored) {}
+            return;
+        }
         long now = System.currentTimeMillis();
         long sinceBindSec = physicalBoundAtMs == 0 ? -1
                 : (now - physicalBoundAtMs) / 1000;
         if (best == null) {
             if (boundPhysicalNetwork != null) {
                 try { cm.bindProcessToNetwork(null); }
+                catch (Exception ignored) {}
+                // underlying 声明一并清掉: 不清系统仍把已消失
+                // 的 WiFi 当本 VPN 底层, 恢复判读全错位。
+                try { setUnderlyingNetworks(null); }
                 catch (Exception ignored) {}
                 log("物理网络绑定: 原绑定的 "
                         + describeNetwork(cm, boundPhysicalNetwork)
@@ -251,10 +270,16 @@ public class TunService extends VpnService {
                             // - 已绑网络仍 INTERNET+已验证: 最优
                             //   不变, return (变差丢验证时落到
                             //   下面重扫; 消失有 onLost)。
-                            // - 非绑网络: 只有已验证 WiFi/有线
-                            //   可能抢过当前绑定才重扫 (新网络
-                            //   出现有 onAvailable; 蜂窝带宽
-                            //   更新直接 return)。
+                            // - 非绑网络已验证 WiFi/有线: 可能抢
+                            //   过当前绑定, 重扫。
+                            // - 非绑蜂窝/其他已验证: 评分一般抢
+                            //   不过已验证 WiFi, 但绑定网络实际
+                            //   变差/评分口径变化时不能永远盲区,
+                            //   30 秒节流重扫一次 (caps 高频更新
+                            //   不全量扫, 发热守卫不破)。
+                            // - 未绑任何网络: 只有已验证才重扫,
+                            //   未验证 caps 更新不扫 (新网络出现
+                            //   有 onAvailable)。
                             Network bound = boundPhysicalNetwork;
                             boolean validated = caps != null
                                     && caps.hasCapability(
@@ -267,14 +292,20 @@ public class TunService extends VpnService {
                                             .NET_CAPABILITY_INTERNET)) {
                                     return;
                                 }
-                            } else if (bound != null && !(validated
-                                    && (caps.hasTransport(
+                            } else if (!validated) {
+                                return;
+                            } else if (bound != null
+                                    && !caps.hasTransport(
                                             NetworkCapabilities
                                                 .TRANSPORT_WIFI)
-                                        || caps.hasTransport(
+                                    && !caps.hasTransport(
                                             NetworkCapabilities
-                                                .TRANSPORT_ETHERNET)))) {
-                                return;
+                                                .TRANSPORT_ETHERNET)) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastCapsRescanMs < 30000) {
+                                    return;
+                                }
+                                lastCapsRescanMs = now;
                             }
                             bindPhysicalNetwork(token, false);
                         }
@@ -298,6 +329,8 @@ public class TunService extends VpnService {
             try { cm.bindProcessToNetwork(null); }
             catch (Exception ignored) {}
         }
+        try { setUnderlyingNetworks(null); }
+        catch (Exception ignored) {}
         boundPhysicalNetwork = null;
         physicalBoundAtMs = 0;
     }

@@ -474,7 +474,9 @@ func (c *Client) OpenUDP(addr string) (DatagramFlow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &watchedFlow{DatagramFlow: f, c: c, cs: cs, e: c.noteStreamOpened(cs, addr)}, nil
+	e := c.noteStreamOpened(cs, addr)
+	e.datagram.Store(true)
+	return &watchedFlow{DatagramFlow: f, c: c, cs: cs, e: e}, nil
 }
 
 // OpenStream opens a stream to addr (host:port), which the server connects to.
@@ -586,6 +588,29 @@ const (
 	streamWatchDownBytes   = 4096
 	streamWatchDryAge      = 20 * time.Second // open this long, wrote, no byte down: dry
 	streamWatchDryCloseAge = 5 * time.Second  // closed/reset this old with no byte down: dry
+	// Single-app evidence (2026-12-22 TG stall): other apps' downlink
+	// clearing the global evidence must not blind the watchdog to one
+	// application stuck on a half-dead connection. Repeated zero-
+	// downlink endings against one target (the app RSTs its own
+	// socket after its ping timeout, reconnects, gets nothing again)
+	// and one long-lived stream that keeps writing but has heard
+	// nothing down for minutes each fire on their own, whatever the
+	// rest of the plane is doing. The target threshold is higher
+	// than the global dry one: one dead site retrying is that site's
+	// problem until it has retried this often inside the window.
+	streamWatchTargetDry   = 8
+	streamWatchLongAge     = 3 * time.Minute  // writing, no downlink this long: stuck
+	streamWatchLongUpFresh = 60 * time.Second // ...and still writing within this
+	// Single-app firings rotate the token (RSTing every stream),
+	// so they are rate-limited harder than global ones and never
+	// escalate to a whole-core restart: a dead target an app
+	// hammers forever must not flap the whole plane.
+	streamWatchSingleCooldown = 5 * time.Minute
+	streamWatchLongWrites     = 3 // writes since last downlink, not one ping
+	// Target evidence must also span this long: an app RSTing on
+	// ping timeout cycles over minutes, a dead site being
+	// hammered bursts in seconds and must not rotate the token.
+	streamWatchTargetSpan = 60 * time.Second
 	// streamProbeTimeout bounds one probe target; targets are probed in
 	// parallel, so a dead plane is declared within this, not per target.
 	streamProbeTimeout  = 2 * time.Second
@@ -611,23 +636,63 @@ var streamProbeTargets = []string{"1.1.1.1:53", "8.8.8.8:53"}
 type watchEvent struct {
 	at     time.Time
 	target string
+	cs     *clientStreams // connection the evidence belongs to
 }
 
 // watchEntry tracks one open stream for dry-open evidence.
 type watchEntry struct {
-	cs      *clientStreams
-	target  string
-	opened  time.Time
-	up      atomic.Uint64
-	down    atomic.Uint64
-	counted atomic.Bool // dry evidence already taken from this entry
-	ended   atomic.Bool // noteStreamEnded already ran for this entry
+	cs     *clientStreams
+	target string
+	opened time.Time
+	up     atomic.Uint64
+	down   atomic.Uint64
+	// Last write/read instants (Unix nano, 0 = never), touched at
+	// most once a second per direction off the read/write path:
+	// the long-connection evidence needs "still writing, heard
+	// nothing down for minutes", which byte totals alone cannot
+	// say for a connection that was healthy before it stuck.
+	lastUp   atomic.Int64
+	lastDown atomic.Int64
+	upWrites atomic.Uint64
+	// upWritesAtDown snapshots upWrites at the last downlink, so
+	// the long evidence can require repeated writing since the
+	// silence began, not a single unanswered ping.
+	upWritesAtDown atomic.Uint64
+	datagram       atomic.Bool // UDP flow: no single-app evidence
+	counted        atomic.Bool // dry evidence already taken from this entry
+	longCounted    atomic.Bool // long-connection evidence already taken
+	ended          atomic.Bool // noteStreamEnded already ran for this entry
+}
+
+// touchWatch stamps a direction's last-activity instant, throttled
+// to one clock read a second: the watchdog's ages are tens of
+// seconds to minutes, so second granularity loses nothing.
+func touchWatch(slot *atomic.Int64) {
+	now := time.Now().UnixNano()
+	if prev := slot.Load(); now-prev < int64(time.Second) {
+		return
+	}
+	slot.Store(now)
 }
 
 type streamHealth struct {
 	mu          sync.Mutex
 	resetEvents []watchEvent
 	dryEvents   []watchEvent
+	// Single-app evidence, deliberately not cleared by other
+	// streams' downlink (noteStreamDown's claim): targetDryEvents
+	// is zero-downlink endings per target, longDryEvents is
+	// long-lived streams still writing with no downlink for
+	// streamWatchLongAge. A target's own first downlink clears
+	// its targetDryEvents; a probe answer clears both.
+	targetDryEvents []watchEvent
+	longDryEvents   []watchEvent
+	// longQ holds streams still open past the dry age that wrote
+	// a request, for the long-connection scan. Entries leave when
+	// ended or counted; a healthy long-lived stream stays, so the
+	// scan is O(open long streams) once a second off the failover
+	// tick, never on the read path.
+	longQ []*watchEntry
 	// openQ is the dry-candidate registry in open order. Entries leave
 	// it only from the head, once past streamWatchDryAge, so a scan
 	// costs O(expired) amortised instead of O(open) per new stream or
@@ -664,6 +729,7 @@ type streamHealth struct {
 	// means what it always meant.
 	lastProbeWall   time.Time
 	lastRestartWall time.Time
+	lastSingleFired time.Time
 	watchFires      int // consecutive watchdog rotations with zero downlink since
 	probing         atomic.Bool
 	restarting      atomic.Bool
@@ -690,7 +756,13 @@ type watchedStream struct {
 func (w *watchedStream) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
-		w.e.down.Add(uint64(n))
+		if w.e.down.Add(uint64(n)) == uint64(n) {
+			// First byte down this stream: the target answers,
+			// its zero-downlink evidence is stale.
+			w.c.clearTargetDry(w.e.target)
+		}
+		touchWatch(&w.e.lastDown)
+		w.e.upWritesAtDown.Store(w.e.upWrites.Load())
 		w.c.noteStreamDown(w.cs, n)
 	}
 	if err != nil {
@@ -706,6 +778,8 @@ func (w *watchedStream) Write(b []byte) (int, error) {
 	n, err := w.Conn.Write(b)
 	if n > 0 {
 		w.e.up.Add(uint64(n))
+		w.e.upWrites.Add(1)
+		touchWatch(&w.e.lastUp)
 	}
 	return n, err
 }
@@ -733,7 +807,11 @@ type watchedFlow struct {
 func (w *watchedFlow) ReadDatagram() ([]byte, error) {
 	p, err := w.DatagramFlow.ReadDatagram()
 	if len(p) > 0 {
-		w.e.down.Add(uint64(len(p)))
+		if w.e.down.Add(uint64(len(p))) == uint64(len(p)) {
+			w.c.clearTargetDry(w.e.target)
+		}
+		touchWatch(&w.e.lastDown)
+		w.e.upWritesAtDown.Store(w.e.upWrites.Load())
 		w.c.noteStreamDown(w.cs, len(p))
 	}
 	if err != nil {
@@ -749,6 +827,8 @@ func (w *watchedFlow) SendDatagram(p []byte) error {
 	err := w.DatagramFlow.SendDatagram(p)
 	if err == nil {
 		w.e.up.Add(uint64(len(p)))
+		w.e.upWrites.Add(1)
+		touchWatch(&w.e.lastUp)
 	}
 	return err
 }
@@ -803,10 +883,10 @@ func (c *Client) noteStreamOpened(cs *clientStreams, target string) *watchEntry 
 	h.mu.Lock()
 	h.openQ = append(h.openQ, e)
 	h.scanDryLocked(now)
-	fire, evidence, fires := h.evaluateLocked(now)
+	fire, evidence, fires, single := h.evaluateLocked(now)
 	h.mu.Unlock()
 	if fire {
-		c.fireWatchdog(cs, evidence, fires)
+		c.fireWatchdog(cs, evidence, fires, single)
 	}
 	return e
 }
@@ -831,12 +911,20 @@ func (c *Client) noteStreamEnded(e *watchEntry) {
 	if e.down.Load() == 0 && e.up.Load() > 0 &&
 		now.Sub(e.opened) >= streamWatchDryCloseAge &&
 		e.counted.CompareAndSwap(false, true) {
-		h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target})
+		// Includes the application RSTing its own socket after a
+		// ping timeout (the splice closes the stream side, which
+		// lands here): zero downlink is the evidence, whoever
+		// ended it. The per-target copy survives other apps'
+		// downlink clearing the global evidence.
+		h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target, e.cs})
+		if !e.datagram.Load() {
+			h.targetDryEvents = appendWatch(h.targetDryEvents, watchEvent{now, e.target, e.cs})
+		}
 	}
-	fire, evidence, fires := h.evaluateLocked(now)
+	fire, evidence, fires, single := h.evaluateLocked(now)
 	h.mu.Unlock()
 	if fire {
-		c.fireWatchdog(e.cs, evidence, fires)
+		c.fireWatchdog(e.cs, evidence, fires, single)
 	}
 }
 
@@ -870,11 +958,22 @@ func (h *streamHealth) scanDryLocked(now time.Time) {
 		}
 		h.openQ[h.openHead] = nil
 		h.openHead++
-		if e.ended.Load() || e.down.Load() > 0 || e.up.Load() == 0 {
-			continue // ended, proved itself, or idle: not dry evidence
+		if e.ended.Load() || e.up.Load() == 0 {
+			continue // ended or idle-never-wrote: no evidence
 		}
-		if e.counted.CompareAndSwap(false, true) {
-			h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target})
+		if e.down.Load() == 0 && e.counted.CompareAndSwap(false, true) {
+			h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target, e.cs})
+			if !e.datagram.Load() {
+				h.targetDryEvents = appendWatch(h.targetDryEvents, watchEvent{now, e.target, e.cs})
+			}
+		}
+		// Still open and writing past the dry age: candidate for
+		// the long-connection evidence whether or not it has
+		// heard anything yet (a connection healthy at 20s can
+		// stick at 20 minutes). Bounded: past the cap the oldest
+		// candidates drop rather than grow without limit.
+		if !e.datagram.Load() && len(h.longQ) < 1024 {
+			h.longQ = append(h.longQ, e)
 		}
 	}
 	if h.openHead == len(h.openQ) {
@@ -923,14 +1022,141 @@ func distinctTargets(events []watchEvent, limit int) int {
 	return len(seen)
 }
 
+// scanLongLocked takes long-connection evidence: a stream still
+// writing within streamWatchLongUpFresh but with no downlink for
+// streamWatchLongAge (since open if it never heard anything) is
+// stuck on a half-dead connection even while other applications
+// flow — the 2026-12-22 TG stall, invisible to the global evidence
+// because graph/hatch downlink kept clearing it. Idle streams (no
+// recent write) never count: a quiet push connection hearing
+// nothing is normal until it writes and still hears nothing.
+func (h *streamHealth) scanLongLocked(now time.Time) {
+	if len(h.longQ) == 0 {
+		return
+	}
+	cur := h.downCS.Load()
+	keep := h.longQ[:0]
+	for _, e := range h.longQ {
+		if e.ended.Load() || e.longCounted.Load() ||
+			(cur != nil && e.cs != cur) {
+			continue // ended, counted, or a replaced connection's
+		}
+		lastDown := e.opened
+		if ld := e.lastDown.Load(); ld != 0 {
+			lastDown = time.Unix(0, ld)
+		}
+		lastUp := e.lastUp.Load()
+		if now.Sub(lastDown) >= streamWatchLongAge && lastUp != 0 &&
+			now.Sub(time.Unix(0, lastUp)) <= streamWatchLongUpFresh &&
+			e.upWrites.Load()-e.upWritesAtDown.Load() >= streamWatchLongWrites &&
+			e.longCounted.CompareAndSwap(false, true) {
+			h.longDryEvents = appendWatch(h.longDryEvents, watchEvent{now, e.target, e.cs})
+			continue
+		}
+		keep = append(keep, e)
+	}
+	// Nil the dropped tail so ended entries are not retained.
+	for i := len(keep); i < len(h.longQ); i++ {
+		h.longQ[i] = nil
+	}
+	h.longQ = keep
+}
+
+func filterWatchCS(events []watchEvent, cs *clientStreams) []watchEvent {
+	keep := events[:0]
+	for _, e := range events {
+		if e.cs == cs {
+			keep = append(keep, e)
+		}
+	}
+	return keep
+}
+
+// maxSameTarget counts the most events sharing one target.
+func maxSameTarget(events []watchEvent) int {
+	n, _ := maxSameTargetSpan(events)
+	return n
+}
+
+// maxSameTargetSpan also returns that target's evidence span.
+func maxSameTargetSpan(events []watchEvent) (int, time.Duration) {
+	best := 0
+	var bestSpan time.Duration
+	for i := range events {
+		n := 0
+		var first, last time.Time
+		for j := range events {
+			if events[j].target == events[i].target {
+				n++
+				if first.IsZero() || events[j].at.Before(first) {
+					first = events[j].at
+				}
+				if events[j].at.After(last) {
+					last = events[j].at
+				}
+			}
+		}
+		if n > best {
+			best, bestSpan = n, last.Sub(first)
+		}
+	}
+	return best, bestSpan
+}
+
+// clearTargetDry drops one target's zero-downlink evidence: the
+// target just answered on a fresh stream, so its earlier dry
+// endings are stale and must not fire after recovery.
+func (c *Client) clearTargetDry(target string) {
+	h := &c.health
+	h.mu.Lock()
+	keep := h.targetDryEvents[:0]
+	for _, e := range h.targetDryEvents {
+		if e.target != target {
+			keep = append(keep, e)
+		}
+	}
+	h.targetDryEvents = keep
+	h.mu.Unlock()
+}
+
+// scanStreamWatch is the periodic watchdog scan off the failover
+// tick: a stuck long connection generates no stream event of its
+// own, so without a tick its evidence would wait for some other
+// stream to open, end or reset.
+func (c *Client) scanStreamWatch() {
+	cs := c.currentStreams()
+	if cs == nil {
+		return
+	}
+	now := time.Now()
+	h := &c.health
+	h.mu.Lock()
+	h.scanDryLocked(now)
+	h.scanLongLocked(now)
+	fire, evidence, fires, single := h.evaluateLocked(now)
+	h.mu.Unlock()
+	if fire {
+		c.fireWatchdog(cs, evidence, fires, single)
+	}
+}
+
 // evaluateLocked prunes the evidence windows and decides whether the
 // watchdog fires. It does not fire on meaningful downlink in the dry
 // window (that clears the evidence instead), inside the cooldown, or
 // on evidence from a single target. On firing it consumes the
 // evidence and returns a log-ready summary of it.
-func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string, fires int) {
+func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string, fires int, single bool) {
 	h.resetEvents = pruneWatch(h.resetEvents, now, streamWatchWindow)
 	h.dryEvents = pruneWatch(h.dryEvents, now, streamWatchDryWindow)
+	h.targetDryEvents = pruneWatch(h.targetDryEvents, now, streamWatchDryWindow)
+	h.longDryEvents = pruneWatch(h.longDryEvents, now, streamWatchDryWindow)
+	if cur := h.downCS.Load(); cur != nil {
+		// Single-app evidence from a replaced connection must
+		// not rotate its successor.
+		h.targetDryEvents = filterWatchCS(h.targetDryEvents, cur)
+		h.longDryEvents = filterWatchCS(h.longDryEvents, cur)
+	}
+	h.scanLongLocked(now)
 	// Downlink window expiry lives here, off the read path: a trickle
 	// accumulated past the window is discarded, so only kilobyte
 	// scale inside one window ever clears evidence (in
@@ -943,38 +1169,53 @@ func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string
 		h.downWinStart.Store(0)
 	}
 	down := h.downWinBytes.Load()
-	if down >= streamWatchDownBytes {
-		return false, "", 0
+	// Meaningful downlink blocks only the global evidence: the
+	// plane lives, but one application can still be stuck on it.
+	globalFire := down < streamWatchDownBytes &&
+		((len(h.resetEvents) >= streamWatchResets &&
+			distinctTargets(h.resetEvents, streamWatchTargets) >= streamWatchTargets) ||
+			(len(h.dryEvents) >= streamWatchDry &&
+				distinctTargets(h.dryEvents, streamWatchTargets) >= streamWatchTargets))
+	targetCount, targetSpan := maxSameTargetSpan(h.targetDryEvents)
+	targetFire := targetCount >= streamWatchTargetDry &&
+		targetSpan >= streamWatchTargetSpan
+	longFire := len(h.longDryEvents) >= 1
+	if !globalFire && !targetFire && !longFire {
+		return false, "", 0, false
 	}
-	resetFire := len(h.resetEvents) >= streamWatchResets &&
-		distinctTargets(h.resetEvents, streamWatchTargets) >= streamWatchTargets
-	dryFire := len(h.dryEvents) >= streamWatchDry &&
-		distinctTargets(h.dryEvents, streamWatchTargets) >= streamWatchTargets
-	if !resetFire && !dryFire {
-		return false, "", 0
+	single = !globalFire
+	if single {
+		if now.Sub(h.lastSingleFired) < streamWatchSingleCooldown {
+			return false, "", 0, false
+		}
+	} else if now.Sub(h.lastFired) < streamWatchCooldown {
+		return false, "", 0, false
 	}
-	if now.Sub(h.lastFired) < streamWatchCooldown {
-		return false, "", 0
-	}
-	evidence = fmt.Sprintf("重置%d次/%s(%d个目标) 无下行新连接%d条/%s(%d个目标) 窗口下行%dB(<%dB)",
+	evidence = fmt.Sprintf("重置%d次/%s(%d个目标) 无下行新连接%d条/%s(%d个目标) 窗口下行%dB(<%dB) 单目标零下行%d次 单长连接无下行%d条",
 		len(h.resetEvents), streamWatchWindow, distinctTargets(h.resetEvents, streamWatchEvidenceCap),
 		len(h.dryEvents), streamWatchDryWindow, distinctTargets(h.dryEvents, streamWatchEvidenceCap),
-		down, streamWatchDownBytes)
-	h.lastFired = now
+		down, streamWatchDownBytes,
+		maxSameTarget(h.targetDryEvents), len(h.longDryEvents))
 	h.resetEvents, h.dryEvents = nil, nil
+	h.targetDryEvents, h.longDryEvents = nil, nil
+	if single {
+		h.lastSingleFired = now
+		return true, evidence, 0, true
+	}
+	h.lastFired = now
 	h.watchFires++
-	return true, evidence, h.watchFires
+	return true, evidence, h.watchFires, false
 }
 
 // fireWatchdog rotates the token on watchdog evidence and escalates to
 // the ultimate fallback on a consecutive recurrence, exactly as a
 // manual node switch rebuilds the session.
-func (c *Client) fireWatchdog(cs *clientStreams, evidence string, fires int) {
+func (c *Client) fireWatchdog(cs *clientStreams, evidence string, fires int, single bool) {
 	if !c.rotateStreams(cs) {
 		return
 	}
 	c.cfg.logf("stream 看门狗触发: %s, 换新 token 重建 stream 连接", evidence)
-	if fires >= 2 {
+	if !single && fires >= 2 {
 		// Rotating the token already failed to revive the plane
 		// once; do not rotate forever. Escalate to a full session
 		// re-handshake, off the caller's goroutine.
@@ -1017,6 +1258,8 @@ func (c *Client) noteStreamDown(cs *clientStreams, n int) {
 	}
 	h.downWinStart.Store(0)
 	// Kilobyte-scale downlink in the window: the plane lives.
+	// Only the global evidence clears — single-app evidence
+	// (targetDry/longDry) survives other applications flowing.
 	h.mu.Lock()
 	h.resetEvents, h.dryEvents = nil, nil
 	h.watchFires = 0
@@ -1036,6 +1279,7 @@ func (c *Client) noteStreamAlive() {
 	h.downWinStart.Store(0)
 	h.mu.Lock()
 	h.resetEvents, h.dryEvents = nil, nil
+	h.targetDryEvents, h.longDryEvents = nil, nil
 	h.watchFires = 0
 	h.lastRestart = time.Time{}
 	h.lastRestartWall = time.Time{}
@@ -1049,12 +1293,12 @@ func (c *Client) noteStreamReset(cs *clientStreams, target string) {
 	now := time.Now()
 	h := &c.health
 	h.mu.Lock()
-	h.resetEvents = appendWatch(h.resetEvents, watchEvent{now, target})
+	h.resetEvents = appendWatch(h.resetEvents, watchEvent{now, target, cs})
 	h.scanDryLocked(now)
-	fire, evidence, fires := h.evaluateLocked(now)
+	fire, evidence, fires, single := h.evaluateLocked(now)
 	h.mu.Unlock()
 	if fire {
-		c.fireWatchdog(cs, evidence, fires)
+		c.fireWatchdog(cs, evidence, fires, single)
 	}
 }
 

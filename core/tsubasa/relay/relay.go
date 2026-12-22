@@ -3242,6 +3242,9 @@ func (c *Client) failoverLoop(ctx context.Context) {
 				go c.probeStreams(fmt.Sprintf("休眠间隔%s后唤醒", time.Duration(nowWall-lastTickWall).Round(time.Second)), rotateFirst)
 			}
 			lastTickWall = nowWall
+			// Periodic stream-watchdog scan: a stuck long
+			// connection generates no stream event of its own.
+			c.scanStreamWatch()
 			c.mu.Lock()
 			rx, tx, idx := c.lastRX, c.lastTX, c.serverIdx
 			// A client with nothing to send: the keepalive it sent, to a

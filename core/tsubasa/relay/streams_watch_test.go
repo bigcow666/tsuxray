@@ -676,3 +676,171 @@ func TestStreamWatchdogRegistryBoundedAndEndedIdempotent(t *testing.T) {
 		t.Fatalf("ended not idempotent: dry=%d", dry)
 	}
 }
+
+// spreadTargetDry backdates the newest target-dry events so their
+// span covers the ping-timeout cycle the evidence requires.
+func spreadTargetDry(c *Client) {
+	c.health.mu.Lock()
+	ev := c.health.targetDryEvents
+	for i := range ev {
+		ev[i].at = time.Now().Add(-70*time.Second + time.Duration(i)*10*time.Second)
+	}
+	c.health.mu.Unlock()
+}
+
+// Single-app stall (2026-12-22 TG): one target repeatedly ends with
+// zero downlink (the app RSTs its own socket, reconnects, gets
+// nothing) while other applications' kilobyte-scale downlink keeps
+// clearing the global evidence. The per-target evidence must still
+// fire; below its threshold it must not, and the target answering
+// once clears it.
+func TestStreamWatchdogSingleTargetDryDespiteDownlink(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	tg := "149.154.175.52:443"
+	for i := 0; i < streamWatchTargetDry-1; i++ {
+		e := c.noteStreamOpened(cs, tg)
+		e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+		e.up.Store(512)
+		c.noteStreamEnded(e)
+		c.noteStreamDown(cs, streamWatchDownBytes) // other apps flow
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired below the single-target threshold")
+	}
+	// The target answers once: its evidence clears.
+	c.clearTargetDry(tg)
+	for i := 0; i < streamWatchTargetDry-1; i++ {
+		e := c.noteStreamOpened(cs, tg)
+		e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+		e.up.Store(512)
+		c.noteStreamEnded(e)
+		c.noteStreamDown(cs, streamWatchDownBytes)
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on cleared single-target evidence")
+	}
+	e := c.noteStreamOpened(cs, tg)
+	e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+	e.up.Store(512)
+	c.noteStreamEnded(e)
+	spreadTargetDry(c)
+	c.scanStreamWatch()
+	if c.currentStreams() != nil {
+		t.Fatal("single-target zero-downlink endings did not rotate")
+	}
+	if !strings.Contains(logs.String(), "单目标零下行8次") {
+		t.Fatalf("single-target evidence not logged: %q", logs.String())
+	}
+}
+
+// One long-lived stream still writing but with no downlink for
+// minutes fires alone, even with other downlink in the window; an
+// idle long stream (no recent write) does not.
+func TestStreamWatchdogLongStuckStream(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	// Idle push connection: heard nothing for ages, wrote nothing
+	// recently. Not evidence.
+	idle := c.noteStreamOpened(cs, "142.251.153.7:443")
+	idle.opened = time.Now().Add(-streamWatchLongAge - time.Minute)
+	idle.up.Store(512)
+	idle.lastUp.Store(time.Now().Add(-streamWatchLongAge).UnixNano())
+	c.noteStreamOpened(cs, "149.154.175.52:443") // scan: idle -> longQ
+	c.scanStreamWatch()
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on an idle long stream")
+	}
+	// TG-shaped: was healthy (downlink long ago), still writing
+	// pings, nothing down for past the long age.
+	tg := c.noteStreamOpened(cs, "149.154.175.52:443")
+	tg.opened = time.Now().Add(-streamWatchLongAge - time.Minute)
+	tg.up.Store(4096)
+	tg.down.Store(8192)
+	tg.lastDown.Store(time.Now().Add(-streamWatchLongAge - time.Second).UnixNano())
+	tg.lastUp.Store(time.Now().UnixNano())
+	tg.upWrites.Store(5) // repeated pings since the silence began
+	// Backdating opened breaks the registry's open-order invariant
+	// (in production opened order is queue order, and scanDryLocked
+	// admits it to longQ at the dry age); admit it directly.
+	c.health.mu.Lock()
+	c.health.longQ = append(c.health.longQ, tg)
+	c.health.mu.Unlock()
+	c.noteStreamDown(cs, streamWatchDownBytes) // other apps flow
+	c.scanStreamWatch()
+	if c.currentStreams() != nil {
+		t.Fatal("long stuck stream did not rotate the token")
+	}
+	if !strings.Contains(logs.String(), "单长连接无下行1条") {
+		t.Fatalf("long-stream evidence not logged: %q", logs.String())
+	}
+}
+
+// False-trigger guards for single-app evidence: one unanswered
+// ping on a long stream, and UDP flows with no reply, must not
+// rotate the token; a single-app firing must not escalate to a
+// whole-core restart on recurrence inside its longer cooldown.
+func TestStreamWatchdogSingleAppFalseTriggers(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	var restarts atomic.Int32
+	c.health.restartRequest = func(string) { restarts.Add(1) }
+	cs := c.streamConn()
+	// One ping, no reply for ages: not stuck evidence.
+	one := c.noteStreamOpened(cs, "142.251.153.7:443")
+	one.opened = time.Now().Add(-streamWatchLongAge - time.Minute)
+	one.up.Store(64)
+	one.upWrites.Store(1)
+	one.lastUp.Store(time.Now().UnixNano())
+	c.health.mu.Lock()
+	c.health.longQ = append(c.health.longQ, one)
+	c.health.mu.Unlock()
+	c.scanStreamWatch()
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on a single unanswered ping")
+	}
+	// UDP flows ending zero-downlink repeatedly: no target evidence.
+	for i := 0; i < streamWatchTargetDry+2; i++ {
+		e := c.noteStreamOpened(cs, "8.8.8.8:53")
+		e.datagram.Store(true)
+		e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+		e.up.Store(64)
+		c.noteStreamEnded(e)
+		c.noteStreamDown(cs, streamWatchDownBytes)
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on UDP flow endings")
+	}
+	// A genuine single-app firing, then the same evidence again
+	// at once: cooldown blocks the second rotation entirely, so
+	// a hammered dead target cannot flap the plane or escalate.
+	tg := "149.154.175.52:443"
+	for round := 0; round < 2; round++ {
+		for i := 0; i < streamWatchTargetDry; i++ {
+			e := c.noteStreamOpened(cs, tg)
+			e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+			e.up.Store(512)
+			c.noteStreamEnded(e)
+			c.noteStreamDown(cs, streamWatchDownBytes)
+		}
+		spreadTargetDry(c)
+		c.scanStreamWatch()
+		if round == 0 {
+			if c.currentStreams() != nil {
+				t.Fatal("single-app evidence did not rotate")
+			}
+			cs = c.streamConn()
+		}
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("single-app watchdog flapped inside its cooldown")
+	}
+	if restarts.Load() != 0 {
+		t.Fatal("single-app firing escalated to core restart")
+	}
+}
