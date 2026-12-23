@@ -137,12 +137,18 @@ func launch(tun bool, ended string, run func(ctx context.Context, ready func(str
 			}
 		}
 		state.Unlock()
+		detail := ""
+		if err != nil {
+			detail = err.Error()
+		}
+		emitEvent("core-ended", detail)
 		failed <- err
 		close(done)
 	}()
 
 	select {
 	case at := <-ready:
+		emitEvent("tunnel-up", at)
 		state.Lock()
 		if state.done == done {
 			state.listening = at
@@ -217,35 +223,22 @@ func LastError() string {
 // correction's arithmetic on this processor.
 func Version() string { return version.String("yamabiko") }
 
-// logs keeps the last of what the client logged, for an application that has
-// no terminal to show it on.
-var logs struct {
-	sync.Mutex
-	lines []string
-}
-
+// keepLines caps pending ordinary log lines between batches.
 const keepLines = 500
 
 type logSink struct{}
 
 func (logSink) Write(p []byte) (int, error) {
-	logs.Lock()
-	logs.lines = append(logs.lines, strings.TrimRight(string(p), "\n"))
-	if over := len(logs.lines) - keepLines; over > 0 {
-		logs.lines = append(logs.lines[:0], logs.lines[over:]...)
-	}
-	logs.Unlock()
+	// State markers become structured events; ordinary lines batch
+	// (events.go). Nothing here blocks on the application.
+	queueLogLine(strings.TrimRight(string(p), "\n"))
 	return len(p), nil
 }
 
 func init() { log.SetOutput(logSink{}) }
 
-// Logs returns what the client has logged since the last call, a line each,
-// and forgets it; the last 500 lines are kept between calls.
+// Logs is the fallback drain: pending ordinary lines not yet sent
+// as a logbatch event, a line each, forgotten after the call.
 func Logs() string {
-	logs.Lock()
-	defer logs.Unlock()
-	out := strings.Join(logs.lines, "\n")
-	logs.lines = logs.lines[:0]
-	return out
+	return drainLogBatch()
 }

@@ -140,9 +140,17 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	if d.Str("via-password", "") != "" {
+		if tp == yamabikoTransportTCP {
+			return fmt.Errorf("via-password: 官方加密链中转不能配 transport = \"tcp\" (链走 UDP)")
+		}
+	}
 	nodes, err := nodesFromDoc(d)
 	if err != nil {
 		return err
+	}
+	if d.Str("via-password", "") != "" && len(nodes) > 0 {
+		return fmt.Errorf("via-password 只用于 exits 形态, nodes 节点请在链接里写 via=")
 	}
 	for _, n := range nodes {
 		nb := shapeNode(cfg, n, cfg.PSK)
@@ -157,9 +165,15 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if err := validateEndpointList(d); err != nil {
 		return err
 	}
+	switch mode := d.Str("mode", ""); {
+	case mode != "" && mode != "adapter" && mode != "proxy":
+		return fmt.Errorf("mode %q is neither adapter nor proxy", mode)
+	case mode == "proxy" && proxyListen(d) == "":
+		return fmt.Errorf(`mode = "proxy" needs socks-listen, where it listens`)
+	}
 	tunAddr := strings.TrimSpace(d.Str("tun-addr", ""))
 	if tunAddr == "" {
-		if strings.TrimSpace(d.Str("socks-listen", "")) == "" {
+		if proxyListen(d) == "" {
 			return fmt.Errorf("tun-addr required")
 		}
 		tunAddr = socksTunAddr // SOCKS mode's internal netstack default
@@ -223,7 +237,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if _, err := prefixList(d, "gateway.lan"); err != nil {
 		return err
 	}
-	if d.Bool("gateway.enabled", false) && strings.TrimSpace(d.Str("socks-listen", "")) != "" {
+	if d.Bool("gateway.enabled", false) && proxyListen(d) != "" && d.Str("mode", "") == "" {
 		return fmt.Errorf("gateway.enabled needs the network adapter (tun-addr), not socks-listen")
 	}
 	lanes, err := validateLanes(d)
@@ -298,7 +312,7 @@ func validateEndpointList(d *conf.Doc) error {
 		if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
 			return fmt.Errorf("active node %q does not exist", active)
 		}
-		if strings.TrimSpace(d.Str("socks-listen", "")) != "" {
+		if proxyListen(d) != "" {
 			return fmt.Errorf("socks-listen needs exits/server; nodes are not supported in socks mode yet")
 		}
 		return nil

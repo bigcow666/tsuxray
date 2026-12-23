@@ -138,7 +138,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	file := os.NewFile(uintptr(dup), "android-tun")
 	io := &androidPacketIO{file: file, buf: make([]byte, 65536)}
 
-	mtu := uint32(doc.Int("tun-mtu", 1380))
+	mtu := uint32(tunMTU(doc))
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
 	// The adapter's own networks (tun-addr, either address whatever host
@@ -335,6 +335,17 @@ func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg r
 		}
 		client := nodeClient(nb, addr, port, doc.Bool("tcp-insecure", false), keepalive)
 		log.Printf("yamabiko: node %q via %s (tcp=%v obfs=%v)", pre.activeNode.Name, nb.Addr, nb.UseTCP, nb.Cfg.Obfs)
+		if err := client.Start(ctx); err != nil {
+			return nil, err
+		}
+		return client, nil
+	}
+	if len(pre.via) > 0 {
+		if len(pre.addrs) == 0 {
+			return nil, errors.New("no exits configured (via-password 需要 exits 写第一台中转地址)")
+		}
+		client := exitsClient(port, pre.addrs, cfg, keepalive, pre.via)
+		log.Printf("yamabiko: 官方加密链中转 -> %s (服务器地址是第一台中转)", pre.addrs[0])
 		if err := client.Start(ctx); err != nil {
 			return nil, err
 		}
@@ -552,6 +563,17 @@ type androidPacketIO struct {
 	closed atomic.Bool
 	wmu    sync.Mutex
 	panics atomic.Uint64 // recovered packet-path panics, for log throttling
+
+	// Deadlines are armed at most once a second, not once a packet:
+	// setting one is a clock read and a poller timer moved, and at
+	// packet rate that was measurable. The semantics stay: a read
+	// still waits at most about a second (the armed deadline is at
+	// most a second old, so it can only fire early, and the loop
+	// above treats that as its once-a-second check), and a write
+	// still gives up on a wedged adapter within about ten seconds.
+	rdMu       sync.Mutex
+	rdArmed    time.Time // when the read deadline was last set
+	wdArmed    time.Time // when the write deadline was last set (under wmu)
 }
 
 // guardPacketRecover logs a panic recovered in the packet path
@@ -564,6 +586,20 @@ func (a *androidPacketIO) guardPacketRecover(where string, r any) {
 	if n := a.panics.Add(1); n == 1 || n%1000 == 0 {
 		log.Printf("yamabiko: android TUN %s panic 已兜底 (第 %d 次): %v", where, n, r)
 	}
+}
+
+// armReadDeadline sets the one-second read deadline if it was not set
+// within the last second. ReadPacket is called from more than one
+// goroutine (tunMux ports share the adapter), so the stamp is locked;
+// the lock is held for a clock read, not across the read.
+func (a *androidPacketIO) armReadDeadline() {
+	now := time.Now()
+	a.rdMu.Lock()
+	if now.Sub(a.rdArmed) >= time.Second {
+		a.rdArmed = now
+		_ = a.file.SetReadDeadline(now.Add(time.Second))
+	}
+	a.rdMu.Unlock()
 }
 
 func (a *androidPacketIO) ReadPacket() (pkt []byte, err error) {
@@ -579,7 +615,7 @@ func (a *androidPacketIO) ReadPacket() (pkt []byte, err error) {
 			time.Sleep(100 * time.Millisecond)
 			return nil, relay.ErrNoPacket
 		}
-		_ = a.file.SetReadDeadline(time.Now().Add(time.Second))
+		a.armReadDeadline()
 		n, err := a.file.Read(a.buf)
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -638,7 +674,10 @@ func (a *androidPacketIO) writeBack(pkt []byte) (err error) {
 	if a.closed.Load() {
 		return os.ErrClosed
 	}
-	_ = a.file.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if now := time.Now(); now.Sub(a.wdArmed) >= time.Second {
+		a.wdArmed = now
+		_ = a.file.SetWriteDeadline(now.Add(10 * time.Second))
+	}
 	_, err = a.file.Write(pkt)
 	return err
 }

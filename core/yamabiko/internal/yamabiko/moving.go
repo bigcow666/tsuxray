@@ -19,7 +19,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
-	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 )
 
 // movingParts is what a move needs of the run that started.
@@ -34,6 +34,7 @@ type movingParts struct {
 	addrs     []*net.UDPAddr // the exits, in order
 	pinned    []*net.UDPAddr // outside the tunnel since the start
 	keepalive time.Duration
+	via       []byte // exits 形态官方加密链链密钥, 空=直连
 	hosts     func() *netcfg.HostRoutes // the names desk's single-address routes, if it runs
 	devName   string
 	// systemAdapter: the adapter is the system's, as a phone's VPN service
@@ -124,7 +125,7 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 			if err := wireOutside(nb.Cfg.Control, a, p.devName); err != nil {
 				return nil, 0, err
 			}
-			log.Printf("yamabiko: reaching node %q via %s (tcp=%v obfs=%v)", name, a, nb.UseTCP, nb.Cfg.Obfs)
+			log.Printf("yamabiko: reaching node %q via %s (transport=%s obfs=%v)", name, a, nodes[i].Transport, nb.Cfg.Obfs)
 			return nodeClient(nb, a, port, insecure, p.keepalive), slices.Index(names, name), nil
 		}
 		return l
@@ -147,7 +148,7 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 			}
 			return relay.NewStreamPacketClient(port, relay.StreamDialerControl(rot[0].String(), tlsConf, p.cfg.Control), p.cfg), i, nil
 		}
-		return relay.NewPacketClient(port, rot, p.cfg, p.keepalive), i, nil
+		return exitsClient(port, rot, p.cfg, p.keepalive, p.via), i, nil
 	}
 	return l
 }
@@ -177,6 +178,20 @@ func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, insecure bool, keep
 		return relay.NewCarriedClientVia(port, []*net.UDPAddr{a}, hop, inner, keepalive)
 	}
 	return relay.NewPacketClient(port, []*net.UDPAddr{a}, nb.Cfg, keepalive)
+}
+
+// exitsClient is the client for the exits shape: direct, or through the
+// official chain where via (the chain key from via-password) is set --
+// addrs are then the first relay's addresses, cfg.PSK the exit server's
+// password, and the wire settings cfg's are the hop to the first relay.
+func exitsClient(port relay.PacketIO, addrs []*net.UDPAddr, cfg relay.Config, keepalive time.Duration, via []byte) relay.Transport {
+	if len(via) > 0 {
+		hop, inner := cfg, cfg
+		hop.PSK = via
+		inner.MaxWire, _ = relay.CarriedSizes(cfg.MaxWire)
+		return relay.NewCarriedClientVia(port, addrs, hop, inner, keepalive)
+	}
+	return relay.NewPacketClient(port, addrs, cfg, keepalive)
 }
 
 // resolveNodes resolves every node but the active one (resolved already), in

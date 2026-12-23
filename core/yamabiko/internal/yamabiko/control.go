@@ -28,13 +28,13 @@ import (
 	"github.com/AFK-in-RL/tsubasa/metrics"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/version"
 	"github.com/AFK-in-RL/yamabiko/internal/appengine"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
 	"github.com/AFK-in-RL/yamabiko/internal/qr"
-	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
 
 // nodeStat is one node's probe result (GET /nodes).
@@ -110,10 +110,11 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 }
 
 // pathsJSON is the status entry for a session's paths, one path included:
-// for each, whether this end sends the session's traffic on it, and the
-// loss and round trip it has measured there. loss (of what this end sent)
-// and recv_loss (of what arrived, stream packets included) are absent
-// until there is a figure.
+// for each, whether this end sends the session's traffic on it and the other
+// end does (active_in), what each of those ways loses (loss of what this end
+// sent, loss_in of what the other end sent), recv_loss (of what arrived,
+// stream packets included), and the round trip it has measured there. The
+// loss figures are absent until there is one.
 func pathsJSON(paths []link.PathStat) []map[string]any {
 	out := make([]map[string]any, len(paths))
 	for i, p := range paths {
@@ -124,6 +125,12 @@ func pathsJSON(paths []link.PathStat) []map[string]any {
 		}
 		if p.RecvKnown {
 			e["recv_loss"] = p.RecvLoss
+		}
+		if p.InKnown {
+			e["loss_in"] = p.LossIn
+		}
+		if p.CarriesIn() {
+			e["active_in"] = true
 		}
 		out[i] = e
 	}
@@ -218,6 +225,17 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			}
 		}
 		m["server_ports"] = serverPorts
+		if serviceRun.user != "" {
+			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
+		}
+		// Until the first session is up: whose, and what came of the last try.
+		if w, ok := cli.(interface {
+			Waiting() (name, problem string, waiting bool)
+		}); ok {
+			if name, problem, waiting := w.Waiting(); waiting {
+				m["waiting"] = map[string]string{"name": name, "problem": problem}
+			}
+		}
 		if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
 			if paths := p.Paths(); len(paths) >= 1 {
 				m["paths"] = pathsJSON(paths)
@@ -241,6 +259,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			if lanes := lv.Lanes(); len(lanes) > 0 {
 				m["lanes"] = lanes // each lane, the node it is set to and how that node is doing
 			}
+		}
+		if sv, ok := cli.(interface{ Servers() []serverView }); ok {
+			m["servers"] = sv.Servers() // each client that runs, and its session's paths
+		} else if s := scoreOf(cli); s != nil {
+			m["score"] = s // of the one server a proxy has
 		}
 		return m
 	}
@@ -629,6 +652,29 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		writeJSON(w, out)
 	})
+	mux.HandleFunc("/flows", func(w http.ResponseWriter, r *http.Request) {
+		if !requireGET(w, r) {
+			return
+		}
+		fv, ok := cli.(interface{ Flows() []flowView })
+		if !ok {
+			http.Error(w, "this run keeps no book of its connections", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, map[string]any{"at_ms": time.Now().UnixMilli(), "flows": fv.Flows()})
+	})
+	mux.HandleFunc("/flows/cut", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := cli.(interface{ CutFlows(name string) int })
+		name := r.URL.Query().Get("name")
+		switch {
+		case r.Method != http.MethodPost:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		case !ok || name == "":
+			http.Error(w, "name= says whose connections to close", http.StatusBadRequest)
+		default:
+			writeJSON(w, map[string]int{"closed": c.CutFlows(name)})
+		}
+	})
 	mux.HandleFunc("/nodes", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -684,7 +730,21 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 					if n.Transport == yamabikoTransportTCP && n.SNI != "" && n.Look == "" {
 						tlsConf = streamconn.ClientTLSConfig(n.SNI, insecureTLS)
 					}
-					if rtt, err := relay.Probe(ctx, n.Server, pcfg, n.Transport, tlsConf); err == nil {
+					var rtt time.Duration
+					var err error
+					if n.Via != "" {
+						// Through its chain, as the client goes: the first relay
+						// under the chain's key, the server under its own.
+						var first *net.UDPAddr
+						if first, err = net.ResolveUDPAddr("udp", n.Server); err == nil {
+							hop := pcfg
+							hop.PSK = pskFor(n.Via)
+							rtt, err = relay.ProbeVia(ctx, first, hop, pcfg)
+						}
+					} else {
+						rtt, err = relay.Probe(ctx, n.Server, pcfg, n.Transport, tlsConf)
+					}
+					if err == nil {
 						out[job.i].RTTms = rtt.Milliseconds()
 						out[job.i].OK = true
 					}
@@ -736,6 +796,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		verdict, by := desk.Try(name)
 		writeJSON(w, map[string]string{"name": name, "verdict": verdict, "by": by})
 	})
+	mux.HandleFunc("/service", serviceHandler)
 	var quitOnce sync.Once
 	// The devices that may use the SOCKS/HTTP proxy from the local network:
 	// GET lists the keys with the links a device imports them by, POST
@@ -782,7 +843,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			list = append(list, map[string]any{"name": n, "links": socksLinks(d, n, keys[n])})
 		}
 		writeJSON(w, map[string]any{
-			"listen": d.Str("socks-listen", ""),
+			"listen": proxyListen(d),
 			"keys":   list,
 		})
 	})

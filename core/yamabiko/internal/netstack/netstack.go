@@ -19,6 +19,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,15 @@ const udpRelayIdle = 5 * time.Minute
 // tests inject a fake.
 type Dialer interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+type sourceKey struct{}
+
+// Source is the application's end of the connection a Dialer is asked to open
+// one for, from the context it is asked with.
+func Source(ctx context.Context) netip.AddrPort {
+	src, _ := ctx.Value(sourceKey{}).(netip.AddrPort)
+	return src
 }
 
 // Stats are the engine's counters for the control plane.
@@ -189,6 +199,7 @@ func (e *Engine) Run(ctx context.Context) {
 type relayConn struct {
 	network string
 	dst     string
+	src     netip.AddrPort // the application's end, for the dialer's context (Source)
 	app     net.Conn
 	abort   func() // TCP only: expedited endpoint teardown (RST)
 	remote  net.Conn
@@ -281,7 +292,7 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 	// Keep the endpoint: Abort is the RST the app gets when the remote
 	// side dies (token rotation, core rebuild, dial failure) — a plain
 	// Close is a FIN, and pooled sockets survive FIN half-closed.
-	rc := &relayConn{network: "tcp", dst: dstOf(id),
+	rc := &relayConn{network: "tcp", dst: dstOf(id), src: srcOf(id),
 		app: gonet.NewTCPConn(&wq, ep), abort: ep.Abort}
 	if !e.register(rc) {
 		rc.abortApp()
@@ -297,7 +308,7 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 	if terr != nil {
 		return false
 	}
-	rc := &relayConn{network: "udp", dst: dstOf(id), app: gonet.NewUDPConn(&wq, ep)}
+	rc := &relayConn{network: "udp", dst: dstOf(id), src: srcOf(id), app: gonet.NewUDPConn(&wq, ep)}
 	if !e.register(rc) {
 		_ = rc.app.Close()
 		return true
@@ -307,8 +318,9 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 }
 
 // relay dials the destination (bound to the physical NIC) and splices it with
-// the terminated app connection. rc is already registered; relay owns
-// unregistering it.
+// the terminated app connection. rc is already registered (which also
+// counted it among the relays and refused a closed engine, before its
+// goroutine ran); relay owns unregistering it.
 func (e *Engine) relay(rc *relayConn) {
 	network, app, dst := rc.network, rc.app, rc.dst
 	defer e.unregister(rc)
@@ -325,7 +337,7 @@ func (e *Engine) relay(rc *relayConn) {
 	defer stopApp()
 	cl := e.connLog.Load()
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(e.ctx, e.dialTO)
+	ctx, cancel := context.WithTimeout(context.WithValue(e.ctx, sourceKey{}, rc.src), e.dialTO)
 	remote, err := e.dialer.DialContext(ctx, network, dst)
 	cancel()
 	if err != nil {
@@ -503,6 +515,12 @@ func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.I
 func dstOf(id stack.TransportEndpointID) string {
 	ip := net.IP(id.LocalAddress.AsSlice())
 	return net.JoinHostPort(ip.String(), strconv.Itoa(int(id.LocalPort)))
+}
+
+// srcOf is where the application's end is: the stack's remote one.
+func srcOf(id stack.TransportEndpointID) netip.AddrPort {
+	a, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	return netip.AddrPortFrom(a, id.RemotePort)
 }
 
 func errf(what string, e tcpip.Error) error {

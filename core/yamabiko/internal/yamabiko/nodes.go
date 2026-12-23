@@ -14,9 +14,9 @@ import (
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
-	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
 
 const maxConfiguredNodes = 4096
@@ -77,6 +77,9 @@ func nodesFromDoc(d *conf.Doc) ([]subscribe.Node, error) {
 // node from the start.
 func tunMTU(d *conf.Doc) int {
 	mtu := 1380
+	if d.Str("via-password", "") != "" {
+		_, mtu = relay.CarriedSizes(d.Int("mtu", 1452))
+	}
 	if nodes, err := nodesFromDoc(d); err == nil {
 		for _, n := range nodes {
 			if n.Via != "" {
@@ -148,6 +151,9 @@ func applyNode(base relay.Config, n subscribe.Node, globalPSK []byte) nodeBuild 
 // checks every node's shape and must not pay for every node's key.
 func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 	cfg := base
+	if cfg.OnReport != nil {
+		cfg.OnReport = cardOf(n.Name)
+	}
 	cfg.PSK = psk
 	cfg.Obfs = n.Obfs
 	if n.ObfsPrefix != "" {
