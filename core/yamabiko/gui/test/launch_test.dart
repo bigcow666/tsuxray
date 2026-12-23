@@ -50,7 +50,65 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 250));
     }
     expect(given.existsSync(), isTrue, reason: 'yamabiko was not started');
-    expect(given.readAsStringSync().trim(), '-config "${l.config}"');
+    expect(given.readAsStringSync().trim(),
+        '-config "${l.config}" -log "${l.log}"');
+  }, skip: !Platform.isWindows);
+
+  test('the service command ends as yamabiko does, and says whose it is',
+      () async {
+    final core = File('${dir.path}\\service.cmd')
+      ..writeAsStringSync('@echo %*> "%~dp0told.txt"\r\n@exit /b 3\r\n');
+    final l = CoreLauncher(core.path, '${dir.path}\\yamabiko.toml');
+    Future<ProcessResult> run(CoreLauncher l) {
+      final (exe, args) =
+          l.serviceCommand(['-install', '-config', '"${l.config}"']);
+      expect(args.last, contains(' -Verb RunAs'));
+      return Process.run(exe, [
+        ...args.sublist(0, args.length - 1),
+        args.last.replaceFirst(' -Verb RunAs', '')
+      ]);
+    }
+
+    expect((await run(l)).exitCode, 3);
+    expect(
+        File('${dir.path}\\told.txt').readAsStringSync().trim(),
+        matches(RegExp(
+            '^-install -config "${RegExp.escape(l.config)}" -for S-1-5-21-[-0-9]+\$')));
+    // Not started at all, as where the rights are refused, is no success.
+    final none =
+        await run(CoreLauncher('${dir.path}\\nothing-here.exe', l.config));
+    expect(none.exitCode, isNot(0));
+    expect('${none.stderr}', contains('Start-Process'));
+  }, skip: !Platform.isWindows);
+
+  test('a first start gives what was pasted on standard input, and starts',
+      () async {
+    final core = File('${dir.path}\\first.cmd')
+      ..writeAsStringSync('@echo off\r\n'
+          'if "%1"=="-init" goto init\r\n'
+          'echo %*> "%~dp0started.txt"\r\nexit /b 0\r\n'
+          ':init\r\n'
+          'findstr "^" > "%~dp0pasted.txt"\r\n'
+          'if "%5"=="zz" echo yamabiko: no such country>&2\r\n'
+          'if "%5"=="zz" exit /b 1\r\n'
+          'echo socks-listen = "127.0.0.1:1080"> %3\r\n');
+    final l = CoreLauncher(core.path, '${dir.path}\\first\\yamabiko.toml',
+        first: true);
+    await expectLater(
+        l.begin('tsubasa://pw@192.0.2.1:15300', home: 'zz', withSystem: false),
+        throwsA(isA<StartFailed>()
+            .having((e) => '$e', 'what it says', 'no such country')));
+    expect(File(l.config).existsSync(), isFalse);
+    final now = await l.begin('tsubasa://pw@192.0.2.1:15300',
+        home: '', withSystem: false);
+    expect(File('${dir.path}\\pasted.txt').readAsStringSync().trim(),
+        'tsubasa://pw@192.0.2.1:15300');
+    expect((now.config, now.first), (l.config, false));
+    final started = File('${dir.path}\\started.txt');
+    for (var i = 0; i < 40 && !started.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    expect(started.readAsStringSync(), contains('-config'));
   }, skip: !Platform.isWindows);
 
   test('a start that fails is said, with what the system said', () async {
@@ -97,12 +155,12 @@ void main() {
     expect(args, [
       '-e',
       // ignore: lines_longer_than_80_chars
-      'do shell script "\'/Applications/It\'\\\\\'\'s \\"here\\"/Yamabiko.app/Contents/Helpers/yamabiko\' -config \'/Users/me/Library/Application Support/yamabiko/yamabiko.toml\' > /dev/null 2>&1 &" with administrator privileges'
+      'do shell script "\'/Applications/It\'\\\\\'\'s \\"here\\"/Yamabiko.app/Contents/Helpers/yamabiko\' -config \'/Users/me/Library/Application Support/yamabiko/yamabiko.toml\' -log \'/Users/me/Library/Application Support/yamabiko/yamabiko.log\' > /dev/null 2>&1 &" with administrator privileges'
     ]);
     final (plain, given) =
         l.command(windows: false, mac: true, withRights: false);
     expect(plain, l.core);
-    expect(given, ['-config', l.config]);
+    expect(given, ['-config', l.config, '-log', l.log]);
   });
 
   test('what the shell is told starts yamabiko with its configuration',
@@ -121,6 +179,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 250));
     }
     expect(given.existsSync(), isTrue, reason: 'yamabiko was not started');
-    expect(given.readAsStringSync().trim(), '-config\n${l.config}');
+    expect(given.readAsStringSync().trim(),
+        '-config\n${l.config}\n-log\n${l.log}');
   }, skip: Platform.isWindows);
 }
