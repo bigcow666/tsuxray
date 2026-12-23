@@ -5,6 +5,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -12,10 +13,15 @@ import (
 // nothing on the other mode's path consults it. Flags whose help names a mode
 // but which the other mode also reads (-reorder: both ends resequence what they
 // receive; -report and -autotune: they also turn on the delivery reports the
-// peer measures by) are not here, so they draw no warning.
+// peer measures by; -tail-repair and -max-rate: a client's stream connection
+// sends as a server's does) are not here, so they draw no warning.
 var (
 	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password", "block-ipv6"}
-	serverOnlyFlags = []string{"listen", "streams", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "client-to-client"}
+	serverOnlyFlags = []string{"listen", "streams", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "client-to-client", "link"}
+
+	// Flags that work and are left out of the help and the documentation: the
+	// TCP stream transport, which is retired.
+	retiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}
 )
 
 // wrongModeFlags lists a warning for each flag set (on the command line or by
@@ -66,7 +72,11 @@ func usageByMode(fs *flag.FlagSet) func() {
 		lists[i] = flag.NewFlagSet("", flag.ContinueOnError)
 		lists[i].SetOutput(fs.Output())
 	}
-	fs.VisitAll(func(f *flag.Flag) { lists[which[f.Name]].Var(f.Value, f.Name, f.Usage) })
+	fs.VisitAll(func(f *flag.Flag) {
+		if !slices.Contains(retiredFlags, f.Name) {
+			lists[which[f.Name]].Var(f.Value, f.Name, f.Usage)
+		}
+	})
 	return func() {
 		w := fs.Output()
 		fmt.Fprintln(w, "Usage: tsubasa-tun -mode client|server [options]")
