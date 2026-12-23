@@ -59,6 +59,10 @@ public class CoreService extends Service {
     // 智能 DNS 解析失败已自动关闭, 待 MainActivity 弹窗提示并同步
     // 开关 UI (后台时先关开关+重启连接, 回前台再提示)。
     public static volatile boolean smartDnsAutoOffPending = false;
+    // 未忽略电池优化: 连接时检测置位, MainActivity 提示
+    // (7 天节流一次; Doze 下 WakeLock 被系统忽略, 白名单
+    // 才豁免)。
+    public static volatile boolean batteryPromptPending = false;
     public static volatile boolean switchSuccess = false;
     public static volatile long switchDoneAt = 0;
     // 切换代次: 每次发 RESTART intent 前由 MainActivity 取新代次,
@@ -498,6 +502,14 @@ public class CoreService extends Service {
                 LogBus.add(line);
                 onTunLogLine(line);
             }
+        } else if ("transport-udp".equals(kind)
+                || "transport-tcp".equals(kind)
+                || "smart-dns-failed".equals(kind)
+                || "stream-zombie-restart".equals(kind)) {
+            // 结构化状态事件直达: 复用日志解析同一判定入口
+            // (detail 带原日志行); 随后 logbatch 日志行再解析
+            // 一次作兜底, 各判定本身幂等/有冷却。
+            if (line != null && !line.isEmpty()) onTunLogLine(line);
         } else if ("starting".equals(kind)) {
             if (token == tunToken) setTunState("starting");
         } else if ("started".equals(kind)) {
@@ -513,6 +525,31 @@ public class CoreService extends Service {
             if (token == tunToken) onVpnRevoked();
         } else if ("failed".equals(kind)) {
             if (token == tunToken) {
+                if (line != null && line.contains("via-guard")
+                        && !switchInProgress) {
+                    // via 配置守卫拒绝 (自启/恢复旧配置): 确定性
+                    // 配置错误, 退避重启只会死循环。停掉期望
+                    // 状态, 等用户打开 App 改 UDP 再手动连。
+                    LogBus.add("via 守卫拦截启动, 已停止自动恢复: "
+                            + line);
+                    stopEpoch++;
+                    stopRequested = true;
+                    noNetworkSuspended = false;
+                    pendingRestart = null;
+                    setDesiredRunning(false);
+                    tunnelTransport = "";
+                    Stack a = active;
+                    if (a != null) {
+                        a.ready = false;
+                        a.listening = false;
+                        a.transport = "";
+                    }
+                    setTunState("failed");
+                    stopAll();
+                    updateNotificationText("TsuXray 未连接",
+                            "中转配置不对, 请打开 App 改 UDP 后连接");
+                    return;
+                }
                 boolean mismatch = line != null
                         && line.contains("gojni-mismatch");
                 boolean runFailed = line != null
@@ -1037,6 +1074,7 @@ public class CoreService extends Service {
         zombieDeferredNoNetwork = false;
         active = spec;
         running = true;
+        checkBatteryWhitelistOnce();
         // 手动连接 (带 specSet) 重置窗口间隔; 开机/系统恢复走自动间隔。
         ensureWakeLock(intent != null && intent.hasExtra("specSet"));
         startStack(spec, false);
@@ -1146,6 +1184,38 @@ public class CoreService extends Service {
     // 持 (集成核心与 hev 都在 :tun, 主进程锁保不住核心进程),
     // 开关值经 startTun intent / ACTION_WAKELOCK 传 :tun。
     // 断开/停止在 stopAll 释放窗口锁, 进程被杀系统回收。
+    // 连接时检测电池优化白名单: 未忽略提示, 7 天节流
+    // 一次 (持久化上次提示时刻, 故意开后台限制测试时不每次
+    // 连接都弹), 不自动改设置。MainActivity 消费
+    // batteryPromptPending。已忽略时清节流记录, 日后被撤销
+    // 能立即再提示; 时钟回拨不让节流卡死。
+    private void checkBatteryWhitelistOnce() {
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm == null) return;
+            SharedPreferences prefs =
+                    getSharedPreferences("cfg", MODE_PRIVATE);
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                if (prefs.contains("battery_prompt_last_ms")) {
+                    prefs.edit().remove("battery_prompt_last_ms")
+                            .apply();
+                }
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long last = prefs.getLong("battery_prompt_last_ms", 0);
+            if (last > 0 && now >= last
+                    && now - last < 7L * 24 * 60 * 60 * 1000) {
+                return;
+            }
+            prefs.edit().putLong("battery_prompt_last_ms", now)
+                    .apply();
+            batteryPromptPending = true;
+            LogBus.add("提示: 未忽略电池优化, 熄屏 Doze 可能冻结"
+                    + "隧道 (设置里可忽略电池优化, 7 天内不再提示)");
+        } catch (Exception ignored) {}
+    }
+
     private void ensureWakeLock() { ensureWakeLock(false); }
 
     private void ensureWakeLock(boolean manualReset) {
@@ -1964,9 +2034,10 @@ public class CoreService extends Service {
         try {
             String text = new String(java.nio.file.Files.readAllBytes(
                     cfg.toPath()), StandardCharsets.UTF_8);
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                    "(?m)^\\s*transport\\s*=\\s*\"([^\"]+)\"").matcher(text);
-            if (m.find()) return m.group(1).trim().toLowerCase();
+            // 核心口径解码 (大小写/转义/裸值都认), 只认顶层键。
+            String v = ViaGuard.topValue(text, "transport");
+            if (v != null && !v.trim().isEmpty())
+                return ViaGuard.normalizeTransport(v);
         } catch (Exception ignored) {}
         return "auto";
     }
@@ -2155,8 +2226,8 @@ public class CoreService extends Service {
                     + "\"port\":" + s.userPort + ",\"protocol\":\"socks\","
                     + "\"settings\":{\"auth\":\"noauth\",\"udp\":true}}],"
                     + "\"outbounds\":[{\"tag\":\"fwd-out\",\"protocol\":\"socks\","
-                    + "\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\","
-                    + "\"port\":" + target + "}]}}]}";
+                    + "\"settings\":{\"address\":\"127.0.0.1\","
+                    + "\"port\":" + target + "}}]}";
             File f = new File(getFilesDir(), "forwarder.json");
             try (FileOutputStream out = new FileOutputStream(f)) {
                 out.write(cfg.getBytes(StandardCharsets.UTF_8));
@@ -2295,7 +2366,7 @@ public class CoreService extends Service {
                         "(\"tag\":\"v6-in\",\"listen\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
                         "$1" + newV6);
                 out = out.replaceAll(
-                        "(\"tag\":\"v6loop\",\"protocol\":\"socks\",\"settings\":\\{\"servers\":\\[\\{\"address\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
+                        "(\"tag\":\"v6loop\",\"protocol\":\"socks\",\"settings\":\\{\"address\":\"127\\.0\\.0\\.1\",\"port\":)\\d+",
                         "$1" + newV6);
             }
             boolean ok = (!xrayBad || parseCfgPort(out, "socks-in") == newXray)

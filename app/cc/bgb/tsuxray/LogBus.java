@@ -5,6 +5,7 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.io.BufferedWriter;
 import java.io.File;
@@ -186,8 +187,11 @@ public final class LogBus {
     }
 
     private static String stamp(String line) {
+        // 墙钟 + 单调时钟 (elapsedRealtime 毫秒): 竞态验收按
+        // 单调时间排序, 墙钟跳变/跨进程广播乱序可判读。
         return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
-                + " " + line;
+                + " [mono=" + SystemClock.elapsedRealtime() + "] "
+                + line;
     }
 
     public static synchronized void setListener(Listener l) { listener = l; }
@@ -358,8 +362,9 @@ public final class LogBus {
                 int myHi = Integer.parseInt(m.group(4));
                 if (peerHi < myLo) {
                     return "服务端旧版 (空口 v" + peerHi + "), 本 App 空口 v"
-                            + myLo + ": 须升级服务端 (s.sh 菜单 12 切 310.29"
-                            + " 或一键更新), 或切回旧 App";
+                            + myLo + ": 须升级服务端 (s.sh 菜单 12 切 310.34"
+                            + " 或一键更新)。310.29以后服务端须配 v0.2.0.0"
+                            + " 及以后客户端, 旧客户端用 301.01 档";
                 }
                 if (peerLo > myHi) {
                     return "服务端新版 (空口 v" + peerLo + "), 本 App 空口 v"
@@ -367,8 +372,8 @@ public final class LogBus {
                 }
             }
         } catch (Exception ignored) {}
-        return "服务端与 App 空口版本不符, 两端须同代 (310 配 310 服务端,"
-                + " 旧 App 配 301.01 服务端)";
+        return "服务端与 App 空口版本不符, 两端须同代 (310.29以后服务端"
+                + " 须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档)";
     }
 
     public static void add(String line) {

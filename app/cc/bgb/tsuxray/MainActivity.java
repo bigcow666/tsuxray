@@ -45,11 +45,14 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.inputmethod.InputMethodManager;
 import android.view.View;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.WindowInsets;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -244,9 +247,9 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (310.29)";
-    private static final String VER_TSUBASA = "tsubasa (310.29)";
-    private static final String VER_XRAY_BUILTIN = "v26.11.9";
+    private static final String VER_YAMABIKO = "yamabiko (310.34)";
+    private static final String VER_TSUBASA = "tsubasa (310.34)";
+    private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
     private static final String DEFAULT_DNS_DIRECT = "https://223.5.5.5/dns-query";
@@ -292,6 +295,14 @@ public class MainActivity extends Activity {
     // nodes
     private LinearLayout nodeList;
     private boolean testingAll;
+    // 节点长按拖动排序状态 (无上下按钮): 长按起拖, 松手落盘。
+    private boolean nodeDragging;
+    private int nodeDragFrom = -1;
+    private int nodeDragTo = -1;
+    private float nodeDragStartRawY;
+    private float nodeDragLastRawY;
+    private View nodeDragRow;
+    private ScrollView nodeDragScroll;
     // log
     private TextView logView;
     private ScrollView logScroll;
@@ -727,6 +738,10 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
+        TextView coreNote = text("新版核心，服务端需用户自行同步升级到310.29以上", 12, ACCENT, true);
+        coreNote.setPadding(dp(4), 0, dp(4), dp(10));
+        coreNote.setLineSpacing(0, 1.15f);
+        page.addView(coreNote);
 
         LinearLayout stateCard = new LinearLayout(this);
         stateCard.setOrientation(LinearLayout.VERTICAL);
@@ -966,7 +981,7 @@ public class MainActivity extends Activity {
         nodeList.setOrientation(LinearLayout.VERTICAL);
         page.addView(nodeList);
 
-        TextView note = text("点选节点 · 点延迟测速 · 长按更多操作",
+        TextView note = text("点选节点 · 点延迟测速 · 长按拖动排序 · ⋮ 更多操作",
                 12, SUB, false);
         note.setPadding(dp(4), dp(2), dp(4), dp(12));
         page.addView(note);
@@ -2587,8 +2602,26 @@ public class MainActivity extends Activity {
             more.setOnClickListener(v -> showNodeMenu(v, idx, n));
             row.addView(more);
 
+            // 长按拖动排序 (更多操作走右侧 ⋮): 长按起拖,
+            // 拖动中邻行让位预览, 松手才改顺序并落盘。
+            row.setOnTouchListener((v, ev) -> {
+                nodeDragLastRawY = ev.getRawY();
+                if (!nodeDragging || nodeDragRow != v) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_MOVE:
+                        moveNodeDrag(ev.getRawY());
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        endNodeDrag(ev.getActionMasked()
+                                == MotionEvent.ACTION_UP);
+                        return true;
+                    default:
+                        return true;
+                }
+            });
             row.setOnLongClickListener(v -> {
-                showNodeMenu(v, idx, n);
+                startNodeDrag(v, idx);
                 return true;
             });
             row.setOnClickListener(v -> {
@@ -2602,6 +2635,132 @@ public class MainActivity extends Activity {
             });
             nodeList.addView(row);
         }
+    }
+
+    // ---------- 节点长按拖动排序 ----------
+    // 数据顺序就是 nodes 数组顺序, saveNodes 落盘, 重启保留。
+    // 拖动中只做视觉让位, 松手一次性重排数组并落盘;
+    // 选中节点跟随同一节点, 不因排序误切/重连。
+    private void startNodeDrag(View row, int idx) {
+        if (nodes.length() < 2) return;
+        nodeDragging = true;
+        nodeDragFrom = idx;
+        nodeDragTo = idx;
+        nodeDragRow = row;
+        nodeDragStartRawY = nodeDragLastRawY;
+        nodeDragScroll = null;
+        ViewParent p = row.getParent();
+        while (p instanceof View) {
+            if (p instanceof ScrollView) {
+                nodeDragScroll = (ScrollView) p;
+                break;
+            }
+            p = ((View) p).getParent();
+        }
+        if (row.getParent() != null)
+            row.getParent().requestDisallowInterceptTouchEvent(true);
+        row.setElevation(dp(12));
+        row.setAlpha(0.96f);
+        row.setScaleX(1.02f);
+        row.setScaleY(1.02f);
+        row.bringToFront();
+        row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+    }
+
+    private void moveNodeDrag(float rawY) {
+        if (nodeDragRow == null || nodeList == null) return;
+        // 拖到滚动区上下边缘时自动滚动, 同步修正拖动原点,
+        // 让被拖行始终跟手指。
+        if (nodeDragScroll != null) {
+            int[] loc = new int[2];
+            nodeDragScroll.getLocationOnScreen(loc);
+            int top = loc[1];
+            int bottom = top + nodeDragScroll.getHeight();
+            int edge = dp(72);
+            int step = dp(14);
+            if (rawY < top + edge && nodeDragScroll.getScrollY() > 0) {
+                nodeDragScroll.scrollBy(0, -step);
+                nodeDragStartRawY += step;
+            } else if (rawY > bottom - edge) {
+                int before = nodeDragScroll.getScrollY();
+                nodeDragScroll.scrollBy(0, step);
+                nodeDragStartRawY -= nodeDragScroll.getScrollY() - before;
+            }
+        }
+        float dy = rawY - nodeDragStartRawY;
+        nodeDragRow.setTranslationY(dy);
+        float center = nodeDragRow.getTop() + dy
+                + nodeDragRow.getHeight() / 2f;
+        int target = 0;
+        for (int i = 0; i < nodeList.getChildCount(); i++) {
+            if (i == nodeDragFrom) continue;
+            View child = nodeList.getChildAt(i);
+            float childCenter = child.getTop() + child.getHeight() / 2f;
+            if (childCenter < center) target++;
+        }
+        nodeDragTo = Math.max(0,
+                Math.min(target, nodeList.getChildCount() - 1));
+        int slot = nodeDragRow.getHeight() + dp(10);
+        for (int i = 0; i < nodeList.getChildCount(); i++) {
+            if (i == nodeDragFrom) continue;
+            View child = nodeList.getChildAt(i);
+            float shift = 0;
+            if (nodeDragFrom < nodeDragTo
+                    && i > nodeDragFrom && i <= nodeDragTo) shift = -slot;
+            else if (nodeDragTo < nodeDragFrom
+                    && i >= nodeDragTo && i < nodeDragFrom) shift = slot;
+            child.setTranslationY(shift);
+        }
+    }
+
+    private void endNodeDrag(boolean commit) {
+        int from = nodeDragFrom;
+        int to = nodeDragTo;
+        nodeDragging = false;
+        nodeDragRow = null;
+        nodeDragScroll = null;
+        nodeDragFrom = -1;
+        nodeDragTo = -1;
+        if (nodeList != null) {
+            for (int i = 0; i < nodeList.getChildCount(); i++) {
+                View child = nodeList.getChildAt(i);
+                child.setTranslationY(0);
+                child.setAlpha(1f);
+                child.setScaleX(1f);
+                child.setScaleY(1f);
+            }
+        }
+        if (!commit || from < 0 || to < 0 || from == to
+                || from >= nodes.length() || to >= nodes.length()) {
+            rebuildNodeList();
+            return;
+        }
+        JSONObject moved = nodes.optJSONObject(from);
+        if (moved == null) {
+            rebuildNodeList();
+            return;
+        }
+        JSONArray reordered = new JSONArray();
+        for (int i = 0; i < nodes.length(); i++) {
+            if (i == from) continue;
+            JSONObject item = nodes.optJSONObject(i);
+            if (item != null) reordered.put(item);
+        }
+        // 插入到目标位 (to 是最终下标)。
+        JSONArray result = new JSONArray();
+        for (int i = 0; i < reordered.length(); i++) {
+            if (i == to) result.put(moved);
+            result.put(reordered.optJSONObject(i));
+        }
+        if (to >= reordered.length()) result.put(moved);
+        nodes = result;
+        // 选中跟随同一节点。
+        if (nodeSel == from) nodeSel = to;
+        else if (from < nodeSel && nodeSel <= to) nodeSel--;
+        else if (to <= nodeSel && nodeSel < from) nodeSel++;
+        saveNodes();
+        rebuildNodeList();
+        refreshHome();
     }
 
 
@@ -3246,6 +3405,20 @@ public class MainActivity extends Activity {
         editRow(tunnelForm, "隧道地址", nodeTunAddrEdit);
         editNote(tunnelForm,
                 "空=10.9.0.2; 互通时各设备填不同, 如 10.9.0.3。");
+        // 中转可选项: 空=直连; 填链密码=官方加密链, 服务器
+        // 地址填中转机, 连接密钥仍是出口服务器的。
+        // 回填生效链密码 (含旧 TOML via-password), 保真不 trim。
+        EditText nodeViaEdit = input(old == null ? ""
+                : effectiveVia(old), "空=直连");
+        styleEditInput(nodeViaEdit);
+        editRow(tunnelForm, "中转链密码", nodeViaEdit);
+        editNote(tunnelForm, "空=直连; 填链密码=官方加密链, "
+                + "服务器地址填中转机。链密码整条链同一个: 中转机、"
+                + "落地机、App 都填同一个; 连接密钥是落地机的。"
+                + "伪装须与中转/落地一致 (中转机、落地机、App "
+                + "同一种伪装与域名); 传输只能 UDP, 不能 TCP/auto/"
+                + "faketcp, 也不能配 TLS 伪装; 中转 MTU 自动"
+                + " (默认 1343, 改了 mtu 跟着变)。");
 
         // 常用参数 + 高级 TOML 粘贴: 高级表单堆已删, 常用只留
         // max-rate/hop (paths/伪装在上面隧道参数区下拉调);
@@ -3304,13 +3477,30 @@ public class MainActivity extends Activity {
                 try {
                     int rm = Math.min(2, Math.max(0,
                             prefs.getInt("ruleMode", 0)));
+                    // 预填跟当前表单走: 已填中转链密码时传输
+                    // 必须是 udp (预填 auto 保存会被 via 守卫拦,
+                    // 看着像 TOML 坑人); 伪装跟单选走。
+                    int dNow = nodeDisguiseSpinner
+                            .getSelectedItemPosition();
+                    boolean viaNow = !nodeViaEdit.getText()
+                            .toString().isEmpty();
+                    String tNow = viaNow ? "udp" : TRANSPORTS[
+                            nodeTransportSpinner
+                                    .getSelectedItemPosition()];
                     initial = old == null
                             ? "# 当前默认配置, 改完保存以这里为准\n"
-                                    + "transport = \"auto\"\npaths = 4\n"
-                                    + "look = \"quic\"\n"
-                                    + "# look-name = \"\"  # 伪装域名必填，自己填\n\n"
-                                    + "[fec]\nenabled = true\n\n[obfs]\n"
-                                    + "enabled = false\n"
+                                    + "transport = \"" + tNow + "\"\n"
+                                    + "paths = 4\n"
+                                    + (dNow == 1 ? "look = \"quic\"\n"
+                                            : dNow == 2
+                                                    ? "look = \"tls\"\n"
+                                                    : "")
+                                    + (dNow == 1 || dNow == 2
+                                            ? "# look-name = \"\"  # 伪装域名必填，自己填\n"
+                                            : "")
+                                    + "\n[fec]\nenabled = true\n\n[obfs]\n"
+                                    + "enabled = " + (dNow == 3)
+                                    + "\n"
                             : "# 当前生效配置 (密码/服务器等身份字段已省略, 保存时自动忽略)\n"
                                     + buildConfigToml(old,
                                             old.optString("server", ""),
@@ -3552,9 +3742,17 @@ public class MainActivity extends Activity {
                         n.put("server", srv);
                         n.put("password", password.getText().toString());
                         if ("tsubasa".equals(type)) {
-                            // 隧道不用 params, 原样保留不丢。
-                            n.put("params", new JSONObject(
-                                    oldParams.toString()));
+                            // 隧道 params 原样保留, 中转链密码以
+                            // 编辑框为准 (空=直连, 删键; 保真不
+                            // trim, 首尾空格是密码本身)。
+                            JSONObject tp2 = new JSONObject(
+                                    oldParams.toString());
+                            tp2.remove("via-password");
+                            String viaIn = nodeViaEdit.getText()
+                                    .toString();
+                            if (viaIn.isEmpty()) tp2.remove("via");
+                            else tp2.put("via", viaIn);
+                            n.put("params", tp2);
                         } else {
                             String net = NET_TYPES[
                                     netSpinner.getSelectedItemPosition()];
@@ -3608,8 +3806,13 @@ public class MainActivity extends Activity {
                             }
                             JSONObject advancedParams = parseQuery(
                                     advanced.getText().toString().trim());
-                            n.put("params", assembleParams(oldParams,
-                                    advancedParams, visible));
+                            JSONObject assembled = assembleParams(
+                                    oldParams, advancedParams, visible);
+                            // 非 tsubasa 节点残留链密码清掉, 不存
+                            // 不导出 (切类型带过来的也清)。
+                            assembled.remove("via");
+                            assembled.remove("via-password");
+                            n.put("params", assembled);
                         }
                         n.put("fec", nodeFecSwitch.isChecked());
                         // 伪装单选: 只有选 obfs 才 obfs 开, 其余恒关。
@@ -3692,17 +3895,68 @@ public class MainActivity extends Activity {
                                                 "look", "").trim()));
                         if (!advTomlText.isEmpty())
                             validateAdvToml(advTomlText, adv);
+                        // TOML via-password 迁移生效: 整份官方
+                        // 配置粘贴的链密码进 params.via (编辑框
+                        // 为空时采用, 不静默不开), TOML 里剥掉
+                        // 只留一份防导出带旧密码。编辑框与新粘贴
+                        // 不一致明说拦截; 旧节点 TOML 未改动时以
+                        // 编辑框为准 (回填的就是它)。
+                        {
+                            String tomlVia = advTomlTopValueRaw(
+                                    advTomlText, "via-password");
+                            adv.remove("via-password");
+                            if (tomlVia != null
+                                    && !tomlVia.isEmpty()) {
+                                advTomlText = ViaGuard.stripTopKey(
+                                        advTomlText, "via-password")
+                                        .trim();
+                                if ("tsubasa".equals(type)) {
+                                    JSONObject pp = n.optJSONObject(
+                                            "params");
+                                    String boxVia = pp == null ? ""
+                                            : pp.optString("via", "");
+                                    String oldTomlVia = old == null
+                                            ? null
+                                            : advTomlTopValueRaw(old
+                                                    .optString(
+                                                            "advToml",
+                                                            ""),
+                                                    "via-password");
+                                    if (boxVia.isEmpty()) {
+                                        pp.put("via", tomlVia);
+                                        toast("高级 TOML 的 "
+                                                + "via-password 已生效"
+                                                + "为中转链密码");
+                                    } else if (!boxVia.equals(tomlVia)
+                                            && !tomlVia.equals(
+                                                    oldTomlVia)) {
+                                        throw new Exception(
+                                                "中转链密码不一致: "
+                                                + "编辑框与高级 TOML "
+                                                + "via-password 不是"
+                                                + "同一个, 请只留一个");
+                                    }
+                                }
+                            }
+                        }
                         // 常用/保留值先校验类型, 坏值保存时就报。
                         advFormToToml(adv);
                         n.put("adv", adv);
                         n.put("advMode", advTomlText.isEmpty()
                                 ? "form" : "both");
                         n.put("advToml", advTomlText);
+                        // via 统一校验 (保存): 按生效传输判
+                        // (高级 TOML transport 优先于下拉框),
+                        // via 非空只能 udp, TOML 写 tcp/auto/
+                        // faketcp 也拦, 不许绕过下拉框保存。
+                        validateViaTransport(n);
                         // look 与 obfs 不共用 (官方): look 开自动关 obfs。
                         // 粘贴优先: 先认粘贴里的 look/look-name。
-                        String look = advTomlTopValue(advTomlText, "look");
+                        String look = advTomlTopValue(advTomlText, "look")
+                                .toLowerCase(Locale.ROOT);
                         if (look.isEmpty())
-                            look = adv.optString("look", "").trim();
+                            look = adv.optString("look", "").trim()
+                                    .toLowerCase(Locale.ROOT);
                         if (!look.isEmpty() && !"none".equals(look)) {
                             if (!adv.optString("tcp-sni", "").trim()
                                             .isEmpty()
@@ -3721,7 +3975,8 @@ public class MainActivity extends Activity {
                             // TCP 向; 配错核心启动直接拒, 保存时就拦。
                             String effTransport = androidTransport(
                                     advTomlTopValue(
-                                            advTomlText, "transport"));
+                                            advTomlText, "transport")
+                                            .toLowerCase(Locale.ROOT));
                             if (effTransport.isEmpty())
                                 effTransport = TRANSPORTS[
                                         nodeTransportSpinner
@@ -4203,6 +4458,10 @@ public class MainActivity extends Activity {
 
     private void tickLoop() {
         checkSmartDnsAutoOff();
+        if (CoreService.batteryPromptPending) {
+            CoreService.batteryPromptPending = false;
+            toast("未忽略电池优化, 熄屏可能断连 (设置里可忽略)");
+        }
         pollStatus();
         statusHandler.postDelayed(tickRunnable, 1000);
     }
@@ -4556,20 +4815,32 @@ public class MainActivity extends Activity {
         return new double[]{rec + res, rec, res};
     }
 
-    // 一本账显示选数: 窗口 Δexpected 够门槛用窗口差分, 不足
-    // (刚连接/流量稀疏/小样本) 用累计直算真实比例, 不假 0
-    // 不 --; 累计 expected=0 才回 null 显示 --。无 dl 字段
-    // (下载版旧核心) 回 null, 调用方回退 FEC 旧口径。
+    // 一本账显示选数: 主页以累计 (recovered+missing)/expected
+    // 为准; 窗口差分只在 Δexpected 够大 (>=50 且 >=minDelta)
+    // 且 Δrecovered>=0、Δmissing>=0、两者和不超 Δexpected
+    // 时才用 (填洞期 Δrecovered 超分母、Δmissing 为负,
+    // 窗口率会冲到 80%+ 假丢包, 此时退累计封顶 100)。
+    // 累计 expected=0 才回 null 显示 --, 小样本累计直算
+    // 真实比例不假 0。无 dl 字段 (下载版旧核心) 回 null,
+    // 回退 FEC 旧口径。
     static double[] dlDisplayRates(boolean hasDl, boolean hasWindow,
                                    long winExpected, long winRecovered,
                                    long winMissing, long cumExpected,
                                    long cumRecovered, long cumMissing,
                                    long minDelta) {
         if (!hasDl) return null;
-        if (hasWindow && winExpected > 0 && winExpected >= minDelta) {
+        if (hasWindow && winExpected >= Math.max(50, minDelta)
+                && winRecovered >= 0 && winMissing >= 0
+                && winRecovered + winMissing <= winExpected) {
             return dlRates(winExpected, winRecovered, winMissing);
         }
-        return dlRates(cumExpected, cumRecovered, cumMissing);
+        double[] cum = dlRates(cumExpected, cumRecovered, cumMissing);
+        if (cum != null) {
+            for (int i = 0; i < cum.length; i++) {
+                cum[i] = Math.min(100, cum[i]);
+            }
+        }
+        return cum;
     }
 
     // 一本账计数倒退判定 (清窗): expected/direct/recovered
@@ -5383,6 +5654,15 @@ public class MainActivity extends Activity {
             toast("节点密码为空");
             return false;
         }
+        // 启动前统一校验: 存量 via+非 udp 节点 (旧版保存/导入
+        // 进来的) 不许启动, 先改 UDP 再连, 不等核心拒启。
+        try {
+            validateViaTransport(n);
+        } catch (Exception e) {
+            toast(e.getMessage());
+            LogBus.add("启动拦截: " + e.getMessage());
+            return false;
+        }
         try {
             parseManualRules(prefs.getString("manualRules", ""));
         } catch (Exception e) {
@@ -5466,7 +5746,8 @@ public class MainActivity extends Activity {
                     + RULE_MODES[ruleMode] + " (android.mode="
                     + new String[]{"split", "global", "direct"}[ruleMode]
                     + "), control=127.0.0.1:" + specControlPort
-                    + ", MTU 1380, 更新走临时 SOCKS");
+                    + ", MTU " + (viaOn(n) ? viaTunMtu(n) : 1380)
+                    + ", 更新走临时 SOCKS");
             int ipv6Mode = ipv6ModePref();
             try {
                 LogBus.add("手动分流规则 " + parseManualRules(
@@ -5505,9 +5786,10 @@ public class MainActivity extends Activity {
                             + " (UDP 生效, TCP 回退时不生效;"
                             + " control paths 数组长度可核对)"
                             + advSummaryBits(n));
-            if (!nodeParams(n).optString("via", "").trim().isEmpty())
-                LogBus.add("警告: 链接 via 中继链参数 App 暂未生效"
-                        + " (只透传保留, 本次直连服务器)");
+            if (viaOn(n))
+                LogBus.add("中转: 官方加密链, 服务器地址是第一台"
+                        + "中转机, MTU " + viaTunMtu(n)
+                        + " (跟 mtu 走, 默认 1343)");
             LogBus.add(nodeCc(n)
                     ? "Copa 拥塞控制 cc 开 (实验功能, 服务端须同步 -cc)"
                     : "Copa 拥塞控制 cc 关");
@@ -5964,6 +6246,9 @@ i.putExtra("integrated", tsu);
         // transport), 生成配置强制 paths=1, 节点存的 paths 不动,
         // 切回 udp/auto 恢复节点值。
         boolean singlePath = singlePathTransport(node);
+        // 生效链密码保真 (含 TOML via-password 迁移生效)。
+        String viaPw = effectiveVia(node);
+        boolean viaOn = !viaPw.isEmpty();
         String topLines = advLines(node, "");
         String pasteTop = advTomlTop(node);
         // look 有效时不写 tcp-sni (核心校验两者冲突直接拒启):
@@ -5981,6 +6266,10 @@ i.putExtra("integrated", tsu);
             topLines = stripTopKeyLine(topLines, "tun-mtu");
             pasteTop = stripTopKeyLine(pasteTop, "tun-mtu");
         }
+        // 链密码只写一遍 (生效值, 见 via-password 行): 粘贴/
+        // 表单里的旧行剥掉防重复键与旧密码残留。
+        topLines = ViaGuard.stripTopKey(topLines, "via-password");
+        pasteTop = ViaGuard.stripTopKey(pasteTop, "via-password");
         if (singlePath) {
             topLines = stripTopKeyLine(topLines, "paths");
             pasteTop = stripTopKeyLine(pasteTop, "paths");
@@ -5992,7 +6281,11 @@ i.putExtra("integrated", tsu);
                 + (integrated && "tunnel".equals(effectiveRouteIpv6(node))
                         ? "," + nodeTunAddr6(node) + "/64" : "")
                 + "\"\n")
-                + (integrated ? "tun-mtu = 1380\n" : "")
+                + (integrated ? "tun-mtu = "
+                        + (viaOn ? viaTunMtu(node) : 1380)
+                        + "\n" : "")
+                + (viaOn && !forDisplay ? "via-password = \""
+                        + tomlEscape(viaPw) + "\"\n" : "")
                 // 粘贴优先: 粘贴里写了 transport 就用粘贴的 (advTomlTop
                 // 拼入), 表单行不重复写; 没写才用节点表单。
                 + (advTomlHasKey(node, "transport") ? ""
@@ -6076,6 +6369,7 @@ i.putExtra("integrated", tsu);
                              int port, int controlPort, String file,
                              boolean integrated)
             throws Exception {
+        validateViaTransport(node);
         enforceGojniCapability("写配置前", false);
         int ruleMode = Math.min(2, Math.max(0, prefs.getInt("ruleMode", 0)));
         String androidMode = new String[]{"split", "global", "direct"}[ruleMode];
@@ -6304,11 +6598,17 @@ i.putExtra("integrated", tsu);
                 + "{\"tag\":\"direct\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"" + (ipv6Mode == 2 ? "UseIP" : "UseIPv4") + "\"}}},"
                 + "{\"tag\":\"dns-out\",\"protocol\":\"dns\"},"
                 // block 不能用 blackhole: 它接住连接吞数据挂等超时, App 不回退
-                // IPv4 (真机 YouTube 连不上反复重试 IPv6)。freedom finalRules
+                // IPv4 (真机 YouTube 连不上反复重试 IPv6)。freedom firewall
                 // 无条件 block + delay:0 立即关闭逼回退; 进 block 出站的目标
                 // 本就该拒 (IPv6 拦截), 无条件全拦也不会误放行域名目标直连。
+                // 内置 26.12.22 只写 firewall; 下载的旧/未知核心双写:
+                // 26.11.9 不认 firewall 只认 finalRules, 只写 firewall
+                // 旧核心 block 会静默变直连; 新核心双写只多一行弃用警告。
                 + "{\"tag\":\"block\",\"protocol\":\"freedom\",\"settings\":"
-                + "{\"finalRules\":[{\"action\":\"block\",\"delay\":0}]}},"
+                + "{\"firewall\":[{\"action\":\"block\",\"delay\":0}]"
+                + ("builtin".equals(xraySelected()) ? ""
+                        : ",\"finalRules\":[{\"action\":\"block\",\"delay\":0}]")
+                + "}},"
                 // v4rewrite: freedom 本地按 UseIPv4 解析域名 (走已配置 DNS,
                 // 国外 DoH 经 proxy), 解析出的 IPv4 经 dialerProxy 交 proxy
                 // 出站拨号。本地实测假 SOCKS 上游收到 IPv4 IP 而非域名/IPv6。
@@ -6316,7 +6616,7 @@ i.putExtra("integrated", tsu);
                 + "{\"sockopt\":{\"domainStrategy\":\"UseIPv4\",\"dialerProxy\":\"proxy\"}}}"
                 + (v6loop
                         ? ",{\"tag\":\"v6loop\",\"protocol\":\"socks\",\"settings\":"
-                                + "{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":" + v6Port + "}]}}"
+                                + "{\"address\":\"127.0.0.1\",\"port\":" + v6Port + "}}"
                         : "")
                 + "],"
                 + "\"routing\":{\"domainStrategy\":\"IPIfNonMatch\",\"rules\":[" + rules + "]}}";
@@ -6342,8 +6642,26 @@ i.putExtra("integrated", tsu);
                 ? "tcp-sni = \"" + tomlEscape(host) + "\"\n" : "";
     }
 
+    // TOML 双引号串转义 (核心 Go Unquote 口径): 反斜杠/引号/
+    // 控制字符都转义, 密码含首尾空格/换行也保真不写坏行。
     private static String tomlEscape(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20 || c == 0x7F)
+                        sb.append(String.format(Locale.US,
+                                "\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     // ---------- node protocols ----------
@@ -6526,11 +6844,13 @@ i.putExtra("integrated", tsu);
                 && !n.optString("advToml", "").trim().isEmpty();
     }
 
+    // advToml 非空即生效, 不看 advMode: UI 保存只产出
+    // form+空 / both+非空, form+非空只来自导入/备份/旧数据;
+    // 若按 form 忽略, 编辑保存写 both 时 TOML 突然激活被拦
+    // (或传输突变)。统一生效后守卫在导入/恢复/启动就判。
     private static boolean advTomlMode(JSONObject n) {
-        if (n == null || n.optString("advToml", "").trim().isEmpty())
-            return false;
-        String mode = n.optString("advMode", "form");
-        return "toml".equals(mode) || "both".equals(mode);
+        return n != null
+                && !n.optString("advToml", "").trim().isEmpty();
     }
 
     // 一行里 [ ] 净增减 (忽略引号内与 # 注释后), 判多行列表续行。
@@ -6601,13 +6921,10 @@ i.putExtra("integrated", tsu);
                         line.substring(eq + 1)));
                 if (sec.isEmpty()
                         && line.substring(0, eq).trim().equals("look")) {
-                    String v = line.substring(eq + 1).trim();
-                    int hash = v.indexOf(" #");
-                    if (hash >= 0) v = v.substring(0, hash).trim();
-                    if (v.length() >= 2 && v.startsWith("\"")
-                            && v.endsWith("\""))
-                        v = v.substring(1, v.length() - 1);
-                    look = v.trim();
+                    String v = ViaGuard.decodeValue(
+                            line.substring(eq + 1));
+                    look = v == null ? ""
+                            : v.trim().toLowerCase(Locale.ROOT);
                 }
             }
         }
@@ -6673,18 +6990,21 @@ i.putExtra("integrated", tsu);
             String text = raw + "\n";
             if (obfsOff && full.equals("obfs.enabled"))
                 text = "enabled = false\n";
-            // fake-TCP 安卓要 root 用不了: 粘贴里的 faketcp 转 tcp、
-            // faketcp-auto 转 auto (回退真 TCP), 生成配置不写 fake。
-            if (full.equals("transport")) {
-                String tv = line.substring(eq + 1).trim();
-                int hash = tv.indexOf(" #");
-                if (hash >= 0) tv = tv.substring(0, hash).trim();
-                if (tv.length() >= 2 && tv.startsWith("\"")
-                        && tv.endsWith("\""))
-                    tv = tv.substring(1, tv.length() - 1);
-                String conv = androidTransport(tv.trim().toLowerCase());
-                if (!conv.equals(tv.trim().toLowerCase()))
-                    text = "transport = \"" + conv + "\"\n";
+            // transport/look 行归一成 canonical 小写引号写法:
+            // 核心认 "AUTO"/"\u0061uto"/裸 AUTO/look="QUIC",
+            // 不归一 App 各处判定与核心不一致 (via 守卫可绕)。
+            // fake-TCP 安卓要 root 用不了: faketcp 转 tcp、
+            // faketcp-auto 转 auto (回退真 TCP)。
+            if (full.equals("transport") || full.equals("look")) {
+                String dv = ViaGuard.decodeValue(
+                        line.substring(eq + 1));
+                if (dv != null) {
+                    String conv = full.equals("transport")
+                            ? androidTransport(
+                                    dv.trim().toLowerCase(Locale.ROOT))
+                            : dv.trim().toLowerCase(Locale.ROOT);
+                    text = full + " = \"" + tomlEscape(conv) + "\"\n";
+                }
             }
             depth = Math.max(0, tomlBracketDelta(
                     line.substring(eq + 1)));
@@ -6737,7 +7057,9 @@ i.putExtra("integrated", tsu);
     }
 
     // TOML 粘贴段内键的值 (fullKey 如 route.ipv6), 无则空串;
-    // 同键最后一遍为准 (粘贴优先口径)。
+    // 同键最后一遍为准 (粘贴优先口径)。值按核心口径解码
+    // (Go 转义/裸值/尾注释), 否则 "AUTO"/"\u0061uto" 这类
+    // 核心认得的写法 App 判不出, via 守卫被绕过。
     private static String advTomlSectionValue(JSONObject n,
             String fullKey) {
         if (!advTomlMode(n)) return "";
@@ -6758,39 +7080,38 @@ i.putExtra("integrated", tsu);
             String key = line.substring(0, eq).trim();
             String full = section.isEmpty() ? key : section + "." + key;
             if (!full.equals(fullKey)) continue;
-            String v = line.substring(eq + 1).trim();
-            int hash = v.indexOf(" #");
-            if (hash >= 0) v = v.substring(0, hash).trim();
-            if (v.length() >= 2 && v.startsWith("\"")
-                    && v.endsWith("\""))
-                v = v.substring(1, v.length() - 1);
-            out = v.trim();
+            String v = ViaGuard.decodeValue(line.substring(eq + 1));
+            out = v == null ? "" : v.trim();
         }
         return out;
     }
 
-    // TOML 粘贴顶层键的值 (去引号), 无则空串; 同键最后一遍为准。
+    // TOML 粘贴顶层键的值 (解码后 trim), 无则空串;
+    // 同键最后一遍为准。只认首个段头前的顶层区 (段内同名
+    // 是 section.key, 不是顶层键)。
     private static String advTomlTopValue(String toml, String key) {
-        if (toml == null) return "";
-        String out = "";
+        String v = advTomlTopValueRaw(toml, key);
+        return v == null ? "" : v.trim();
+    }
+
+    // 同上但保真不 trim (via-password 首尾空格是密码本身),
+    // 无此键返回 null (与空串值区分)。
+    private static String advTomlTopValueRaw(String toml, String key) {
+        if (toml == null) return null;
+        String out = null;
         int depth = 0;
         for (String raw : normalizeAdvToml(toml, false).split("\n")) {
             String line = raw.trim();
             if (depth > 0) { depth += tomlBracketDelta(line); continue; }
-            if (line.startsWith("[")) break;
+            if (tomlSectionName(line) != null) break;
             if (line.isEmpty() || line.startsWith("#")) continue;
             int eq = line.indexOf('=');
             if (eq < 0) continue;
             depth = Math.max(0, tomlBracketDelta(
                     line.substring(eq + 1)));
             if (!line.substring(0, eq).trim().equals(key)) continue;
-            String v = line.substring(eq + 1).trim();
-            int hash = v.indexOf(" #");
-            if (hash >= 0) v = v.substring(0, hash).trim();
-            if (v.length() >= 2 && v.startsWith("\"")
-                    && v.endsWith("\""))
-                v = v.substring(1, v.length() - 1);
-            out = v.trim();
+            String v = ViaGuard.decodeValue(line.substring(eq + 1));
+            out = v == null ? "" : v;
         }
         return out;
     }
@@ -6891,7 +7212,7 @@ i.putExtra("integrated", tsu);
     // (整段会被剥离, 见下提示)。
     private static final java.util.Set<String> ADV_KNOWN_KEYS =
             new HashSet<>(java.util.Arrays.asList(
-            "password", "server", "tun-addr", "tun", "tun-mtu", "mtu",
+            "password", "server", "tun-addr", "tun", "tun-mtu", "mtu", "via-password",
             "window", "policy", "calibrate", "pmtu", "keepalive",
             "report", "hop", "autotune", "verbose", "metrics",
             "max-rate", "conn-window", "exits", "active", "control", "control-token",
@@ -6995,20 +7316,33 @@ i.putExtra("integrated", tsu);
                 throw new Exception("高级 TOML " + full
                         + " 须填 true/false: " + v);
             if (full.equals("transport")) {
-                String tv = v;
-                if (tv.length() >= 2 && tv.startsWith("\"")
-                        && tv.endsWith("\""))
-                    tv = tv.substring(1, tv.length() - 1);
-                if (!tv.equals("udp") && !tv.equals("tcp")
-                        && !tv.equals("auto"))
+                // 大小写/转义/裸值核心都认, 归一后判 (normalize
+                // 已改写 canonical, 这里兜未归一的原文)。
+                String dv = ViaGuard.decodeValue(v);
+                if (dv == null || !ViaGuard.isKnownTransport(dv))
                     throw new Exception("高级 TOML transport 不合法: "
-                            + tv + " (udp/tcp/auto; faketcp 自动转 tcp,"
+                            + v + " (udp/tcp/auto; faketcp 自动转 tcp,"
                             + " faketcp-auto 自动转 auto)");
             }
+            if (full.equals("mtu") || full.equals("tun-mtu")) {
+                String dv = ViaGuard.decodeValue(v);
+                try {
+                    if (dv == null
+                            || Integer.parseInt(dv.trim()) <= 0)
+                        throw new NumberFormatException();
+                } catch (Exception e) {
+                    throw new Exception("高级 TOML " + full
+                            + " 须正整数: " + v);
+                }
+            }
         }
-        String lv = lookVal.replace("\"", "").trim();
+        String lvDec = ViaGuard.decodeValue(lookVal);
+        String lv = lvDec == null ? ""
+                : lvDec.trim().toLowerCase(Locale.ROOT);
         if (!lv.isEmpty() && !"none".equals(lv)
-                && !tcpSniVal.replace("\"", "").trim().isEmpty())
+                && !(ViaGuard.decodeValue(tcpSniVal) == null
+                        || ViaGuard.decodeValue(tcpSniVal)
+                                .trim().isEmpty()))
             throw new Exception("高级 TOML look 开时不能同时写 tcp-sni"
                     + " (伪装域名填 look-name)");
     }
@@ -7067,12 +7401,14 @@ i.putExtra("integrated", tsu);
     private static String nodeTransport(JSONObject n) {
         if (advTomlMode(n)) {
             String tv = androidTransport(advTomlTopValue(
-                    n.optString("advToml", ""), "transport"));
+                    n.optString("advToml", ""), "transport")
+                    .toLowerCase(Locale.ROOT));
             if ("udp".equals(tv) || "tcp".equals(tv))
                 return tv;
         }
-        String t = androidTransport(
-                n == null ? "auto" : n.optString("transport", "auto"));
+        String t = androidTransport(n == null ? "auto"
+                : n.optString("transport", "auto")
+                        .trim().toLowerCase(Locale.ROOT));
         return "udp".equals(t) || "tcp".equals(t) ? t : "auto";
     }
 
@@ -7080,11 +7416,96 @@ i.putExtra("integrated", tsu);
     private static String effectiveTransport(JSONObject n) {
         if (advTomlMode(n)) {
             String tv = androidTransport(advTomlTopValue(
-                    n.optString("advToml", ""), "transport"));
+                    n.optString("advToml", ""), "transport")
+                    .toLowerCase(Locale.ROOT));
             if ("udp".equals(tv) || "tcp".equals(tv) || "auto".equals(tv))
                 return tv;
+            // TOML 写了非法 transport: 原样返回让守卫/校验报真值,
+            // 不回退表单假装没写 (核心会拒启)。
+            String raw = advTomlTopValue(
+                    n.optString("advToml", ""), "transport");
+            if (!raw.isEmpty()) return raw.toLowerCase(Locale.ROOT);
         }
         return nodeTransport(n);
+    }
+
+    // 生效链密码 (保真不 trim, 首尾空格是密码本身): 优先
+    // params.via, 其次残留 params.via-password, 再其次高级
+    // TOML 里的 via-password (整份官方配置粘贴时生效, 不再
+    // 静默不开)。非 tsubasa 节点恒空 (残留 via 不生效不导出)。
+    private static String effectiveVia(JSONObject n) {
+        if (n == null || !"tsubasa".equals(nodeType(n))) return "";
+        String v = nodeParams(n).optString("via", "");
+        if (!v.isEmpty()) return v;
+        v = nodeParams(n).optString("via-password", "");
+        if (!v.isEmpty()) return v;
+        if (advTomlMode(n)) {
+            String tv = advTomlTopValueRaw(
+                    n.optString("advToml", ""), "via-password");
+            if (tv != null && !tv.isEmpty()) return tv;
+        }
+        return "";
+    }
+
+    // 多处链密码不一致 (params.via 与 TOML via-password 都
+    // 非空且不同): 明说拦截, 不静默用一个丢一个。
+    private static boolean viaConflict(JSONObject n) {
+        if (n == null || !"tsubasa".equals(nodeType(n))) return false;
+        java.util.Set<String> seen = new HashSet<>();
+        String a = nodeParams(n).optString("via", "");
+        if (!a.isEmpty()) seen.add(a);
+        String b = nodeParams(n).optString("via-password", "");
+        if (!b.isEmpty()) seen.add(b);
+        if (advTomlMode(n)) {
+            String tv = advTomlTopValueRaw(
+                    n.optString("advToml", ""), "via-password");
+            if (tv != null && !tv.isEmpty()) seen.add(tv);
+        }
+        return seen.size() > 1;
+    }
+
+    private static boolean viaOn(JSONObject n) {
+        return !effectiveVia(n).isEmpty();
+    }
+
+    // via 时 TUN MTU: 跟自定义 mtu 走 (粘贴优先, 其次 adv
+    // 表单, 缺省官方 1452 -> 1343), 同官方 CarriedSizes。
+    private static int viaTunMtu(JSONObject n) {
+        String mtu = advTomlMode(n) ? advTomlTopValue(
+                n.optString("advToml", ""), "mtu") : "";
+        if (mtu.isEmpty() && !advLegacyTomlOnly(n))
+            mtu = advVal(n, "mtu");
+        return ViaGuard.viaTunMtu(mtu.isEmpty() ? null : mtu);
+    }
+
+    // via 统一校验: 保存/导入/启动前/导出共用一处 (备份恢复
+    // 走 sanitize 修正, 见 sanitizeBackupNodes)。
+    // via 非空时生效传输只能 udp (链走 UDP): tcp/auto 不行,
+    // faketcp/faketcp-auto 在安卓会转 tcp/auto 同样不行。
+    // 按 effectiveTransport 判: 高级 TOML transport 优先于
+    // 节点表单/链接, 只看生效层 (表单 tcp 但 TOML udp 时
+    // 生效 udp 放行, 文案与判定一致)。
+    private static void validateViaTransport(JSONObject n)
+            throws Exception {
+        if (!viaOn(n)) return;
+        if (viaConflict(n))
+            throw new Exception("中转链密码不一致: 节点表单 via "
+                    + "与高级 TOML via-password 不是同一个, "
+                    + "请只留一个 (整条链同一个链密码)");
+        String look = nodeLook(n).trim().toLowerCase(Locale.ROOT);
+        if ("tls".equals(look))
+            throw new Exception("官方加密链中转 (via) 不能配 "
+                    + "TLS 伪装: TLS 伪装须 TCP 传输, 链只能走 "
+                    + "UDP; 请把伪装改 Chrome QUIC/obfs/关闭"
+                    + "且传输改 UDP");
+        String eff = effectiveTransport(n);
+        if (!"udp".equals(eff))
+            throw new Exception("官方加密链中转 (via) 只能配 UDP "
+                    + "传输, 当前生效 transport=" + eff
+                    + " (高级 TOML transport 优先于下拉框/链接, "
+                    + "改生效的那层; faketcp 转 tcp、"
+                    + "faketcp-auto 转 auto 也不能与 via 同用), "
+                    + "请改 UDP");
     }
 
     // tcp 只许单路, paths 必须 1 (核心校验)。
@@ -7307,8 +7728,6 @@ i.putExtra("integrated", tsu);
             sb.append(" · FEC target=").append(nodeFecTarget(n));
         if (!n.optString("advToml", "").trim().isEmpty())
             sb.append(" · TOML");
-        if (!nodeParams(n).optString("via", "").trim().isEmpty())
-            sb.append(" · via中继(未生效)");
         return sb.toString();
     }
 
@@ -7325,6 +7744,8 @@ i.putExtra("integrated", tsu);
             if (!"none".equals(sec)) sb.append("+").append(sec);
         }
         sb.append(" · ").append(n.optString("server", ""));
+        // 主页摘要也要看得出中转 (节点列表同口径, 不重复加)。
+        if (viaOn(n)) sb.append(" · 官方加密链中转");
         return sb.toString();
     }
 
@@ -7569,11 +7990,9 @@ i.putExtra("integrated", tsu);
         out.put("tag", "proxy");
         if ("tsubasa".equals(type)) {
             out.put("protocol", "socks");
-            JSONObject server = new JSONObject();
-            server.put("address", "127.0.0.1");
-            server.put("port", socksPort);
             JSONObject settings = new JSONObject();
-            settings.put("servers", new JSONArray().put(server));
+            settings.put("address", "127.0.0.1");
+            settings.put("port", socksPort);
             out.put("settings", settings);
             return out.toString();
         }
@@ -7586,50 +8005,38 @@ i.putExtra("integrated", tsu);
         switch (type) {
             case "vless": {
                 if (cred.isEmpty()) throw new Exception("VLESS 缺 UUID");
-                JSONObject user = new JSONObject();
-                user.put("id", cred);
+                settings.put("address", host);
+                settings.put("port", port);
+                settings.put("id", cred);
                 String enc = param(p, "encryption");
-                user.put("encryption", enc.isEmpty() ? "none" : enc);
+                settings.put("encryption", enc.isEmpty() ? "none" : enc);
                 String flow = param(p, "flow");
-                if (!flow.isEmpty()) user.put("flow", flow);
-                String pkt = param(p, "packetEncoding");
-                // 链接未写时默认 xudp (全锥 UDP): 空值是单目标 UDP
-                // 编码, TG 通话/QUIC 等多目标 UDP 易卡; 显式写了
-                // packetaddr/xudp 的照链接不覆盖。
-                user.put("packetEncoding", pkt.isEmpty() ? "xudp" : pkt);
-                JSONObject vnext = new JSONObject();
-                vnext.put("address", host);
-                vnext.put("port", port);
-                vnext.put("users", new JSONArray().put(user));
-                settings.put("vnext", new JSONArray().put(vnext));
+                if (!flow.isEmpty()) settings.put("flow", flow);
+                // packetEncoding 不再写配置: 26.11.9/26.12.22 源码均无
+                // 此字段 (旧嵌套写法本就被忽略), UDP 全锥 XUDP 是核心
+                // 内置行为 (旧版 cone 默认开, 新版无条件), 无需等价写法。
+                // 链接里的 packetEncoding 参数保留在节点 params 供导出。
                 out.put("protocol", "vless");
                 break;
             }
             case "vmess": {
                 if (cred.isEmpty()) throw new Exception("VMess 缺 UUID");
-                JSONObject user = new JSONObject();
-                user.put("id", cred);
-                int aid = 0;
-                try { aid = Integer.parseInt(param(p, "aid", "alterId")); }
-                catch (Exception ignored) {}
-                user.put("alterId", aid);
+                settings.put("address", host);
+                settings.put("port", port);
+                settings.put("id", cred);
+                // alterId 不再写配置: 26.11.9/26.12.22 VMess 账号均无
+                // alterId 字段, 只支持 AEAD; aid>0 的老服务端本就连不上,
+                // 不是这次扁平化丢的。节点 params 里的 aid 保留供导出。
                 String scy = param(p, "scy", "cipher");
-                user.put("security", scy.isEmpty() ? "auto" : scy);
-                JSONObject vnext = new JSONObject();
-                vnext.put("address", host);
-                vnext.put("port", port);
-                vnext.put("users", new JSONArray().put(user));
-                settings.put("vnext", new JSONArray().put(vnext));
+                settings.put("security", scy.isEmpty() ? "auto" : scy);
                 out.put("protocol", "vmess");
                 break;
             }
             case "trojan": {
                 if (cred.isEmpty()) throw new Exception("Trojan 缺密码");
-                JSONObject server = new JSONObject();
-                server.put("address", host);
-                server.put("port", port);
-                server.put("password", cred);
-                settings.put("servers", new JSONArray().put(server));
+                settings.put("address", host);
+                settings.put("port", port);
+                settings.put("password", cred);
                 out.put("protocol", "trojan");
                 break;
             }
@@ -7637,27 +8044,21 @@ i.putExtra("integrated", tsu);
                 String method = param(p, "method");
                 if (method.isEmpty()) throw new Exception("Shadowsocks 缺加密方式");
                 if (cred.isEmpty()) throw new Exception("Shadowsocks 缺密码");
-                JSONObject server = new JSONObject();
-                server.put("address", host);
-                server.put("port", port);
-                server.put("method", method);
-                server.put("password", cred);
-                settings.put("servers", new JSONArray().put(server));
+                settings.put("address", host);
+                settings.put("port", port);
+                settings.put("method", method);
+                settings.put("password", cred);
                 out.put("protocol", "shadowsocks");
                 break;
             }
             case "socks": {
-                JSONObject server = new JSONObject();
-                server.put("address", host);
-                server.put("port", port);
+                settings.put("address", host);
+                settings.put("port", port);
                 if (!cred.isEmpty()) {
                     int c = cred.indexOf(':');
-                    JSONObject user = new JSONObject();
-                    user.put("user", c > 0 ? cred.substring(0, c) : cred);
-                    user.put("pass", c > 0 ? cred.substring(c + 1) : "");
-                    server.put("users", new JSONArray().put(user));
+                    settings.put("user", c > 0 ? cred.substring(0, c) : cred);
+                    settings.put("pass", c > 0 ? cred.substring(c + 1) : "");
                 }
-                settings.put("servers", new JSONArray().put(server));
                 out.put("protocol", "socks");
                 break;
             }
@@ -7711,7 +8112,13 @@ i.putExtra("integrated", tsu);
         n.put("server", host.contains(":") && !host.startsWith("[")
                 ? "[" + host + "]:" + port : host + ":" + port);
         n.put("password", cred == null ? "" : cred);
-        n.put("params", params == null ? new JSONObject() : params);
+        JSONObject pp = params == null ? new JSONObject() : params;
+        if (!"tsubasa".equals(type)) {
+            // 非 tsubasa 链接残留 via 不存不导出 (链密码泄露)。
+            pp.remove("via");
+            pp.remove("via-password");
+        }
+        n.put("params", pp);
         // 生成一遍出站校验参数, 解析不了当场报错
         proxyOutboundJson(n, 1080);
         return n;
@@ -7907,9 +8314,13 @@ i.putExtra("integrated", tsu);
                         .trim().toLowerCase();
                 // x-transport 是咱们导出官方格式时保留 auto 的扩展参,
                 // 官方客户端忽略未知参, 咱们导入恢复 auto。
+                // 显式 transport 优先, x-transport 只在缺省时
+                // 补位, 不许盖掉官方 transport (via+udp 被
+                // x-transport=auto 盖成 auto 之类)。
                 String xTransport = p.optString("x-transport", "")
                         .trim().toLowerCase();
-                if (!xTransport.isEmpty()) transport = xTransport;
+                if (transport.isEmpty() && !xTransport.isEmpty())
+                    transport = xTransport;
                 if (transport.isEmpty())
                     transport = officialLink ? "udp" : "auto";
                 if (!transport.equals("udp") && !transport.equals("tcp")
@@ -7920,10 +8331,23 @@ i.putExtra("integrated", tsu);
                             + transport + " (官方 udp/tcp/faketcp/"
                             + "faketcp-auto, 自定义另有 auto)");
                 }
-                if (!p.optString("via", "").isEmpty()
-                        && "tcp".equals(transport))
-                    throw new Exception("tsubasa 链接 via 中继不能配 "
-                            + "transport=tcp (官方规则)");
+                // via 只能配 udp: 在 faketcp->tcp / faketcp-auto
+                // ->auto 转换之前按原始值查, 含 auto 一并拒绝,
+                // 不许静默转成 via+tcp 节点导入进来。
+                // via 保真不 trim (首尾空格是密码本身)。
+                boolean linkVia = !p.optString("via", "").isEmpty()
+                        || !p.optString("via-password", "").isEmpty();
+                if (linkVia && "tls".equals(p.optString("look", "")
+                        .trim().toLowerCase()))
+                    throw new Exception("tsubasa 链接 via 中转不能配 "
+                            + "TLS 伪装: TLS 伪装须 TCP, 链只能 UDP; "
+                            + "请改 Chrome QUIC/obfs/关闭且 "
+                            + "transport=udp, 已拒绝导入");
+                if (linkVia && !"udp".equals(transport))
+                    throw new Exception("tsubasa 链接 via 中转不能配 "
+                            + "transport=" + transport
+                            + " (官方加密链只能 UDP, 不能 TCP/auto/"
+                            + "faketcp/faketcp-auto), 已拒绝导入");
                 // fake-TCP 安卓要 root 用不了: 旧链接 faketcp 转 tcp、
                 // faketcp-auto 转 auto (回退真 TCP), 日志明示。
                 if ("faketcp".equals(transport)
@@ -8044,6 +8468,18 @@ i.putExtra("integrated", tsu);
                 // adv 校验: 未知键配置生成时会静默丢弃, 导入时就拦;
                 // 类型先转一遍 TOML 校验; look 缺 look-name 当场报。
                 // 旧 toml-only 链接 adv 不生效, 跳过不误报。
+                // adv JSON 里的 via-password 同样迁移生效,
+                // 不当未知键拒、也不静默丢。
+                if (!advObj.optString("via-password", "").isEmpty()) {
+                    JSONObject pp0 = nodeParams(n);
+                    if (pp0.optString("via", "").isEmpty()
+                            && pp0.optString("via-password", "")
+                                    .isEmpty())
+                        pp0.put("via",
+                                advObj.optString("via-password", ""));
+                    n.put("params", pp0);
+                }
+                advObj.remove("via-password");
                 boolean advEffective = !("toml".equals(advMode)
                         && !advToml.trim().isEmpty());
                 if (advEffective && advObj.length() > 0) {
@@ -8060,9 +8496,11 @@ i.putExtra("integrated", tsu);
                 }
                 // 粘贴优先: look/look-name 先认 adv_toml, 其次 adv;
                 // look 缺 look-name 当场报 (含只有粘贴带 look 的链接)。
-                String lk = advTomlTopValue(advToml, "look");
+                String lk = advTomlTopValue(advToml, "look")
+                        .toLowerCase(Locale.ROOT);
                 if (lk.isEmpty() && advEffective)
-                    lk = advObj.optString("look", "").trim();
+                    lk = advObj.optString("look", "").trim()
+                            .toLowerCase(Locale.ROOT);
                 if (!lk.isEmpty() && !"none".equals(lk)) {
                     String ln = advTomlTopValue(advToml, "look-name");
                     if (ln.isEmpty() && advEffective)
@@ -8081,9 +8519,54 @@ i.putExtra("integrated", tsu);
                     advToml = normalizeAdvToml(advToml,
                             !lk.isEmpty() && !"none".equals(lk));
                     validateAdvToml(advToml, advObj);
-                    n.put("advMode", advMode);
+                    // adv_toml via-password 迁移生效进 params.via,
+                    // TOML 剥掉只留一份; 与链接 via 不一致明说拒。
+                    String tomlVia = advTomlTopValueRaw(advToml,
+                            "via-password");
+                    if (tomlVia != null && !tomlVia.isEmpty()) {
+                        advToml = ViaGuard.stripTopKey(advToml,
+                                "via-password").trim();
+                        JSONObject pp = nodeParams(n);
+                        String curVia = pp.optString("via", "");
+                        if (curVia.isEmpty())
+                            curVia = pp.optString("via-password", "");
+                        if (curVia.isEmpty()) {
+                            pp.put("via", tomlVia);
+                            n.put("params", pp);
+                        } else if (!curVia.equals(tomlVia)) {
+                            throw new Exception("tsubasa 链接中转"
+                                    + "链密码不一致: via 与 adv_toml "
+                                    + "via-password 不是同一个, "
+                                    + "已拒绝导入");
+                        }
+                    }
+                    // form+非空 TOML 统一记 both (生效口径一致,
+                    // 编辑保存不再突然激活)。
+                    n.put("advMode", "toml".equals(advMode)
+                            ? "toml" : "both");
                     n.put("advToml", advToml);
                 }
+                // params.via-password 别名归一到 via, 只留一份。
+                {
+                    JSONObject pp = nodeParams(n);
+                    String alias = pp.optString("via-password", "");
+                    if (!alias.isEmpty()) {
+                        String curVia = pp.optString("via", "");
+                        if (curVia.isEmpty()) pp.put("via", alias);
+                        else if (!curVia.equals(alias))
+                            throw new Exception("tsubasa 链接中转"
+                                    + "链密码不一致: via 与 "
+                                    + "via-password 不是同一个, "
+                                    + "已拒绝导入");
+                    }
+                    pp.remove("via-password");
+                    n.put("params", pp);
+                    advObj.remove("via-password");
+                    if (advObj.length() > 0) n.put("adv", advObj);
+                }
+                // via 统一校验 (导入收尾): adv_toml 里的
+                // transport 同样算生效传输, 写非 udp 拒绝导入。
+                validateViaTransport(n);
                 return n;
             }
             case "hysteria2":
@@ -8367,9 +8850,10 @@ i.putExtra("integrated", tsu);
         LogBus.add("导入节点: " + msg.toString().replace("\n", " "));
     }
 
-    // 同一节点判定: 类型+服务器+密码。官方格式与自定义格式导入
-    // 同一节点必须覆盖更新不能变两个; 主机名大小写/尾点/IPv6
-    // 括号写法归一, 备注可重复不参与判定。
+    // 同一节点判定: 类型+服务器+密码+生效链密码。同地址同
+    // 出口密码的直连/via (或不同链密码) 是不同节点, 不许
+    // 互相覆盖; 官方/自定义格式导入同一节点仍覆盖更新。
+    // 主机名大小写/尾点/IPv6 括号归一, 备注不参与判定。
     private static String nodeKey(JSONObject n) {
         String server = n.optString("server", "").trim();
         try {
@@ -8384,7 +8868,8 @@ i.putExtra("integrated", tsu);
             server = server.toLowerCase();
         }
         return nodeType(n) + "|" + server + "|"
-                + n.optString("password", "");
+                + n.optString("password", "") + "|"
+                + effectiveVia(n);
     }
 
     private static String paramsToText(JSONObject p) {
@@ -8440,8 +8925,23 @@ i.putExtra("integrated", tsu);
                 ? "[" + host + "]:" + port : host + ":" + port;
     }
 
+    // 导出用 adv_toml: 归一化 + 剥 via-password (链密码只
+    // 经 via= 带生效值一份, 旧密码不随 adv_toml 泄露)。
+    private static String exportAdvToml(JSONObject n, boolean lookOn) {
+        String t = normalizeAdvToml(n.optString("advToml", ""), lookOn);
+        return ViaGuard.stripTopKey(t, "via-password").trim();
+    }
+
+    private static String exportAdvMode(JSONObject n) {
+        return "toml".equals(n.optString("advMode", "form"))
+                ? "toml" : "both";
+    }
+
     // 节点拼回分享链接。tsubasa 照 vless 式 host:port?query, 密码放 query 不放前面。
     private static String nodeToShareLink(JSONObject n) throws Exception {
+        // 导出前统一校验: 存量 via+非 udp 节点不导出 (导出的
+        // 链接自己再导入会被拒绝), 拦截并说明改 UDP。
+        validateViaTransport(n);
         String type = nodeType(n);
         String[] hp = splitHostPort(n.optString("server", ""));
         String hostPort = hostPortText(hp[0], hp[1]);
@@ -8464,7 +8964,12 @@ i.putExtra("integrated", tsu);
                 if (!nodeFecTarget(n).isEmpty())
                     sb.append("&x-fec-target=")
                             .append(urlEncode(nodeFecTarget(n)));
+                // 生效链密码保真只带一份。
+                if (!effectiveVia(n).isEmpty())
+                    sb.append("&via=")
+                            .append(urlEncode(effectiveVia(n)));
                 JSONObject advOut = new JSONObject(nodeAdv(n).toString());
+                advOut.remove("via-password");
                 // 粘贴优先: 导出 look/look-name 按实际生效值。
                 String outLook = advTomlMode(n) ? advTomlTopValue(
                         n.optString("advToml", ""), "look") : "";
@@ -8485,25 +8990,24 @@ i.putExtra("integrated", tsu);
                 }
                 if (advOut.length() > 0)
                     sb.append("&adv=").append(urlEncode(advOut.toString()));
-                if (!n.optString("advToml", "").trim().isEmpty())
+                String expToml = exportAdvToml(n,
+                        !outLook.isEmpty() && !"none".equals(outLook));
+                if (!expToml.isEmpty())
                     sb.append("&adv_mode=")
-                            .append(urlEncode(n.optString("advMode", "form")))
+                            .append(urlEncode(exportAdvMode(n)))
                             .append("&adv_toml=")
-                            // 导出前归一化: 身份键不进链接。
-                            .append(urlEncode(normalizeAdvToml(
-                                    n.optString("advToml", ""),
-                                    !outLook.isEmpty()
-                                            && !"none".equals(outLook))));
+                            .append(urlEncode(expToml));
                 String extra = queryText(p, "password", "fec", "obfs",
                         "cc", "streams", "streams_udp", "transport",
-                        "x-fec-target", "fec-target",
+                        "x-fec-target", "fec-target", "via",
+                        "via-password",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
             }
             case "vless":
             case "trojan": {
-                String q = queryText(p);
+                String q = queryText(p, "via", "via-password");
                 return type + "://" + urlEncode(cred) + "@" + hostPort
                         + (q.isEmpty() ? "" : "?" + q) + frag;
             }
@@ -8512,12 +9016,13 @@ i.putExtra("integrated", tsu);
                 if (method.isEmpty()) {
                     throw new Exception("Shadowsocks 缺加密方式");
                 }
-                String q = queryText(p, "method");
+                String q = queryText(p, "method", "via",
+                        "via-password");
                 return "ss://" + b64Encode(method + ":" + cred) + "@"
                         + hostPort + (q.isEmpty() ? "" : "?" + q) + frag;
             }
             case "socks": {
-                String q = queryText(p);
+                String q = queryText(p, "via", "via-password");
                 String userinfo = cred.isEmpty() ? ""
                         : b64Encode(cred) + "@";
                 return "socks://" + userinfo + hostPort
@@ -8556,7 +9061,8 @@ i.putExtra("integrated", tsu);
                     o.put("allowInsecure", true);
                 }
                 java.util.Set<String> used = new java.util.HashSet<>(
-                        java.util.Arrays.asList("type", "network", "headerType",
+                        java.util.Arrays.asList("via", "via-password",
+                                "type", "network", "headerType",
                                 "host", "path", "security", "sni", "serverName",
                                 "peer", "alpn", "fp", "fingerprint", "aid",
                                 "alterId", "scy", "cipher", "insecure"));
@@ -8580,6 +9086,8 @@ i.putExtra("integrated", tsu);
     // 作扩展参附在后面, 官方忽略未知参, 咱们导入恢复不丢。
     private static String nodeToOfficialLink(JSONObject n)
             throws Exception {
+        // 同 nodeToShareLink: via+非 udp 存量节点导出拦截说明。
+        validateViaTransport(n);
         if (!"tsubasa".equals(nodeType(n))) return nodeToShareLink(n);
         String[] hp = splitHostPort(n.optString("server", ""));
         String hostPort = hostPortText(hp[0], hp[1]);
@@ -8613,7 +9121,7 @@ i.putExtra("integrated", tsu);
         } else if (!tcpSni.isEmpty()) {
             q.add("sni=" + urlEncode(tcpSni));
         }
-        String via = params.optString("via", "").trim();
+        String via = effectiveVia(n);
         if (!via.isEmpty()) q.add("via=" + urlEncode(via));
         // 以下扩展参官方忽略, 咱们导入恢复。
         if ("auto".equals(transport)) q.add("x-transport=auto");
@@ -8630,18 +9138,19 @@ i.putExtra("integrated", tsu);
         advOut.remove("look-name");
         advOut.remove("obfs.prefix");
         advOut.remove("tcp-sni");
+        advOut.remove("via-password");
         if (advOut.length() > 0)
             q.add("adv=" + urlEncode(advOut.toString()));
-        if (!n.optString("advToml", "").trim().isEmpty()) {
-            q.add("adv_mode=" + urlEncode(
-                    n.optString("advMode", "form")));
-            q.add("adv_toml=" + urlEncode(normalizeAdvToml(
-                    n.optString("advToml", ""), lookOn)));
+        String expToml2 = exportAdvToml(n, lookOn);
+        if (!expToml2.isEmpty()) {
+            q.add("adv_mode=" + urlEncode(exportAdvMode(n)));
+            q.add("adv_toml=" + urlEncode(expToml2));
         }
         String extra = queryText(params, "password", "fec", "obfs",
                 "cc", "streams", "streams_udp", "transport", "x-transport",
                 "x-tun-addr", "x-fec-target", "fec-target",
-                "adv", "adv_mode", "adv_toml", "look", "sni", "via");
+                "adv", "adv_mode", "adv_toml", "look", "sni", "via",
+                "via-password");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
                 + (cred.isEmpty() ? "" : urlEncode(cred) + "@")
@@ -8686,25 +9195,34 @@ i.putExtra("integrated", tsu);
         StringBuilder sb = new StringBuilder();
         int ok = 0;
         int fail = 0;
+        String firstFail = "";
         for (int i = 0; i < nodes.length(); i++) {
             JSONObject n = nodes.optJSONObject(i);
             if (n == null) continue;
             try {
+                String link = official ? nodeToOfficialLink(n)
+                        : nodeToShareLink(n);
                 if (sb.length() > 0) sb.append('\n');
-                sb.append(official ? nodeToOfficialLink(n)
-                        : nodeToShareLink(n));
+                sb.append(link);
                 ok++;
             } catch (Exception e) {
                 fail++;
+                if (firstFail.isEmpty())
+                    firstFail = n.optString("remark", "节点" + (i + 1))
+                            + ": " + e.getMessage();
+                LogBus.add("导出跳过节点 " + n.optString("remark", "")
+                        + ": " + e.getMessage());
             }
         }
         if (ok == 0) {
-            toast("导出失败, 没有可导出的节点");
+            toast("导出失败, 没有可导出的节点"
+                    + (firstFail.isEmpty() ? "" : " (" + firstFail + ")"));
             return;
         }
         copyToClipboard("tsuxray-nodes", sb.toString());
         toast("已复制 " + ok + " 个节点链接"
-                + (fail > 0 ? ", " + fail + " 个失败" : ""));
+                + (fail > 0 ? ", " + fail + " 个失败 (" + firstFail + ")"
+                        : ""));
     }
 
     // ---------- core management ----------
@@ -9230,8 +9748,9 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ App 更新 310.29，服务端必须同步更新，"
-                                + "否则断联（服务器跑 s.sh 一键更新）。"
+                        ? "\n\n⚠️ 310.29以后服务端须配 v0.2.0.0 及以后客户端，"
+                                + "旧客户端用 301.01 档（服务器跑 s.sh 菜单 12 切换）。"
+                                + "310各版互通升级非必须。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
         new AlertDialog.Builder(this, dialogTheme())
@@ -10360,6 +10879,94 @@ i.putExtra("integrated", tsu);
                 || k.endsWith("Selected") || k.contains("Hash-");
     }
 
+    // 备份 nodes 设防/修正 (导出与恢复共用): via 节点传输
+    // 强制 udp (节点字段 + advToml transport 行归一改写,
+    // 大小写/转义写法也认), 链密码只留 params.via 一份
+    // (TOML via-password 迁移后剥掉), 非 tsubasa 残留 via
+    // 清掉, advToml 全量校验。修不了的 (链密码冲突/via+TLS
+    // 伪装/advToml 坏) 抛错指明节点: 导出时不产出恢复不了
+    // 的备份, 恢复时不整份被一个可修的 via+auto 节点拖死。
+    // 返回修正后 nodes JSON 串; changed[0] 记修正节点数。
+    private static String sanitizeBackupNodes(String sv,
+                                              int[] changed)
+            throws Exception {
+        JSONArray arr = new JSONArray(sv);
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject n = arr.optJSONObject(i);
+            if (n == null) continue;
+            String name = n.optString("remark", "节点" + (i + 1));
+            JSONObject params = n.optJSONObject("params");
+            if (!"tsubasa".equals(nodeType(n))) {
+                if (params != null && (params.has("via")
+                        || params.has("via-password"))) {
+                    params.remove("via");
+                    params.remove("via-password");
+                    n.put("params", params);
+                    if (changed != null) changed[0]++;
+                }
+                continue;
+            }
+            String advToml = n.optString("advToml", "");
+            if (!advToml.trim().isEmpty()) {
+                try {
+                    validateAdvToml(normalizeAdvToml(advToml, false),
+                            null);
+                } catch (Exception e) {
+                    throw new Exception("节点 (" + name + ") 高级 "
+                            + "TOML 不合法: " + e.getMessage());
+                }
+            }
+            if (!viaOn(n)) continue;
+            if (viaConflict(n))
+                throw new Exception("节点 (" + name + ") 中转链"
+                        + "密码不一致 (via 与 TOML via-password "
+                        + "不是同一个), 请先在节点里改好");
+            String look = nodeLook(n).trim()
+                    .toLowerCase(Locale.ROOT);
+            if ("tls".equals(look))
+                throw new Exception("节点 (" + name + ") via 中转"
+                        + "不能配 TLS 伪装 (TLS 须 TCP, 链只能 "
+                        + "UDP), 请先改伪装/传输");
+            boolean fixed = false;
+            if (!"udp".equals(effectiveTransport(n))) fixed = true;
+            if (!"udp".equals(n.optString("transport", "udp")
+                    .trim().toLowerCase(Locale.ROOT))) fixed = true;
+            n.put("transport", "udp");
+            if (params == null) params = new JSONObject();
+            if (!effectiveVia(n).equals(
+                    params.optString("via", ""))) fixed = true;
+            params.put("via", effectiveVia(n));
+            params.remove("via-password");
+            n.put("params", params);
+            if (!advToml.trim().isEmpty()) {
+                String t = normalizeAdvToml(advToml, false);
+                String stripped = ViaGuard.stripTopKey(t,
+                        "via-password");
+                if (!stripped.equals(t)) fixed = true;
+                t = stripped;
+                String tv = advTomlTopValue(t, "transport");
+                if (!tv.isEmpty() && !"udp".equals(
+                        ViaGuard.normalizeTransport(tv))) {
+                    t = ViaGuard.rewriteTopKey(t, "transport",
+                            "udp");
+                    fixed = true;
+                }
+                n.put("advToml", t.trim());
+                n.put("advMode", "toml".equals(
+                        n.optString("advMode", "form"))
+                        ? "toml" : "both");
+            }
+            JSONObject adv = n.optJSONObject("adv");
+            if (adv != null && adv.has("via-password")) {
+                adv.remove("via-password");
+                n.put("adv", adv);
+                fixed = true;
+            }
+            if (fixed && changed != null) changed[0]++;
+        }
+        return arr.toString();
+    }
+
     private String buildBackupJson() throws Exception {
         saveSettingsQuiet();
         JSONObject vals = new JSONObject();
@@ -10368,6 +10975,16 @@ i.putExtra("integrated", tsu);
             if (backupKeyExcluded(k) || e.getValue() == null) continue;
             JSONObject item = new JSONObject();
             Object v = e.getValue();
+            if ("nodes".equals(k) && v instanceof String) {
+                // 导出设防: via 坏节点先修正/报错, 不产出
+                // 自己恢复不了的备份。
+                int[] changed = {0};
+                v = sanitizeBackupNodes((String) v, changed);
+                if (changed[0] > 0)
+                    LogBus.add("备份导出: 已修正 " + changed[0]
+                            + " 个 via 节点 (传输改 UDP/链密码"
+                            + "只留一份), 备份可正常恢复");
+            }
             if (v instanceof String) {
                 item.put("t", "s"); item.put("v", v);
             } else if (v instanceof Integer) {
@@ -10777,12 +11394,10 @@ i.putExtra("integrated", tsu);
             }
             if (n.has("transport")) {
                 Object tr = n.opt("transport");
-                // 旧备份里的 faketcp/faketcp-auto 放行, 生效时自动
-                // 转 tcp/auto (安卓要 root 用不了), 不整份拒绝恢复。
+                // 大小写/faketcp 旧值放行 (生效时归一: fake 转
+                // tcp/auto, via 节点恢复时强制 udp), 不整份拒。
                 if (!(tr instanceof String)
-                        || (indexOf(TRANSPORTS, (String) tr) < 0
-                                && !"faketcp".equals(tr)
-                                && !"faketcp-auto".equals(tr))) {
+                        || !ViaGuard.isKnownTransport((String) tr)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 transport 不合法");
                 }
@@ -10803,6 +11418,14 @@ i.putExtra("integrated", tsu);
                             + " 个节点 " + fk + " 不是数字");
                 }
             }
+        }
+        // advToml 全量校验 + via 修正预检 (大小写/转义 transport
+        // 归一后判): via+非 udp 可修 (恢复时强制 udp) 不整份
+        // 拒绝; 链密码冲突/via+TLS/advToml 坏才拒绝并指明节点。
+        try {
+            sanitizeBackupNodes(sv, null);
+        } catch (Exception e) {
+            throw new Exception("备份恢复拒绝: " + e.getMessage());
         }
         return arr.length();
     }
@@ -10864,7 +11487,20 @@ i.putExtra("integrated", tsu);
                 if (backupKeyExcluded(k)) continue;
                 JSONObject item = vals.getJSONObject(k);
                 switch (item.getString("t")) {
-                    case "s": ed.putString(k, item.getString("v")); break;
+                    case "s": {
+                        String sv2 = item.getString("v");
+                        if ("nodes".equals(k)) {
+                            int[] changed = {0};
+                            sv2 = sanitizeBackupNodes(sv2, changed);
+                            if (changed[0] > 0)
+                                LogBus.add("备份恢复: 已修正 "
+                                        + changed[0] + " 个 via "
+                                        + "节点 (传输改 UDP/链密码"
+                                        + "只留一份)");
+                        }
+                        ed.putString(k, sv2);
+                        break;
+                    }
                     case "i": ed.putInt(k, item.getInt("v")); break;
                     case "b": ed.putBoolean(k, item.getBoolean("v")); break;
                     case "l": ed.putLong(k, item.getLong("v")); break;

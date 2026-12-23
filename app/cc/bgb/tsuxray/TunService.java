@@ -1,6 +1,8 @@
 package cc.bgb.tsuxray;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
@@ -28,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 import hev.htproxy.TProxyService;
+import mobile.EventHandler;
 import mobile.Mobile;
 import mobile.Protector;
 
@@ -52,7 +55,8 @@ public class TunService extends VpnService {
     // 启动期间/主动停止期间的 false 不误报核心死亡。
     private volatile boolean integratedStarted = false;
     private volatile boolean integratedStopping = false;
-    private volatile boolean logPollerRunning = false;
+    private volatile boolean coreEventRunning = false;
+    private volatile int coreDeadChecks = 0;
     private volatile long integratedGen = 0;
     // 本进程已加载的集成核心选中名: null=尚未触碰 Mobile (gojni 未加载),
     // "builtin"=内置, 其余=下载/导入版 tag。native 库加载后换不掉,
@@ -665,6 +669,10 @@ public class TunService extends VpnService {
         Thread t = new Thread(() -> {
             while (heartbeatRunning) {
                 event("heartbeat", "", sessionToken);
+                // 低频补查兜底: 事件通道万一漏推, 心跳周期内
+                // 捞残留日志并查核心存活。判死上限约 2 个心跳
+                // 周期 (默认 10 秒档约 20 秒); 亮屏广播立刻补查。
+                checkCoreAlive(sessionToken);
                 try { Thread.sleep(heartbeatMs); } catch (Exception ignored) {}
             }
         }, "tun-heartbeat");
@@ -1116,7 +1124,25 @@ public class TunService extends VpnService {
                 File cfgFile = new File(getFilesDir(), configFile);
                 String config = new String(Files.readAllBytes(cfgFile.toPath()),
                         StandardCharsets.UTF_8);
-                tunFd = establishTun(1380, bypass, appMode, true, tunAddr,
+                // 落盘配置守卫: 开机自启/被杀恢复直接复用旧
+                // config.toml, 不经 MainActivity 写配置校验。
+                // via+非 UDP (含大小写/转义写法) 拒绝启动,
+                // via 时 tun-mtu 按 mtu 改写 (旧 1380 纠正为
+                // 1343/跟自定义 mtu), establish 与核心同值。
+                ViaGuard.GuardResult guard =
+                        ViaGuard.guardConfig(config);
+                if (guard.error != null) {
+                    log("启动拦截 (via 守卫): " + guard.error,
+                            sessionToken);
+                    unregisterNetworkObserver();
+                    event("failed", "via-guard: " + guard.error,
+                            sessionToken);
+                    stopSelf();
+                    return;
+                }
+                config = guard.config;
+                int tunMtu = guard.tunMtu;
+                tunFd = establishTun(tunMtu, bypass, appMode, true, tunAddr,
                         ipv6Tunnel, sessionToken);
                 if (tunFd == null) {
                     log("TUN 建立失败: establish 返回 null (集成模式)", sessionToken);
@@ -1143,8 +1169,8 @@ public class TunService extends VpnService {
                 }
                 // 丢弃上一会话残留日志, 免得旧 transport 行误报本会话。
                 try { Mobile.logs(); } catch (Throwable ignored) {}
-                startLogPoller(gen, sessionToken);
-                log("集成核心启动中 (gomobile TUN 直喂, MTU 1380, 配置 "
+                startCoreEvents(gen, sessionToken);
+                log("集成核心启动中 (gomobile TUN 直喂, MTU " + tunMtu + ", 配置 "
                         + configFile + ", 子进程 pid=" + Process.myPid() + ")",
                         sessionToken);
                 // Go 堆软上限按设置档位(默认不限制): 设限时接近
@@ -1201,7 +1227,7 @@ public class TunService extends VpnService {
                 drainMobileLogs(sessionToken);
                 running = false;
                 integratedStarted = false;
-                logPollerRunning = false;
+                coreEventRunning = false;
                 if (tunFd != null) {
                     try { tunFd.close(); } catch (Exception ignored) {}
                     tunFd = null;
@@ -1226,78 +1252,190 @@ public class TunService extends VpnService {
         t.start();
     }
 
-    private void drainMobileLogs(long sessionToken) {
+    private boolean drainMobileLogs(long sessionToken) {
         try {
             String text = Mobile.logs();
-            if (text == null || text.isEmpty()) return;
+            if (text == null || text.isEmpty()) return false;
+            boolean had = false;
             for (String line : text.split("\n")) {
                 // Go 核心日志统一 [gojni] 前缀, 与 Java 侧日志分清;
                 // CoreService 按 contains 解析 transport 不受影响。
-                if (!line.trim().isEmpty()) log("[gojni] " + line, sessionToken);
+                if (!line.trim().isEmpty()) {
+                    log("[gojni] " + line, sessionToken);
+                    had = true;
+                }
             }
-        } catch (Throwable ignored) {}
+            return had;
+        } catch (Throwable ignored) { return false; }
     }
 
-    // 日志轮询: Mobile.logs() 是取走式 (drain), 逐行广播回主进程
-    // (复用 ACTION_EVENT log), CoreService 从中解析 transport。
-    // 同时监视核心存活: 已启动后 tunRunning 连续两次 false =
-    // 核心异常退出 (进程/心跳还在, 靠心跳判不出来), 上报 failed
-    // 让 CoreService 杀子进程重建, 不留黑洞 TUN。
-    private void startLogPoller(long gen, long sessionToken) {
-        if (logPollerRunning) return;
-        logPollerRunning = true;
-        Thread t = new Thread(() -> {
-            int deadChecks = 0;
-            long pollerStartAt = System.currentTimeMillis();
-            while (logPollerRunning && gen == integratedGen) {
-                drainMobileLogs(sessionToken);
-                if (integratedStarted && !integratedStopping) {
-                    boolean alive;
-                    try {
-                        alive = Mobile.tunRunning();
-                    } catch (Throwable e) {
-                        // 链接错误等 Error 是真死亡, 按 dead 走 failed 重建;
-                        // 普通查询异常不误判。
-                        alive = e instanceof Exception;
-                        if (!alive) log("集成核心 tunRunning 查询失败: " + e, sessionToken);
-                    }
-                    if (alive) {
-                        deadChecks = 0;
-                    } else if (++deadChecks >= 2) {
-                        // 死亡判定后再 final drain 一次, 把核心临死前
-                        // 最后几行日志捞回来再上报重建。
-                        drainMobileLogs(sessionToken);
-                        // panic/运行错误的原因在 lastError (Go 侧
-                        // recover 后写入), 一并上报别只报"已退出"。
-                        try {
-                            String le = Mobile.lastError();
-                            if (le != null && !le.isEmpty()) {
-                                log("集成核心退出原因 lastError=" + le, sessionToken);
-                            }
-                        } catch (Throwable ignored) {}
-                        log("集成核心异常退出 (tunRunning=false), 上报重建", sessionToken);
-                        integratedStarted = false;
-                        running = false;
-                        logPollerRunning = false;
-                        if (tunFd != null) {
-                            try { tunFd.close(); } catch (Exception ignored) {}
-                            tunFd = null;
+    // 事件回调 (对齐 v2rayNG CoreCallbackHandler): 核心状态事件
+    // 推, 不常驻轮询日志。回调只入队立刻返回; 工作线程处理:
+    // 状态事件即时广播主进程, 普通日志攒批广播 (熄屏攒批、
+    // 亮屏刷出, 上限 500 行丢旧保新)。队列满丢普通日志保状态。
+    // 日志行仍逐行广播, CoreService 日志解析保留作兜底:
+    // 结构化事件漏推/文案改了, 日志通道仍能判定。
+    // 判死: core-ended 事件即时; 事件漏推靠心跳补查
+    // checkCoreAlive (上限约 2 个心跳周期), 亮屏立刻补查。
+    private final java.util.concurrent.ArrayBlockingQueue<String[]>
+            coreEventQueue = new java.util.concurrent.ArrayBlockingQueue<>(64);
+    private final java.util.ArrayDeque<String> heldLogLines =
+            new java.util.ArrayDeque<>();
+    private BroadcastReceiver screenReceiver;
+
+    private boolean screenOn() {
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            return pm == null || pm.isInteractive();
+        } catch (Exception e) { return true; }
+    }
+
+    private void startCoreEvents(long gen, long sessionToken) {
+        if (coreEventRunning) return;
+        coreEventRunning = true;
+        coreDeadChecks = 0;
+        try {
+            Mobile.setEventHandler(new EventHandler() {
+                @Override
+                public void onEvent(String kind, String detail) {
+                    // 只入队立刻返回, 不堵核心 dispatch 线程。
+                    String[] e = {kind, detail == null ? "" : detail};
+                    if (coreEventQueue.offer(e)) return;
+                    if ("logbatch".equals(kind)) return; // 满丢普通日志
+                    // 状态事件: 挤掉最旧普通日志再入队。
+                    for (String[] q : coreEventQueue) {
+                        if ("logbatch".equals(q[0])) {
+                            coreEventQueue.remove(q);
+                            break;
                         }
-                        unregisterNetworkObserver();
-                        event("failed", "", sessionToken);
-                        stopSelf();
-                        return;
                     }
+                    coreEventQueue.offer(e);
                 }
-                // 启动头 15 秒 100ms 捞日志, tunnel up/paths
-                // 秒级可见; 稳态回 500ms 不增耗电。
-                long sleepMs = System.currentTimeMillis()
-                        - pollerStartAt < 15000 ? 100 : 500;
-                try { Thread.sleep(sleepMs); } catch (Exception ignored) {}
+            });
+        } catch (Throwable e) {
+            // 旧核心无回调接口: 退回心跳补查+日志兜底, 不假报。
+            log("核心事件回调注册失败, 退回心跳补查: " + e, sessionToken);
+        }
+        Thread t = new Thread(() -> {
+            while (coreEventRunning && gen == integratedGen) {
+                String[] e;
+                try {
+                    e = coreEventQueue.poll(30,
+                            java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception ex) { continue; }
+                if (e == null) continue;
+                handleCoreEvent(e[0], e[1], gen, sessionToken);
             }
-        }, "integrated-log-poller");
+        }, "integrated-core-events");
         t.setDaemon(true);
         t.start();
+        // 亮屏立刻补查: 熄屏攒的日志刷出 + 核心存活复查,
+        // 熄屏判死不拖到下一个心跳周期之后。
+        try {
+            screenReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent i) {
+                    flushHeldLogs(sessionToken);
+                    checkCoreAlive(sessionToken);
+                }
+            };
+            registerReceiver(screenReceiver,
+                    new IntentFilter(Intent.ACTION_USER_PRESENT));
+        } catch (Exception ignored) {}
+    }
+
+    private void handleCoreEvent(String kind, String detail,
+            long gen, long sessionToken) {
+        if (gen != integratedGen) return;
+        if ("logbatch".equals(kind)) {
+            if (!screenOn() && integratedStarted) {
+                synchronized (heldLogLines) {
+                    for (String line : detail.split("\n")) {
+                        if (!line.trim().isEmpty()) heldLogLines.add(line);
+                    }
+                    while (heldLogLines.size() > 500) heldLogLines.poll();
+                }
+                return;
+            }
+            emitLogLines(detail, sessionToken);
+            return;
+        }
+        // 状态事件即时: 先刷熄屏攒的日志保顺序, 再广播状态。
+        flushHeldLogs(sessionToken);
+        if ("tunnel-up".equals(kind)) {
+            drainMobileLogs(sessionToken);
+            log("核心事件: tunnel-up", sessionToken);
+        } else if ("core-ended".equals(kind)) {
+            if (integratedStarted && !integratedStopping) {
+                onCoreDead(sessionToken,
+                        detail.isEmpty() ? "核心已结束" : detail);
+            }
+        } else {
+            // transport-udp/tcp、smart-dns-failed、
+            // stream-zombie-restart: 结构化状态直达主进程,
+            // 日志行随后经 logbatch 到达再解析一次作兜底。
+            event(kind, detail, sessionToken);
+        }
+    }
+
+    private void emitLogLines(String text, long sessionToken) {
+        for (String line : text.split("\n")) {
+            if (!line.trim().isEmpty()) log("[gojni] " + line, sessionToken);
+        }
+    }
+
+    private void flushHeldLogs(long sessionToken) {
+        java.util.List<String> lines;
+        synchronized (heldLogLines) {
+            if (heldLogLines.isEmpty()) return;
+            lines = new java.util.ArrayList<>(heldLogLines);
+            heldLogLines.clear();
+        }
+        for (String line : lines) log("[gojni] " + line, sessionToken);
+    }
+
+    // 心跳/亮屏补查: 捞残留日志 (事件漏推兜底) + tunRunning
+    // 连续两次 false 判死。普通 Xray 节点不走集成核心, 无此
+    // 回调, 旧路径 (hev 心跳 + CoreService 进程监视) 不变。
+    private void checkCoreAlive(long sessionToken) {
+        if (!integratedMode || !integratedStarted || integratedStopping) {
+            return;
+        }
+        drainMobileLogs(sessionToken);
+        boolean alive;
+        try {
+            alive = Mobile.tunRunning();
+        } catch (Throwable e) {
+            alive = e instanceof Exception;
+            if (!alive) log("集成核心 tunRunning 查询失败: " + e, sessionToken);
+        }
+        if (alive) {
+            coreDeadChecks = 0;
+        } else if (++coreDeadChecks >= 2) {
+            onCoreDead(sessionToken, "tunRunning=false (心跳补查)");
+        }
+    }
+
+    private void onCoreDead(long sessionToken, String why) {
+        drainMobileLogs(sessionToken);
+        flushHeldLogs(sessionToken);
+        try {
+            String le = Mobile.lastError();
+            if (le != null && !le.isEmpty()) {
+                log("集成核心退出原因 lastError=" + le, sessionToken);
+            }
+        } catch (Throwable ignored) {}
+        log("集成核心异常退出 (" + why + "), 上报重建", sessionToken);
+        integratedStarted = false;
+        running = false;
+        coreEventRunning = false;
+        if (tunFd != null) {
+            try { tunFd.close(); } catch (Exception ignored) {}
+            tunFd = null;
+        }
+        unregisterNetworkObserver();
+        event("failed", "", sessionToken);
+        stopSelf();
     }
 
     private synchronized void stopTun(long sessionToken) {
@@ -1311,7 +1449,7 @@ public class TunService extends VpnService {
                 try { Mobile.stopTun(); } catch (Throwable ignored) {}
                 drainMobileLogs(sessionToken);
             }
-            logPollerRunning = false;
+            coreEventRunning = false;
         } else if (running) {
             // TProxyStopService 阻塞等 hev 工作线程结束才返回。
             try { TProxyService.TProxyStopService(); } catch (Throwable ignored) {}
@@ -1324,6 +1462,11 @@ public class TunService extends VpnService {
         // 注销只读观察并清残钉: 停 TUN 后本进程 socket 回到
         // 系统默认路由, 不留旧版绑定残留。
         unregisterNetworkObserver();
+        if (screenReceiver != null) {
+            try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
+            screenReceiver = null;
+        }
+        try { Mobile.setEventHandler(null); } catch (Throwable ignored) {}
         if (wasActive) {
             log(integratedMode
                     ? "TUN 已停止确认 (集成核心已停, fd 已关闭)"
