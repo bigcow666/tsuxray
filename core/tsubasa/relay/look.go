@@ -13,6 +13,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 )
 
 // The QUIC look (Config.Look "quic").
@@ -36,7 +37,20 @@ import (
 type wireShaper interface {
 	Wrap(pkt []byte) []byte
 	Unwrap(pkt []byte) ([]byte, error)
+	// WrapInto appends the wrapped packet to dst; UnwrapInPlace
+	// unwraps where the datagram lies. Same bytes, no copy: the batch
+	// paths (batchwire.go) reuse buffers through these.
+	WrapInto(dst, pkt []byte) []byte
+	UnwrapInPlace(pkt []byte) ([]byte, error)
 	PeekSID(pkt []byte) (sid uint32, ok bool)
+}
+
+// unwrapIn is w.Unwrap, where the packet lies if w does that: pkt is spent.
+func unwrapIn(w wireShaper, pkt []byte) ([]byte, error) {
+	if o, ok := w.(*obfs.Obfuscator); ok {
+		return o.UnwrapIn(pkt)
+	}
+	return w.Unwrap(pkt)
 }
 
 // lookQUIC reports whether datagrams of this configuration go under the QUIC
@@ -64,20 +78,21 @@ func (c Config) shaped() bool { return c.Obfs || c.lookQUIC() || c.lookSegments(
 // the server's handshake flight, a stray -- is passed over, not reported: the
 // loops above take a read error for a broken socket.
 type shapedWire struct {
-	c wireConn
-	s wireShaper // the QUIC look's shaper, or the record shaper of a wire of segments
+	c  wireConn
+	s  wireShaper // the QUIC look's shaper, or the record shaper of a wire of segments
+	bs *batchState
 }
 
 func (w *shapedWire) Read(p []byte) (int, error) {
-	bp := obfsReadPool.Get().(*[]byte)
-	defer obfsReadPool.Put(bp)
+	bp := obfsPool.Get().(*[]byte)
+	defer obfsPool.Put(bp)
 	buf := *bp
 	for {
 		n, err := w.c.Read(buf)
 		if err != nil {
 			return 0, err
 		}
-		inner, derr := w.s.Unwrap(buf[:n])
+		inner, derr := w.s.UnwrapInPlace(buf[:n])
 		if derr != nil {
 			continue
 		}
@@ -86,7 +101,11 @@ func (w *shapedWire) Read(p []byte) (int, error) {
 }
 
 func (w *shapedWire) Write(p []byte) (int, error) {
-	if _, err := w.c.Write(w.s.Wrap(p)); err != nil {
+	bp := wireBufPool.Get().(*[]byte)
+	*bp = w.s.WrapInto((*bp)[:0], p)
+	_, err := w.c.Write(*bp)
+	wireBufPool.Put(bp)
+	if err != nil {
 		return 0, err
 	}
 	return len(p), nil

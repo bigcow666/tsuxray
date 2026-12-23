@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 
@@ -191,24 +192,50 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bo
 	return err
 }
 
+// batchRoom is where a batch's datagrams are built, each in its place from
+// the first byte on the wire to the last: sent, it is another batch's.
+var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
+
 // sendStreamBatch seals stream packets and sends them in one system call.
 func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte, filler []bool) error {
 	ss := st.cur.Load()
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
+	var shape wireShaper
+	if ss.key != nil {
+		shape = ss.key.obf
+	}
+	front := 0 // what goes ahead of the sealed packet, in its place
+	in, inPlace := shape.(*obfs.Obfuscator)
+	if inPlace {
+		front = in.Overhead()
+	}
 	var firstErr error
+	now := time.Now()
 	for i, p := range pkts {
-		w, err := ss.link.EncodeStream(token, p, filler[i])
+		var b []byte
+		if i < len(room) {
+			b = room[i][:front]
+		} else {
+			b = make([]byte, front)
+		}
+		w, err := ss.link.AppendStream(b, token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		w, a := s.outbound(ss, w, peer)
+		st.addrs = append(st.addrs, ss.leaving(w[front:], peer))
+		if inPlace {
+			in.WrapIn(w)
+		} else if shape != nil {
+			w = shape.Wrap(w)
+		}
 		st.wires = append(st.wires, w)
-		st.addrs = append(st.addrs, a)
 	}
 	// Segmented runs go only while the connection loses few packets: a run
 	// is lost whole where a queueing discipline drops it or a burst takes
@@ -447,6 +474,8 @@ type clientStreams struct {
 	token  uint32
 	server string
 	path   streamPath
+	wires  [][]byte // SendBatch scratch, the connection's goroutine alone
+	room   []byte   // sendStream's
 	// lastRecv is when a stream packet last arrived on this connection
 	// (Unix nanoseconds), set at creation and refreshed by onStream. The
 	// server closes its end after streamIdle with nothing arriving; if this
@@ -680,6 +709,23 @@ const (
 	// ping timeout cycles over minutes, a dead site being
 	// hammered bursts in seconds and must not rotate the token.
 	streamWatchTargetSpan = 60 * time.Second
+	// Trickle-stall evidence (2026-12-23 TG stall): a long connection
+	// that got a trickle down (178B) then nothing, while the app kept
+	// writing until its own ping timeout RST it at 1.5-3 minutes.
+	// Zero-downlink evidence misses it (down > 0, and the first byte
+	// clears targetDry), long evidence misses it (RST before 3
+	// minutes), global evidence is cleared by other apps. So: one
+	// target ending streamWatchTrickle times inside the window, each
+	// with downlink > 0 but under streamWatchDownBytes, repeated
+	// writes since the last downlink, no downlink for the last
+	// streamWatchTrickleQuiet, and age at least
+	// streamWatchTrickleAge, fires as single-app evidence. An idle
+	// push connection never writes, so it never counts; a target
+	// that later delivers kilobyte-scale downlink clears its count.
+	streamWatchTrickle       = 3
+	streamWatchTrickleWindow = 10 * time.Minute
+	streamWatchTrickleAge    = 60 * time.Second
+	streamWatchTrickleQuiet  = 30 * time.Second
 	// streamProbeTimeout bounds one probe target; targets are probed in
 	// parallel, so a dead plane is declared within this, not per target.
 	streamProbeTimeout  = 2 * time.Second
@@ -756,6 +802,7 @@ type streamHealth struct {
 	// its targetDryEvents; a probe answer clears both.
 	targetDryEvents []watchEvent
 	longDryEvents   []watchEvent
+	trickleEvents   []watchEvent
 	// longQ holds streams still open past the dry age that wrote
 	// a request, for the long-connection scan. Entries leave when
 	// ended or counted; a healthy long-lived stream stays, so the
@@ -825,10 +872,13 @@ type watchedStream struct {
 func (w *watchedStream) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
+		prev := w.e.down.Load()
 		if w.e.down.Add(uint64(n)) == uint64(n) {
 			// First byte down this stream: the target answers,
 			// its zero-downlink evidence is stale.
 			w.c.clearTargetDry(w.e.target)
+		} else if prev < streamWatchDownBytes && prev+uint64(n) >= streamWatchDownBytes {
+			w.c.clearTargetTrickle(w.e.target)
 		}
 		touchWatch(&w.e.lastDown)
 		w.e.upWritesAtDown.Store(w.e.upWrites.Load())
@@ -876,8 +926,11 @@ type watchedFlow struct {
 func (w *watchedFlow) ReadDatagram() ([]byte, error) {
 	p, err := w.DatagramFlow.ReadDatagram()
 	if len(p) > 0 {
+		prev := w.e.down.Load()
 		if w.e.down.Add(uint64(len(p))) == uint64(len(p)) {
 			w.c.clearTargetDry(w.e.target)
+		} else if prev < streamWatchDownBytes && prev+uint64(len(p)) >= streamWatchDownBytes {
+			w.c.clearTargetTrickle(w.e.target)
 		}
 		touchWatch(&w.e.lastDown)
 		w.e.upWritesAtDown.Store(w.e.upWrites.Load())
@@ -988,6 +1041,16 @@ func (c *Client) noteStreamEnded(e *watchEntry) {
 		h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target, e.cs})
 		if !e.datagram.Load() {
 			h.targetDryEvents = appendWatch(h.targetDryEvents, watchEvent{now, e.target, e.cs})
+		}
+	}
+	if !e.datagram.Load() {
+		down := e.down.Load()
+		lastDown := e.lastDown.Load()
+		if down > 0 && down < streamWatchDownBytes &&
+			now.Sub(e.opened) >= streamWatchTrickleAge &&
+			lastDown != 0 && now.Sub(time.Unix(0, lastDown)) >= streamWatchTrickleQuiet &&
+			e.upWrites.Load()-e.upWritesAtDown.Load() >= streamWatchLongWrites {
+			h.trickleEvents = appendWatch(h.trickleEvents, watchEvent{now, e.target, e.cs})
 		}
 	}
 	fire, evidence, fires, single := h.evaluateLocked(now)
@@ -1188,6 +1251,21 @@ func (c *Client) clearTargetDry(target string) {
 	h.mu.Unlock()
 }
 
+// clearTargetTrickle drops one target's trickle-stall evidence: it
+// just delivered kilobyte-scale downlink, so it is not stalled.
+func (c *Client) clearTargetTrickle(target string) {
+	h := &c.health
+	h.mu.Lock()
+	keep := h.trickleEvents[:0]
+	for _, e := range h.trickleEvents {
+		if e.target != target {
+			keep = append(keep, e)
+		}
+	}
+	h.trickleEvents = keep
+	h.mu.Unlock()
+}
+
 // scanStreamWatch is the periodic watchdog scan off the failover
 // tick: a stuck long connection generates no stream event of its
 // own, so without a tick its evidence would wait for some other
@@ -1219,11 +1297,13 @@ func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string
 	h.dryEvents = pruneWatch(h.dryEvents, now, streamWatchDryWindow)
 	h.targetDryEvents = pruneWatch(h.targetDryEvents, now, streamWatchDryWindow)
 	h.longDryEvents = pruneWatch(h.longDryEvents, now, streamWatchDryWindow)
+	h.trickleEvents = pruneWatch(h.trickleEvents, now, streamWatchTrickleWindow)
 	if cur := h.downCS.Load(); cur != nil {
 		// Single-app evidence from a replaced connection must
 		// not rotate its successor.
 		h.targetDryEvents = filterWatchCS(h.targetDryEvents, cur)
 		h.longDryEvents = filterWatchCS(h.longDryEvents, cur)
+		h.trickleEvents = filterWatchCS(h.trickleEvents, cur)
 	}
 	h.scanLongLocked(now)
 	// Downlink window expiry lives here, off the read path: a trickle
@@ -1249,7 +1329,9 @@ func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string
 	targetFire := targetCount >= streamWatchTargetDry &&
 		targetSpan >= streamWatchTargetSpan
 	longFire := len(h.longDryEvents) >= 1
-	if !globalFire && !targetFire && !longFire {
+	trickleCount, _ := maxSameTargetSpan(h.trickleEvents)
+	trickleFire := trickleCount >= streamWatchTrickle
+	if !globalFire && !targetFire && !longFire && !trickleFire {
 		return false, "", 0, false
 	}
 	single = !globalFire
@@ -1260,13 +1342,13 @@ func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string
 	} else if now.Sub(h.lastFired) < streamWatchCooldown {
 		return false, "", 0, false
 	}
-	evidence = fmt.Sprintf("重置%d次/%s(%d个目标) 无下行新连接%d条/%s(%d个目标) 窗口下行%dB(<%dB) 单目标零下行%d次 单长连接无下行%d条",
+	evidence = fmt.Sprintf("重置%d次/%s(%d个目标) 无下行新连接%d条/%s(%d个目标) 窗口下行%dB(<%dB) 单目标零下行%d次 单长连接无下行%d条 单目标涓流停滞%d次",
 		len(h.resetEvents), streamWatchWindow, distinctTargets(h.resetEvents, streamWatchEvidenceCap),
 		len(h.dryEvents), streamWatchDryWindow, distinctTargets(h.dryEvents, streamWatchEvidenceCap),
 		down, streamWatchDownBytes,
-		maxSameTarget(h.targetDryEvents), len(h.longDryEvents))
+		maxSameTarget(h.targetDryEvents), len(h.longDryEvents), trickleCount)
 	h.resetEvents, h.dryEvents = nil, nil
-	h.targetDryEvents, h.longDryEvents = nil, nil
+	h.targetDryEvents, h.longDryEvents, h.trickleEvents = nil, nil, nil
 	if single {
 		h.lastSingleFired = now
 		return true, evidence, 0, true
@@ -1657,7 +1739,8 @@ func (c *Client) streamConn() *clientStreams {
 	c.mu.Unlock()
 	cs.conn = rstream.New(rstream.Config{
 		Client:    true,
-		Send:      func(p []byte, filler bool) error { return c.sendStream(cs.token, p, filler) },
+		Send:      func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
+		SendBatch: func(pkts [][]byte, filler []bool) error { return c.sendStreamBatch(cs, pkts, filler) },
 		MaxPacket: c.maxStreamPacket,
 		Overhead:  overhead,
 		Path:      func() *cc.Estimator { return cs.path.of(c.currentLink()) },
@@ -1698,7 +1781,14 @@ func (c *Client) maxStreamPacket() int {
 	return l.MaxStreamPayload()
 }
 
-func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
+// sendStreamBatch seals one turn's stream packets and sends them in as
+// few system calls as the wire allows: grouped by path, sendmmsg on
+// each (batchwire.go), segmented runs only while the path loses few
+// packets -- the server's rule (segmentMaxLoss), for the same reason.
+// A wire with no batch (fake-TCP, a chain) sends them one at a time,
+// as Send did. Pacing is the stream layer's and does not change: a
+// batch is what one turn of its loop built.
+func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte, filler []bool) error {
 	c.mu.Lock()
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
@@ -1706,10 +1796,60 @@ func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
 	if l == nil {
 		return ErrNoStreams
 	}
-	w, err := l.EncodeStream(token, p, filler)
+	cs.wires = cs.wires[:0]
+	var firstErr error
+	for i, p := range pkts {
+		w, err := l.EncodeStream(cs.token, p, filler[i])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		c.up.Add(uint64(len(p)))
+		cs.wires = append(cs.wires, w)
+	}
+	if len(cs.wires) == 0 {
+		return firstErr
+	}
+	var err error
+	if bw, ok := tun.(bareWire); ok {
+		for _, w := range cs.wires {
+			if _, err = bw.writeBare(w); err != nil {
+				break
+			}
+		}
+	} else if bw, ok := tun.(batchWire); ok {
+		err = bw.writeBatch(cs.wires, cs.conn.PacketLoss() < segmentMaxLoss)
+	} else {
+		for _, w := range cs.wires {
+			if _, err = tun.Write(w); err != nil {
+				break
+			}
+		}
+	}
+	clear(cs.wires)
+	cs.wires = cs.wires[:0]
 	if err != nil {
 		return err
 	}
+	return firstErr
+}
+
+func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
+	now := time.Now()
+	c.mu.Lock()
+	l, tun := c.link, c.tun
+	c.lastTX = now
+	c.mu.Unlock()
+	if l == nil {
+		return ErrNoStreams
+	}
+	w, err := l.AppendStream(cs.room[:0], cs.token, p, filler, now)
+	if err != nil {
+		return err
+	}
+	cs.room = w
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet
@@ -1768,6 +1908,48 @@ func (c *Client) streamsAfterHandshake() {
 		return
 	}
 	cs.conn.Ping()
+	// Way-out change (network switch): Ping only tells the server
+	// where to answer; it does not prove stream bytes still come
+	// down, and a half-dead old connection would otherwise hold
+	// apps (TG) until their own timeout. Verify with a real
+	// downlink probe on the existing token; on failure rotate so
+	// apps RST and reconnect at once. Rotate only -- no core
+	// restart escalation for a transient post-switch failure.
+	if at := c.wayOutProbeAt.Swap(0); at != 0 &&
+		time.Since(time.Unix(0, at)) <= 30*time.Second {
+		go c.probeAfterWayOut(cs)
+	}
+}
+
+// probeAfterWayOut verifies the stream data plane after a network
+// switch installed a new session on the same stream connection.
+func (c *Client) probeAfterWayOut(cs *clientStreams) {
+	h := &c.health
+	if !h.probing.CompareAndSwap(false, true) {
+		return
+	}
+	defer h.probing.Store(false)
+	now := time.Now()
+	h.mu.Lock()
+	left := streamProbeCooldown - now.Sub(h.lastProbe)
+	if left <= 0 {
+		h.lastProbe = now
+		h.lastProbeWall = now.Round(0)
+	}
+	h.mu.Unlock()
+	if left > 0 {
+		c.cfg.logf("切网后 stream 验数据面冷却中 (还剩%s), 跳过", left.Round(time.Second))
+		return
+	}
+	start := time.Now()
+	target, err := probeStreamData(func(addr string) (net.Conn, error) { return cs.conn.Open(addr) })
+	if err == nil {
+		c.noteStreamAlive()
+		c.cfg.logf("切网后 stream 验数据面成功 target=%s 耗时=%s", target, time.Since(start).Round(time.Millisecond))
+		return
+	}
+	c.cfg.logf("切网后 stream 验数据面失败 (%v), 换新 token RST 旧连接逼应用重连", err)
+	c.rotateStreams(cs)
 }
 
 func (c *Client) closeStreams() {
