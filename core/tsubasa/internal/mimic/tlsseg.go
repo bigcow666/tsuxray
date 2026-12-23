@@ -454,13 +454,19 @@ func (r *RecordShaper) mask(sample []byte) [aes.BlockSize]byte {
 // Wrap returns pkt as it goes on the wire. pkt must be a data packet: twelve
 // bytes of header and at least sixteen sealed.
 func (r *RecordShaper) Wrap(pkt []byte) []byte {
+	return r.WrapInto(make([]byte, 0, recHeaderLen+len(pkt)), pkt)
+}
+
+// WrapInto is Wrap appending to dst, for a caller that reuses buffers.
+func (r *RecordShaper) WrapInto(dst, pkt []byte) []byte {
 	if len(pkt) < shortHdrInner+shortSample {
 		panic("mimic: a data packet shorter than its header and tag")
 	}
-	out := appendRecord(make([]byte, 0, recHeaderLen+len(pkt)), recApplicationData, 0x0303, pkt)
-	m := r.mask(out[recHeaderLen+shortHdrInner:])
+	base := len(dst)
+	out := appendRecord(dst, recApplicationData, 0x0303, pkt)
+	m := r.mask(out[base+recHeaderLen+shortHdrInner:])
 	for i := 0; i < shortHdrInner; i++ {
-		out[recHeaderLen+i] ^= m[i]
+		out[base+recHeaderLen+i] ^= m[i]
 	}
 	return out
 }
@@ -478,6 +484,20 @@ func (r *RecordShaper) Unwrap(b []byte) ([]byte, error) {
 		out[i] ^= m[i]
 	}
 	return out, nil
+}
+
+// UnwrapInPlace is Unwrap without the copy: the packet is unmasked where
+// it lies and returned as a slice of b, which the caller gives up.
+func (r *RecordShaper) UnwrapInPlace(b []byte) ([]byte, error) {
+	typ, body, rest, ok := cutRecord(b)
+	if !ok || len(rest) != 0 || typ != recApplicationData || len(body) < shortHdrInner+shortSample {
+		return nil, ErrNotData
+	}
+	m := r.mask(body[shortHdrInner:])
+	for i := 0; i < shortHdrInner; i++ {
+		body[i] ^= m[i]
+	}
+	return body, nil
 }
 
 // PeekSID is the session id of a segment's data packet, without unwrapping the

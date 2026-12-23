@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"sync"
 )
 
 // After the handshake a QUIC connection sends packets with a short header: a
@@ -72,6 +73,13 @@ type DataShaper struct {
 	hp     cipher.Block // makes the mask
 	cid    cipher.Block // makes connection IDs
 	client bool         // a client writes connection IDs and reads packets without; a server the reverse
+
+	// The first byte's low bits are drawn from a block of crypto/rand
+	// bytes refilled at once: a system call a packet for one byte was
+	// measurable on a phone. The bytes are the same kind of random.
+	randMu  sync.Mutex
+	randBuf [64]byte
+	randAt  int // next byte to draw; len(randBuf): refill first
 }
 
 // NewDataShaper makes the shaper of one end for the password psk.
@@ -87,7 +95,7 @@ func NewDataShaper(psk []byte, client bool) *DataShaper {
 		}
 		return b
 	}
-	return &DataShaper{hp: key("tsubasa quic data hp v1"), cid: key("tsubasa quic data cid v1"), client: client}
+	return &DataShaper{hp: key("tsubasa quic data hp v1"), cid: key("tsubasa quic data cid v1"), client: client, randAt: 64}
 }
 
 // Overhead is how many bytes this end's Wrap adds to a packet: exactly, since
@@ -117,18 +125,34 @@ func (d *DataShaper) mask(sample []byte) [aes.BlockSize]byte {
 	return m
 }
 
+// randByte draws one crypto/rand byte, refilling the block when it runs out.
+func (d *DataShaper) randByte() byte {
+	d.randMu.Lock()
+	defer d.randMu.Unlock()
+	if d.randAt >= len(d.randBuf) {
+		if _, err := rand.Read(d.randBuf[:]); err != nil {
+			panic("mimic: random bytes: " + err.Error())
+		}
+		d.randAt = 0
+	}
+	b := d.randBuf[d.randAt]
+	d.randAt++
+	return b
+}
+
 // Wrap returns pkt as it goes on the wire. pkt must be a data packet: twelve
 // bytes of header and at least sixteen sealed.
 func (d *DataShaper) Wrap(pkt []byte) []byte {
+	return d.WrapInto(make([]byte, 0, DataOverheadClient+len(pkt)), pkt)
+}
+
+// WrapInto is Wrap appending to dst, for a caller that reuses buffers.
+// The bytes on the wire are Wrap's exactly.
+func (d *DataShaper) WrapInto(dst, pkt []byte) []byte {
 	if len(pkt) < shortHdrInner+shortSample {
 		panic("mimic: a data packet shorter than its header and tag")
 	}
-	out := make([]byte, 0, DataOverheadClient+len(pkt))
-	var first [1]byte
-	if _, err := rand.Read(first[:]); err != nil {
-		panic("mimic: random bytes: " + err.Error())
-	}
-	out = append(out, 0x40|first[0]&0x3f) // short header, fixed bit; the rest as if masked
+	out := append(dst, 0x40|d.randByte()&0x3f) // short header, fixed bit; the rest as if masked
 	if d.client {
 		id := d.connID(pkt)
 		out = append(out, id[:]...)
@@ -161,13 +185,32 @@ func (d *DataShaper) Unwrap(b []byte) ([]byte, error) {
 	}
 	out := make([]byte, len(b)-at)
 	copy(out, b[at:])
+	return d.unmask(out, b)
+}
+
+// UnwrapInPlace is Unwrap without the copy: the packet is unmasked where
+// it lies and returned as a slice of b. b is the caller's to give up; on
+// an error it may be partly unmasked, which a caller dropping the
+// datagram does not care about.
+func (d *DataShaper) UnwrapInPlace(b []byte) ([]byte, error) {
+	at := d.headerAt()
+	if len(b) < at+shortHdrInner+shortSample || b[0]&0xc0 != 0x40 {
+		return nil, ErrNotData
+	}
+	return d.unmask(b[at:], b)
+}
+
+// unmask takes the mask off out's header (the sample it is made from is
+// past the header, so unmasking in place reads nothing it has written)
+// and, at a server, checks the connection ID in wire.
+func (d *DataShaper) unmask(out, wire []byte) ([]byte, error) {
 	m := d.mask(out[shortHdrInner:])
 	for i := 0; i < shortHdrInner; i++ {
 		out[i] ^= m[i]
 	}
 	if !d.client {
 		id := d.connID(out)
-		if subtle.ConstantTimeCompare(id[:], b[1:1+connIDLen]) != 1 {
+		if subtle.ConstantTimeCompare(id[:], wire[1:1+connIDLen]) != 1 {
 			return nil, ErrNotData
 		}
 	}
