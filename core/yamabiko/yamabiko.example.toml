@@ -23,20 +23,16 @@ active = "main"   # which exit to start on
 #     Fetch a subscription via the GUI or:  POST /subscription?url=...
 #     It is remembered in a [subscription] table the control plane writes, so
 #     fetching again replaces what it gave before and keeps nodes added by hand.
-# nodes = ["tsubasa://pw1@main.example:443?transport=tcp&obfs=tls&sni=www.example.com#Main-TCP", "tsubasa://pw2@backup.example:15300#Backup-UDP"]
+# nodes = ["tsubasa://pw1@main.example:15300?obfs=tls#Main", "tsubasa://pw2@backup.example:15300?obfs=tls#Backup"]
 #     A node behind a chain of relays (tsubasa-middle) that carries the session:
 #     the address is the chain's first relay and via= the chain's password; the
 #     password before the @ stays the server's own, which no relay has. The
-#     server takes the chain's last hop at its -carry-listen. Not over
-#     transport=tcp.
+#     server takes the chain's last hop at its -carry-listen.
 # nodes = ["tsubasa://pw3@relay.example:15300?obfs=tls&via=the-chains-password#Home-via-relay"]
 
-# ── Transport (UDP default; TCP/TLS where UDP does not get through) ─────────
-transport    = "udp"        # udp | tcp | auto | faketcp | faketcp-auto
-                            # auto: try UDP, fall back to TCP stream
+# ── Transport (UDP default; fake-TCP where UDP does not get through) ────────
+transport    = "udp"        # udp | faketcp | faketcp-auto
                             # faketcp-auto: start UDP, switch to fake-TCP if UDP stops getting through
-# tcp-sni    = "www.example.com"  # TLS SNI for transport=tcp (wraps the stream in TLS)
-# tcp-insecure = false          # skip cert verification (self-signed fallback server)
 
 # The QUIC look (UDP transport), in the obfuscation's place: set [obfs] enabled
 # to false with it. A session opens as a browser's HTTP/3 handshake to
@@ -167,8 +163,8 @@ ipv6 = "block"
 #   - POST /switch?exit=NODE&lane=LANE sets a lane to another node without a
 #     restart; the connections under way finish where they are.
 # [lanes]
-# work  = "Backup-UDP"
-# media = "Main-TCP"
+# work  = "Backup"
+# media = "Main"
 
 # ── Per-app routing (model B) ────────────────────────────────────────────────
 # ── Names (adapter mode) ─────────────────────────────────────────────────────

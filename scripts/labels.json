@@ -96,7 +96,7 @@
   "type": "b"
  },
  "cc.compete": {
-  "label": "cc.compete true/false (官方 false)",
+  "label": "cc.compete 已废弃 310 读而不不用 (旧配置保留)",
   "type": "b"
  },
  "obfs.prefix": {
@@ -186,5 +186,17 @@
  "socks.no-key": {
   "label": "socks.no-key 列表 逗号分隔 [安卓不生效-桌面参数]",
   "type": "l"
+ },
+ "conn-window": {
+  "label": "conn-window 下载领先已读总量 如 32M (空=官方)",
+  "type": "s"
+ },
+ "reorder-hold": {
+  "label": "reorder-hold 缺包等待 如 40ms (空=官方)",
+  "type": "s"
+ },
+ "reorder-depth": {
+  "label": "reorder-depth 缺包后保留包数 (空=官方)",
+  "type": "i"
  }
 }

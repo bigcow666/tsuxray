@@ -14,7 +14,12 @@ scripts/labels.json, 没有标签的新键先显示键名。
 import re, json, pathlib, sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-main_go = (root / "yamabiko/internal/yamabiko/main.go").read_text()
+_candidates = [root / "yamabiko/internal/yamabiko/main.go",
+               root / "core/yamabiko/internal/yamabiko/main.go"]
+_main_path = next((c for c in _candidates if c.exists()), None)
+if _main_path is None:
+    sys.exit(f"错误: 找不到 yamabiko main.go, 试过 {_candidates}")
+main_go = _main_path.read_text()
 m = re.search(r"var knownKeys = map\[string\]bool\{(.*?)\n\}", main_go, re.S)
 if not m:
     sys.exit("错误: main.go 里找不到 knownKeys, 上游格式可能变了")
@@ -68,5 +73,10 @@ out = ["package cc.bgb.tsuxray;", "",
 for k, label, t in rows:
     out.append(f'        {{"{k}", {json.dumps(label, ensure_ascii=False)}, "{t}"}},')
 out += ["    };", "}"]
-(root / "app-src/cc/bgb/tsuxray/AdvParams.java").write_text("\n".join(out) + "\n")
+_out_candidates = [root / "app-src/cc/bgb/tsuxray/AdvParams.java",
+                   root / "app/cc/bgb/tsuxray/AdvParams.java"]
+_out_path = next((c for c in _out_candidates if c.parent.exists()), None)
+if _out_path is None:
+    sys.exit(f"错误: 找不到 AdvParams.java 目录, 试过 {_out_candidates}")
+_out_path.write_text("\n".join(out) + "\n")
 print(f"{len(rows)} 个参数 -> AdvParams.java (knownKeys {len(keys)}, skip {len(skip)})")
