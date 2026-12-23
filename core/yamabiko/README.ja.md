@@ -13,7 +13,7 @@
 
 質の悪い経路でもトンネルを使えるものにしているのは tsubasa です。失われたパケットを待たずに作り直し、セッションを複数の経路に分け、経路が落とすサイズのパケットを送りません。実際の国際経路では、「経路 1 本・誤り訂正なし」から「経路 8 本・誤り訂正あり」にすることで、エコー試験の損失が 21 % から 0.033 % に下がりました。
 
-![パネル：各出口の運行状況、使用中の出口を示す駅名標、支線とその割り当て先のノード、セッションの経路を示す番線](gui/docs/service.png)
+![パネル：各出口の運行状況、使用中の出口を示す駅名標、支線とその割り当て先のノード、サーバーごとの経路を並べた発車時刻表風の番線](gui/docs/service.png)
 
 ## はじめかた
 
@@ -24,11 +24,24 @@ TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
 
-`-streams` があると yamabiko は TCP をストリームとして運び、起動時のログにそう書きます（`the exit takes streams`）。`-streams` なしのサーバーでも yamabiko は動きますが、TCP はパケットのまま運ばれ、損失のある経路では遅くなります。それを知らせる表示はほかにありません。
+**`-streams` を省かないでください。質の悪い経路での速度のほとんどはここから来ます。** 付いていれば TCP はストリームとして運ばれます。付いていないサーバーでも yamabiko は動きますが、TCP はパケットのまま運ばれます。100 Mbit/s の経路でパケットの 5 % が失われるとき、ダウンロードは前者で 88 Mbit/s、後者で 10〜64 Mbit/s です。プログラムは `tsubasa-tun` でなければなりません。`tsubasa-server` はストリームを受け付けません。
+
+サーバーを選べるなら、AVX-512、GFNI、VAES を備えたプロセッサのもの（Intel は Ice Lake 以降、AMD は Zen 4 以降）をおすすめします。どれだけ違うかは [tsubasa の README](https://github.com/AFK-in-RL/tsubasa/blob/main/README.ja.md#サーバーの選び方)にあります。
 
 複数のクライアントを受け入れるには `-multi` を加えます。その場合、クライアントごとに別の `tun-addr` が必要です。tsubasa の [`deploy/exit.toml.example`](https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example) は、このコマンドを設定ファイルにしたものです。各行に説明があり、対になる `yamabiko.toml` も載せてあります。サーバーを常時動かすためのユニットは tsubasa の `deploy/systemd/` にあります。
 
-**2. 設定ファイル。** 手元のコンピュータに `yamabiko.toml` を置きます。
+**2. サーバーのリンクをパネルに貼り付ける。** サーバーのコマンドに `-link` と、接続に使うアドレスを付けて実行すると、リンクを表示して終了します。
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams -link server.example
+```
+
+Windows 用のアーカイブには、パネルと yamabiko と必要なファイルがすべて入っています。展開して `yamabiko_gui.exe` を開き、リンクを貼り付けて、**運行開始** を押します。これだけで使えます。この節の残りは、手動で動かす場合の説明です。
+
+リンクは `tsubasa://PASSWORD@server.example:15300?obfs=tls&ip=10.9.0.2/24#home` の形です。パスワード（英数字以外はパーセントエンコード）、アドレスとポート、サーバーの `-obfs` に対応する `obfs=tls`、表示名が入ります。`ip` はトンネル内でのクライアントのアドレスです。クライアントが複数のサーバーではそのネットワーク（`10.9.0.0/24`）になり、yamabiko がその中から選びます。310.34 より前の `tsubasa-tun` には `-link` がないので、リンクは手で書きます。複数のサーバーを返すサブスクリプションの URL でもかまいません。
+
+**または設定ファイル。** 手元のコンピュータに `yamabiko.toml` を置きます。
 
 ```toml
 password = "a long random secret"     # or leave it out and set TSUBASA_PASSWORD
@@ -45,9 +58,11 @@ enabled = true
 
 **3. 起動。** yamabiko は[リリース](https://github.com/AFK-in-RL/yamabiko/releases)のアーカイブから取るか、ビルドします（後述の「ビルド」を参照）。ネットワークアダプタの作成には管理者権限が必要なので、管理者権限で起動します。
 
-- **Windows：** <https://www.wintun.net> の `wintun.dll` を `yamabiko.exe` と同じフォルダに置き、管理者として開いたターミナルで `yamabiko.exe -config yamabiko.toml` を実行します。
+- **Windows：** 管理者として開いたターミナルで `yamabiko.exe -config yamabiko.toml` を実行します。自分でビルドした場合は、<https://www.wintun.net> の `wintun.dll` を同じフォルダに置いてください（アーカイブには入っています）。
 - **Linux、FreeBSD：** `sudo yamabiko -config yamabiko.toml`
 - **macOS：** `sudo yamabiko -config yamabiko.toml`。macOS のアダプタは新しい機能です。「制限事項」を参照してください。
+
+**4. TCP がストリームで運ばれているか確かめる。** yamabiko が起動時に表示する内容、またはパネルのログのページに、**`the exit takes streams`** を含む行があるはずです。代わりに `PACKET MODE, NOT STREAMS` と出ていれば（310.29 までのリリースでは何も出なければ）、サーバーが `-streams` なしで動いています。付けてサーバーを再起動し、yamabiko も起動し直してください。付いていなくても、速度以外はすべて普通に動きます。ほかの原因は [When it is slow](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)（英語）にあります。
 
 これですべての通信がトンネルを通ります。例外は、通常の接続のまま通る国内のアドレス（`route.domestic`）と、国内から提供されていると判定された名前（「名前の振り分け」を参照）です。管理者権限がない場合は、`tun-addr` の代わりに `socks-listen = "127.0.0.1:1080"` を設定し、アプリケーションをそのプロキシに向けてください。プロキシは受け取ったものをすべてトンネルに通します。
 
@@ -63,12 +78,12 @@ enabled = true
 - **アプリケーションによる振り分け。** `[apps]` を有効にすると、各アプリケーションを 3 つのグループのどれかに入れます。`direct`（トンネルを通さない）、`smart`（トンネルを通し、DNS もトンネルの先のリゾルバ `apps.smart-dns` に問い合わせる。地域によって解決結果が変わる名前を、サーバー側での結果どおりに解決するため）、`proxy`（トンネルを通す。既定）です。
 - **名前による振り分け。** DNS の問い合わせの時点で決めます。次の節を参照してください。
 - **中継の先にあるノードとも、自分のセッションのまま。** ノードのリンクには、サーバーの代わりに中継（`tsubasa-middle`）の連なりを書けます：`tsubasa://自分のパスワード@relay.example:15300?via=中継のパスワード#Home`。アドレスは最初の中継、`via` は中継の連なりのパスワードです。セッションは連なりの終点にあるサーバーとの間に、ノード自身のパスワードで張られ、そのパスワードを中継は持ちません。中継は読めないバイト列を運ぶだけで、サーバーはクライアントをそのパスワードで識別し、TCP は端から端までストリームとして運ばれます（中継だけを通す場合はパケットのままです）。損失の修復と外形は各ホップが受け持ち、リンクに書いた `obfs`・`look`・`transport` は最初の中継までのホップのものです。サーバーは `-carry-listen` で連なりの最後のホップを受けます。`tun-mtu` を指定しなければ、アダプターの MTU は既定の `mtu` で 1343、`mtu` を小さくすればそれに応じて小さくなります。実際の経路で、両端から往復 160 ms の中継を通したとき、この方式のダウンロードは 45 Mbit/s、中継でセッションを切る方式では 27 Mbit/s でした。
-- **支線: ルールごとの出口。** `[lanes]` は出口の選び方に名前を付け、それぞれをノードの 1 つに割り当てます（`work = "Backup-UDP"`）。これを支線と呼びます。支線の名前で終わるルールは、その対象をそのノード経由でトンネルに送ります。ほかの通信は、これまでどおり使用中のノードを通ります。支線のノードはそれぞれ独自のセッションを持ち、損失の測定、誤り訂正、経路も別々です。「支線」の節を参照してください。
-- **トンネルを運ぶものを選べます。** `transport = udp | tcp | auto | faketcp | faketcp-auto`。`tcp` は UDP が通らないネットワーク向けの TLS ストリームです。`faketcp`（Linux、または WinDivert を置いた Windows。`deploy/yamabiko-windows.md` を参照）は、UDP が TCP より不利に扱われるネットワーク向けに、パケットに TCP ヘッダーを付けます。`paths = 4` はサーバーへの経路を 4 本同時に使います。サーバーがポートの範囲で待ち受けている場合は、行きと帰りそれぞれで損失の少ない経路を yamabiko が自分で探します。こちら側の設定は要りません。
-- **トンネルの見え方を選べます。** `[obfs]` はどのパケットにも固定のバイトを残しません。その代わりに UDP 上で `look = "quic"` と `look-name = "a.site.example"` を指定すると、セッションは Chrome がそのサイトへ HTTP/3 接続を始めるのと同じ形で始まり（最初の送信は記録した Chrome 158 のもの）、以後のパケットはすべて QUIC パケットの形になります。fake-TCP や TCP では `look = "tls"` で、Chrome の TLS ClientHello から始まります。サーバーは `-look quic -look-site a.site.example:443` で動かし、探りを入れてくる相手にはそのサイトとして応答します。`tsubasa://` リンクでは `look=quic&sni=a.site.example` と書きます。この外形が何をまねて何をまねないかは、tsubasa の *How it works* にあります。
+- **支線: ルールごとの出口。** `[lanes]` は出口の選び方に名前を付け、それぞれをノードの 1 つに割り当てます（`work = "Backup"`）。これを支線と呼びます。支線の名前で終わるルールは、その対象をそのノード経由でトンネルに送ります。ほかの通信は、これまでどおり使用中のノードを通ります。支線のノードはそれぞれ独自のセッションを持ち、損失の測定、誤り訂正、経路も別々です。「支線」の節を参照してください。
+- **トンネルを運ぶものを選べます。** `transport = udp | faketcp | faketcp-auto`。`faketcp`（Linux、または WinDivert を置いた Windows。`deploy/yamabiko-windows.md` を参照）は、UDP が TCP より不利に扱われる、または通らないネットワーク向けに、パケットに TCP ヘッダーを付けます。`faketcp-auto` は UDP を使い、fake-TCP のほうが多く届くところではそちらに切り替えます。`paths = 4` はサーバーへの経路を 4 本同時に使います。サーバーがポートの範囲で待ち受けている場合は、行きと帰りそれぞれで損失の少ない経路を yamabiko が自分で探します。こちら側の設定は要りません。
+- **トンネルの見え方を選べます。** `[obfs]` はどのパケットにも固定のバイトを残しません。その代わりに UDP 上で `look = "quic"` と `look-name = "a.site.example"` を指定すると、セッションは Chrome がそのサイトへ HTTP/3 接続を始めるのと同じ形で始まり（最初の送信は記録した Chrome 158 のもの）、以後のパケットはすべて QUIC パケットの形になります。fake-TCP では `look = "tls"` で、Chrome の TLS ClientHello から始まります。サーバーは `-look quic -look-site a.site.example:443` で動かし、探りを入れてくる相手にはそのサイトとして応答します。`tsubasa://` リンクでは `look=quic&sni=a.site.example` と書きます。この外形が何をまねて何をまねないかは、tsubasa の *How it works* にあります。
 - **TCP をストリームとして運びます。** サーバーが `-streams` 付きで動いていれば、TCP 接続は yamabiko で終わり、サーバーが改めて接続を開きます。再送する層が 2 つではなく 1 つになります。片道 7.5 % の損失を与えた管理された試験では、ダウンロードが約 10 Mbit/s から約 32 Mbit/s になりました（測定の詳細は tsubasa の *How it works* にあります）。`streams.tcp = false` にすると TCP はパケットのままです。UDP は、誤り訂正で守られるパケットのままです。`max-rate = "30M"` で回線の上り速度を伝えると、ストリームはそれを超えて送りません。ダウンロード側はサーバーの `-max-rate` が同じことをします。
-- **ローカルの制御アドレス。** `control` は HTTP で `/status`、`/switch`、`/config`、`/connections`、`/nodes`、`/subscription`、`/logs`、`/quit` を提供します。使えるのはこのマシン上のプログラムだけです。`control = "unix:yamabiko.sock"` は設定ファイルの隣に置かれるソケットファイルで、ポートを使わず、設定ファイルの所有者だけが使えます（Windows では、そのフォルダーに書き込める人）。`curl --unix-socket yamabiko.sock http://localhost/status` のように問い合わせます。`control = "127.0.0.1:9301"` はこれまでどおりアドレスとポートで、他のアドレスから、別の `Host` で、またはウェブページのスクリプトから来たリクエストは拒否します。パネルは隣にある設定ファイルの `control` を読みます。`metrics` は JSON と Prometheus 形式の数値を提供します。
-- **デスクトップパネル。** `gui/` のパネルでは、どの出口を使っているかと各出口の状態、直近 2 分間の通信量、ログ、設定、購読を確認でき、同じフォルダにインストールした yamabiko の起動・停止・再起動もできます。アダプタとルートは管理者権限で動く yamabiko のプロセスが持ち、パネルはそれと通信するだけです。
+- **ローカルの制御アドレス。** `control` は HTTP で `/status`、`/switch`、`/config`、`/flows`、`/connections`、`/nodes`、`/subscription`、`/logs`、`/quit` を提供します。使えるのはこのマシン上のプログラムだけです。`control = "unix:yamabiko.sock"` は設定ファイルの隣に置かれるソケットファイルで、ポートを使わず、設定ファイルの所有者だけが使えます（Windows では、そのフォルダーに書き込める人）。`curl --unix-socket yamabiko.sock http://localhost/status` のように問い合わせます。`control = "127.0.0.1:9301"` はこれまでどおりアドレスとポートで、他のアドレスから、別の `Host` で、またはウェブページのスクリプトから来たリクエストは拒否します。パネルは隣にある設定ファイルの `control` を読みます。`metrics` は JSON と Prometheus 形式の数値を提供します。
+- **デスクトップパネル。** `gui/` のパネルでは、どの出口を使っているかと各出口の状態、使用中のサーバーごとの経路とその往復時間・直近 2 分間の通信量、各プログラムの接続先とその経路、ログ、設定、購読を確認でき、同じフォルダにインストールした yamabiko の起動・停止・再起動もできます。アダプタとルートは管理者権限で動く yamabiko のプロセスが持ち、パネルはそれと通信するだけです。
 
 ## 名前の振り分け
 
@@ -99,8 +114,8 @@ enabled = true
 
 ```toml
 [lanes]
-work  = "Backup-UDP"
-media = "Main-TCP"
+work  = "Backup"
+media = "Main"
 
 [route]
 rules = ["suffix,example.org,work", "list,media.txt,media", "cidr,203.0.113.0/24,work"]
@@ -142,7 +157,7 @@ rules = ["suffix,example.org,work", "list,media.txt,media", "cidr,203.0.113.0/24
 - **FreeBSD で使えるのはアダプタとプロキシで、それ以外は使えません。** FreeBSD 14.5 の仮想マシンで試したのは、アダプタと振り分け用のルート、停止時のルートの削除、強制終了された後の次回起動時の削除、名前の振り分けに使う単一アドレスのルート、DNS です。アプリケーションごとの振り分けはなく（設定すると起動時に拒否します）、家庭のネットワークのゲートウェイとパネルもありません。プロキシと名前の振り分けは Linux と同じコードで動きますが、FreeBSD では端から端までは試していません。DNS は、`resolvconf` が `/etc/resolv.conf` を管理している場合にだけ `resolvconf` 経由で設定します。固定アドレスのホストのように手書きの `/etc/resolv.conf` には触れず、その場合に振り分けられるのは、トンネルが運ぶリゾルバへの問い合わせだけです。yamabiko が強制終了されると、次に起動するか `resolvconf -d yamabiko0` を実行するまで、yamabiko のリゾルバが `resolv.conf` に残ります。
 - **支線は Linux で確認しています。** 上の確認ではアダプタは Linux 上にありました。Windows では同じコードのテストは通っていますが、サーバーに対しては動かしていません。
 - **macOS で使えるのはアダプタとプロキシで、それ以外は使えません。アダプタは新しい機能です。** アダプタは utun で、名前はシステムが決めます。ルートは FreeBSD と同じ方法で設定し、有効なネットワークサービスすべてのリゾルバを `networksetup` で設定して、終了時に元に戻します。CI の Mac 上で root として確認したのは、デバイス、アドレス、スプリットトンネルのルート、IPv6 の受け口、リゾルバの設定と解除、そして同じ機械上の出口に対する yamabiko の一連の動作です（UDP パケットがアダプタを通って出口に届き、その応答が戻ること、終了後にルートとインターフェースが残らないこと、強制終了で残ったルートを次の起動が片付けること）。確認していないのは、アダプタを通る TCP（両端が同じ機械にあるとループするため）と、実機の Mac での手作業による確認です。ゲートウェイとアプリケーションによる振り分けは使えません。
-- **iOS はプレビュー版で、Android には対応していません。** `mobile/vpn` は、iOS のシステムの VPN サービスとして動く yamabiko です。アダプタはシステムのもので、その上でアダプタモードが動きます。コアはデスクトップでテストしてあり、アプリはビルドでコンパイルしていますが、実機では一度も動かしていません。リリースには署名なしのパッケージを置いてあり、Apple Developer Program のメンバーが自分で署名するためのものです。`mobile/trial` は 1 つのアプリの中だけで動くプロキシで、ビルドがシミュレータで動かしています。`mobile/vpn/README.md` を参照してください。
+- **iOS はプレビュー版で、Android には対応していません。** `mobile/vpn` は、iOS のシステムの VPN サービスとして動く yamabiko です。アダプタはシステムのもので、その上でアダプタモードが動きます。コアはデスクトップでテストしてあり、アプリはコントリビューターの iPhone 1 台で短時間だけ動いています。リリースには署名なしのパッケージを置いてあり、Apple Developer Program のメンバーが自分で署名するか、対応する iOS では TrollStore でそのままインストールします。`mobile/trial` は 1 つのアプリの中だけで動くプロキシで、ビルドがシミュレータで動かしています。`mobile/vpn/README.md` を参照してください。
 
 ## ビルド
 

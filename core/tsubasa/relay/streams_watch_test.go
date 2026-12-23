@@ -844,3 +844,43 @@ func TestStreamWatchdogSingleAppFalseTriggers(t *testing.T) {
 		t.Fatal("single-app firing escalated to core restart")
 	}
 }
+
+// Trickle stall (2026-12-23 TG): a target repeatedly gets a trickle
+// down, keeps being written to, then the app RSTs it after a minute
+// or more. Three such endings rotate; an idle ending (no writes
+// since the downlink) and kilobyte-scale downlink do not count.
+func TestStreamWatchdogTrickleStall(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	tg := "149.154.175.52:443"
+	end := func(writes uint64, down uint64) {
+		e := c.noteStreamOpened(cs, tg)
+		e.opened = time.Now().Add(-2 * time.Minute)
+		e.up.Store(512)
+		e.down.Store(down)
+		e.lastDown.Store(time.Now().Add(-time.Minute).UnixNano())
+		e.upWrites.Store(writes)
+		c.noteStreamEnded(e)
+		c.noteStreamDown(cs, streamWatchDownBytes) // other apps flow
+	}
+	end(1, 178) // idle after the trickle: not evidence
+	end(5, streamWatchDownBytes)
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on idle/healthy endings")
+	}
+	for i := 0; i < streamWatchTrickle-1; i++ {
+		end(5, 178)
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired below the trickle threshold")
+	}
+	end(5, 178)
+	if c.currentStreams() != nil {
+		t.Fatal("trickle-stall endings did not rotate")
+	}
+	if !strings.Contains(logs.String(), "单目标涓流停滞3次") {
+		t.Fatalf("trickle evidence not logged: %q", logs.String())
+	}
+}

@@ -13,6 +13,60 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 310.34 — 2026-12-23
+
+A new panel, a first start that takes a link, and half the work for the
+processor. It works with a server of any 310; for the speed, update both ends.
+
+- **A download takes half the processor time or less**: between two ends on one
+  core of a Xeon it went from 1200 to 2600 Mbit/s. On a processor without AVX2
+  error correction is seven to nine times as fast.
+- **A first start takes a link.** The panel asks for a server's link, or a
+  subscription's address, and starts. The server prints the link with `-link`;
+  `yamabiko -init` does the same without the panel.
+- **The Windows archive has `wintun.dll`**: unpack it and open the panel.
+- **The connections page says what each program is connected to, by which way
+  and how fast**, and marks what could not be reached. A site is sent another
+  way from its row.
+- **The panel's tracks are by server**, drawn as a station's departure
+  timetable, with what each track loses both ways.
+- **Each server has a score**: from 100, a point goes for every 1 % the line
+  lost in the last two minutes, every 15 ms of round trip, and every 1 % of the
+  time nothing got through. The scorecard (`report`) has it too, and is in the
+  log, where the panel says.
+- **A name that goes the wrong way is put right where it is seen**, and a new
+  rule holds at once, for names already looked up too.
+- **One choice of disguise**: none, the obfuscation, or a visit to a site.
+- **A server that does not answer no longer leaves the panel with nothing to
+  do**: it says which one it waits for, and another can be chosen.
+- **What was typed and not saved stays** after a look at another page.
+- **On Windows it uses a quarter of the processor time it did when nothing is
+  going on**, and opens a socket to a server in half a millisecond, not 70.
+- **The iOS package can be installed with TrollStore as it is**, and has run on
+  a phone, one and for a short while. (By wwalt1a, pull request 1.)
+- **The proxy's address stays through a turn as an adapter**, and the gateway's
+  switch through one as a proxy: a new key, `mode`, says which of the two
+  yamabiko is. (Reported by flage256, issue 2.)
+- **The log can be kept in a file** (`-log FILE`); the panel shows its last
+  lines when yamabiko is gone.
+- **The check of the nodes is right about nodes behind relays** (`via=`).
+- The panel shows its version, its words are gone over in all three languages,
+  and its icon stands on a plate of its own.
+
+## 310.30 — 2026-12-22
+
+This is 310.29 with a warning, and nothing else; it works with a server of
+310.29.
+
+- **yamabiko warns when TCP goes as packets and not as streams**, in three
+  lines, red on a terminal and in `journalctl`, whatever `verbose` is: when it
+  starts with an exit that takes no streams (a server without `-streams`),
+  when it moves to one, and when `streams.tcp = false`. It says what to do
+  about it. Before, a line was missing from the log and nothing else showed
+  it; most of the speed on a path that loses comes from streams.
+- **Getting started has a fourth step**: look in the log whether TCP goes as
+  streams.
+
 ## 310.29 — 2026-12-22
 
 yamabiko and the server it connects to have to be upgraded together: a build
@@ -61,11 +115,11 @@ this:
   are looked at.** A relay no longer sends them every two seconds; the first
   look after a pause shows the hops as they were last told, and the next
   ones as they are.
-- **An upload goes at full speed while a download runs.** It went at about
-  half: the download's traffic, coming the other way, made the round trips
-  of the upload's packets longer, and the upload took that for a path it
-  had filled. On an emulated path of 100 Mbit/s each way, 49.7 Mbit/s
-  before and 84.4 and 87.0 now.
+- **An upload and a download at once both go at nearly full speed.** The
+  one's traffic, coming the other way, made the round trips of the other's
+  packets longer, which was taken for a path it had filled. On an emulated
+  path of 100 Mbit/s each way, the two together: 167 Mbit/s with 1.0.0-rc.3,
+  165 with 300.04, 178 now (the median of six runs each).
 - **Downloads through the exit are a little faster, and wait less behind
   each other.** On an emulated path of 100 Mbit/s, 91.0 to 91.1 Mbit/s
   where 90.4 to 90.5 went, and 89.6 to 89.9 at 2 % loss where 89.1 to 89.3

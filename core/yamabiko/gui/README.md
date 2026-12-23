@@ -17,10 +17,10 @@ yamabiko and tsubasa are named for two Shinkansen services, and the panel is
 drawn the way a railway draws things for its passengers. The exit in use is a
 station sign, with the exits before and after it in the list as the stations
 either side; every exit has a mark on the service board -- a ring for running,
-a triangle for slow, a cross for no answer; a session with several paths lists
-them as tracks, in service, on standby or closed; a chain of relays is a line
-map. The colour is a line's, and the palette button offers five more lines and
-night service.
+a triangle for slow, a cross for no answer; each server has a timetable of its
+session's tracks, in service, on standby or closed, and the score of its last
+two minutes; a chain of relays is a line map. The colour is a line's, and the
+palette button offers five more lines and night service.
 
 The board lists the configuration's lanes under the station sign: for each,
 the node it is set to, whether it is in service, closed because that node has
@@ -106,9 +106,16 @@ the bar across the top moves the window and carries its three buttons.
 The panel and yamabiko are two programs: yamabiko owns the adapter and the
 routes and needs administrator rights for them; the panel only talks to it.
 Installed side by side they act as one. Put `yamabiko` (`yamabiko.exe`, with
-`wintun.dll`, on Windows) and `yamabiko.toml` in the folder the panel's
-executable is in -- or name them with `YAMABIKO_CORE` and `YAMABIKO_CONFIG`
--- and when yamabiko is not running the panel offers **Start service**. It
+`wintun.dll`, on Windows) in the folder the panel's executable is in. With no
+configuration there, the panel asks for a server's link, or the address of a
+subscription, and the country whose networks stay off the tunnel, and has
+yamabiko write one (`yamabiko -init`, which reads the link on its standard
+input).
+
+![The first start](docs/first.png)
+
+With a `yamabiko.toml` there -- `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name
+others -- the panel offers **Start service** when yamabiko is not running. It
 starts yamabiko directly when the configuration only listens as a proxy
 (`socks-listen`), and through the system's prompt for administrator rights
 (UAC on Windows, an administrator's password on a Mac, `pkexec` on Linux)
@@ -122,17 +129,31 @@ restart. With nothing beside the panel to start, the menu offers only the
 stop.
 
 The **Log** page shows what yamabiko has logged since it started, a thousand
-lines back at most, and follows it. The chart on the service page is the
+lines back at most, and follows it. The panel starts yamabiko with
+`-log yamabiko.log`, beside its configuration; when yamabiko is gone the page
+shows the end of that, a crash's account included. The chart on the service page is the
 last two minutes of the application's traffic through the tunnel.
 
 ![The log page](docs/log.png)
 
 The **Names** page shows which way each name has been going and why (a rule,
-or a probe that found it served domestically or from elsewhere), says which way a
-name would go before anything asks for it, and edits the rules about names,
-which take effect when saved.
+or a probe), and beside that list, the rules about names. One field finds in
+both, and with Enter says which way a name would go before anything asks for
+it. A name that goes the wrong way is sent another from its row: the choice
+there writes the rule for its site. Rules take effect when they are saved,
+without a restart.
 
 ![The names page](docs/names.png)
+
+The **Connections** page has what each program is connected to just now, the
+busiest first: how many connections, the servers they go by or that they go
+direct, and how fast. A program opens to its sites, and a site is sent
+another way from its row: the choice writes the rule for it, and closes what
+was open to it, so that the next connection goes there. What could not be
+reached is marked. What goes direct by the system's own routes does not pass
+through yamabiko, so it is listed without its speed.
+
+![The connections page](docs/connections.png)
 
 The **Devices** page is for a yamabiko that serves other machines on the
 network as their proxy (`socks-listen`). It makes a key for each device,
@@ -146,16 +167,10 @@ effect within seconds, without a restart.
 
 The panel is `Yamabiko.app`, with yamabiko inside it
 (`Contents/Helpers/yamabiko`). An application is not a place to keep what
-changes, so the configuration is in the user's Library:
-
-```sh
-mkdir -p ~/Library/Application\ Support/yamabiko
-cp /Applications/Yamabiko.app/Contents/Resources/yamabiko.example.toml \
-   ~/Library/Application\ Support/yamabiko/yamabiko.toml
-```
-
-and with `control = "unix:yamabiko.sock"` in it the socket is in that folder
-too. `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
+changes, so the configuration is in the user's Library,
+`~/Library/Application Support/yamabiko/yamabiko.toml`, and the socket and
+the log with it. The first start writes it; to write one by hand, begin with
+`Contents/Resources/yamabiko.example.toml`. `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
 
 The application is signed to run locally and no more: there is no developer
 identity behind it and Apple has not seen it. A Mac that downloaded it does

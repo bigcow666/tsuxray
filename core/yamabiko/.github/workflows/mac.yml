@@ -71,6 +71,7 @@ jobs:
           flutter pub get
       - name: the trial application on a simulator, against an exit on this machine
         working-directory: mobile/trial
+        timeout-minutes: 20 # it has hung there, and the packages are made after it
         run: |
           # The application as installed, core and all: it starts the core,
           # fetches a page through the tunnel and stops. A simulator shares
@@ -137,19 +138,29 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: mobile/vpn
         run: |
-          brew install xcodegen
+          brew install xcodegen ldid
           mkdir -p Frameworks
           cp -R ../../Yamabiko.xcframework Frameworks/
           xcodegen generate
           xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          # The application with its extension inside, as built: for the
-          # holder of a developer identity to sign.
+          # The application with its extension inside, for the holder of a
+          # developer identity to sign, or for TrollStore as it is. That keeps
+          # the entitlements a binary carries, and one built unsigned carries
+          # none: the system refused to make the VPN. An identity's signature
+          # replaces what ldid puts in.
           APP=build/Build/Products/Release-iphoneos/YamabikoVPN.app
           test -d "$APP/PlugIns/YamabikoTunnel.appex"
           mkdir Payload
           cp -R "$APP" Payload/
+          ldid -SApp/App.entitlements Payload/YamabikoVPN.app/YamabikoVPN
+          ldid -STunnel/Tunnel.entitlements \
+            Payload/YamabikoVPN.app/PlugIns/YamabikoTunnel.appex/YamabikoTunnel
+          for bin in Payload/YamabikoVPN.app/YamabikoVPN \
+                     Payload/YamabikoVPN.app/PlugIns/YamabikoTunnel.appex/YamabikoTunnel; do
+            ldid -e "$bin" | grep -q packet-tunnel-provider
+          done
           zip -qr yamabiko-vpn-unsigned.ipa Payload
           ls -la yamabiko-vpn-unsigned.ipa
       - uses: actions/upload-artifact@v4

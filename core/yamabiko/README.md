@@ -24,7 +24,7 @@ and keeps packets out of sizes the path drops. On a real international path,
 eight routes with error correction instead of one route without took an echo test
 from 21 % lost to 0.033 %.
 
-![The panel: every exit's service mark, the exit in use as a station sign, the lanes and the nodes they are set to, the session's paths as tracks](gui/docs/service.png)
+![The panel: every exit's service mark, the exit in use as a station sign, the lanes and the nodes they are set to, the tracks to each server as a departure timetable](gui/docs/service.png)
 
 ## Getting started
 
@@ -39,10 +39,15 @@ TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
 
-`-streams` is what lets yamabiko carry TCP as streams, and yamabiko says so
-in its log when it starts (`the exit takes streams`). A server without it
-still serves yamabiko and carries its TCP as packets, slower where the path
-loses, with nothing else to say so.
+**Do not leave out `-streams`: most of the speed on a bad path comes from it.**
+With it TCP goes as streams; a server without it still serves yamabiko, and
+TCP goes packet by packet. Of 100 Mbit/s, with 5 % of the packets lost, a
+download gets 88 the first way and 10 to 64 the second. The program has to be
+`tsubasa-tun`: `tsubasa-server` takes no streams.
+
+Where you can choose the server, take one whose processor has AVX-512, GFNI
+and VAES (Intel from Ice Lake, AMD from Zen 4): tsubasa's README has
+[what they are worth](https://github.com/AFK-in-RL/tsubasa#which-server-to-take).
 
 Add `-multi` to serve more than one client; each then needs a `tun-addr` of
 its own. tsubasa's
@@ -51,7 +56,27 @@ is this command as a config file, each line explained, beside the
 `yamabiko.toml` that goes with it; its `deploy/systemd/` has a unit to keep
 the server running.
 
-**2. A config file**, `yamabiko.toml`, on your computer:
+**2. The server's link, pasted into the panel.** The server's command with
+`-link` and the address it is reached at prints the link, and ends:
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams -link server.example
+```
+
+The Windows archive has the panel, yamabiko and what they need: unpack it, open
+`yamabiko_gui.exe`, paste the link and press **Start service**. That is all;
+the rest of this section is for running it by hand.
+
+A link is `tsubasa://PASSWORD@server.example:15300?obfs=tls&ip=10.9.0.2/24#home`:
+the password, with what is no letter or digit percent-encoded, the address and
+port, `obfs=tls` for the server's `-obfs`, and a name. `ip` is the client's
+address in the tunnel, or, where the server has several clients, their network
+(`10.9.0.0/24`), in which yamabiko picks itself one. A `tsubasa-tun` before
+310.34 has no `-link`, and the link is written by hand. The address of a
+subscription, which gives several, does as well.
+
+**Or a config file**, `yamabiko.toml`, on your computer:
 
 ```toml
 password = "a long random secret"     # or leave it out and set TSUBASA_PASSWORD
@@ -71,19 +96,28 @@ enabled = true
 *Build* below), then run it with
 administrator rights, which creating the network adapter needs:
 
-- **Windows:** put `wintun.dll` from <https://www.wintun.net> next to
-  `yamabiko.exe`, then, in a terminal opened as Administrator:
-  `yamabiko.exe -config yamabiko.toml`
+- **Windows:** in a terminal opened as Administrator,
+  `yamabiko.exe -config yamabiko.toml`. One you built yourself needs
+  `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
 - **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
 - **macOS:** `sudo yamabiko -config yamabiko.toml`. The adapter there is
   new: see *Limits*.
 
+**4. Check that TCP goes as streams.** In what yamabiko prints when it starts,
+or on the panel's log page, there has to be a line with
+**`the exit takes streams`**. If it says `PACKET MODE, NOT STREAMS` instead (or
+nothing about it, up to 310.29), the server runs without `-streams`: add it,
+restart the server, and start yamabiko again. Everything works without, but
+the speed.
+[When it is slow](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)
+has the other causes.
+
 All traffic now goes through the tunnel, except domestic addresses, which stay
 on your ordinary connection (`route.domestic`), and names found to be
 served domestically (see *How names are sorted*). Without administrator rights,
-set `socks-listen = "127.0.0.1:1080"` instead of `tun-addr` and point
-applications at that proxy, which sends everything it is given through the
-tunnel.
+set `socks-listen = "127.0.0.1:1080"` and point applications at that proxy,
+which sends everything it is given through the tunnel. `mode = "adapter"`
+makes it the adapter again with that line left where it is.
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
@@ -139,7 +173,7 @@ Mac needs to be told before it opens `Yamabiko.app`.
   server), or `proxy` (tunnelled; the default).
 - **Routing by name**, decided at the DNS question; see the next section.
 - **Lanes: a rule's own exit.** `[lanes]` names choices of exit, each set to
-  one of the nodes (`work = "Backup-UDP"`), and a rule that ends in a lane's
+  one of the nodes (`work = "Backup"`), and a rule that ends in a lane's
   name sends what it rules through the tunnel by that node, while everything
   else goes by the node in use. Each lane's node has a session of its own,
   with its own loss measurement, error correction and paths; see *Lanes*.
@@ -158,18 +192,18 @@ Mac needs to be told before it opens `Yamabiko.app`.
   is set. Over real paths, through a relay 160 ms round trip from both
   ends, a download ran at 45 Mbit/s this way and at 27 with the session cut
   at the relay.
-- **A choice of what carries the tunnel.** `transport = udp | tcp | auto |
-  faketcp | faketcp-auto`: `tcp` is a TLS stream for networks that carry no
-  UDP; `faketcp` (Linux; Windows with WinDivert, see
+- **A choice of what carries the tunnel.** `transport = udp | faketcp |
+  faketcp-auto`: `faketcp` (Linux; Windows with WinDivert, see
   `deploy/yamabiko-windows.md`) gives the packets TCP headers, for networks
-  that treat UDP worse than TCP. `paths = 4` uses four routes to the server at
+  that treat UDP worse than TCP or carry none, and `faketcp-auto` is UDP,
+  and fake-TCP where that delivers more. `paths = 4` uses four routes to the server at
   once. Where the server listens on a range of ports, yamabiko looks for the
   routes that lose least, each way, by itself: nothing to set here.
 - **A choice of how the tunnel looks.** `[obfs]` leaves no fixed bytes in any
   packet. `look = "quic"` with `look-name = "a.site.example"`, in its place
   and over UDP, opens each session as Chrome opens an HTTP/3 connection to
   that site, its first flight Chrome 158's as captured, and gives every
-  packet the form of a QUIC packet; `look = "tls"` over fake-TCP or TCP opens
+  packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
   the flow with Chrome's TLS ClientHello. The server, run with
   `-look quic -look-site a.site.example:443`, is that site to anyone who
   probes it. In a `tsubasa://` link: `look=quic&sni=a.site.example`.
@@ -186,7 +220,7 @@ Mac needs to be told before it opens `Yamabiko.app`.
   all together; one has a quarter of it. Told a memory limit, as on a
   phone, yamabiko takes a quarter of the limit instead.
 - **A local control address.** `control` serves `/status`, `/switch`,
-  `/config`, `/connections`, `/nodes`, `/subscription`, `/logs` and `/quit`
+  `/config`, `/flows`, `/connections`, `/nodes`, `/subscription`, `/logs` and `/quit`
   over HTTP, to programs on this machine only. `control = "unix:yamabiko.sock"`
   is a socket file beside the config, which takes no port and which only the
   config file's owner may use (on Windows: whoever may write in its folder);
@@ -196,9 +230,11 @@ Mac needs to be told before it opens `Yamabiko.app`.
   script is refused. The panel reads `control` from the config beside it.
   `metrics` serves JSON and Prometheus figures.
 - **A desktop panel.** The panel in `gui/` shows which exit is in use and how
-  each is doing, the traffic of the last two minutes, the log, the settings
-  and the subscription, and starts, stops and restarts yamabiko when the two
-  are installed side by side. The elevated yamabiko process owns the adapter
+  each is doing, the paths to every server in use with the round trip and the
+  last two minutes' traffic of each, what every program is connected to and
+  by which way, the log, the settings and the
+  subscription, and starts, stops and restarts yamabiko when the two are
+  installed side by side. The elevated yamabiko process owns the adapter
   and the routes; the panel only talks to it.
 
 ## How names are sorted
@@ -291,8 +327,8 @@ say otherwise.
 
 ```toml
 [lanes]
-work  = "Backup-UDP"
-media = "Main-TCP"
+work  = "Backup"
+media = "Main"
 
 [route]
 rules = ["suffix,example.org,work", "list,media.txt,media", "cidr,203.0.113.0/24,work"]
@@ -472,9 +508,10 @@ on that lane left by the new one.
   gateway and no routing by application.
 - **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
   the system's VPN service on iOS: the adapter mode over an adapter the
-  system owns. Its core is tested on a desktop and the build compiles the
-  application, but it has run on no phone; a release carries it unsigned,
-  for the holder of an Apple Developer Program membership to sign.
+  system owns. Its core is tested on a desktop; the application has run on
+  one phone, a contributor's, for a short while. A release carries it
+  unsigned, for the holder of an Apple Developer Program membership to sign,
+  or for TrollStore on the versions of iOS that takes.
   `mobile/trial` is the proxy alone inside one application, which the build
   runs in a simulator. See `mobile/vpn/README.md`.
 
