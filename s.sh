@@ -711,6 +711,12 @@ write_service() { # write_service [strict]
     [ "$PORTS" -gt 1 ] && listen=":$PORT-$(seg_end "$PORT" "$PORTS")"
     local tunaddr="10.9.0.1/24,fd09::1/64"
     local args="-mode server -listen $listen -tun-addr $tunaddr -gateway"
+    # 带 warp 的机器（尤其纯 v6 机）warp 网卡 MTU 默认 1400，默认 tun-mtu 1380 加上
+    # WireGuard 每包约 60 字节 = 1440 > 1400，大包被 DF 丢弃：小请求的网页能开，
+    # 视频/大文件会断流。降到 1280（1280+60=1340，实测 warp PMTU 1400 下安全）。
+    if ip link show warp >/dev/null 2>&1; then
+        args="$args -tun-mtu 1280"
+    fi
     args="$args -tcp-listen :$PORT -multi"
     [ "$FEC" = "1" ] && args="$args -fec"
     if [ -n "$LOOK" ]; then
