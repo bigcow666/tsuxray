@@ -3,7 +3,7 @@ package cc.bgb.tsuxray;
 // 自动生成: scripts/gen-adv-params.py 从核心 knownKeys 生成, 不要手改。
 final class AdvParams {
     static final String[][] TABLE = {
-        {"tun-mtu", "tun-mtu (App 默认 1380)", "i"},
+        {"tun-mtu", "tun-mtu (直连强制 9000, via 按 mtu)", "i"},
         {"mtu", "mtu 线上最大字节 (官方 1452)", "i"},
         {"window", "window 丢包窗口 auto (官方 auto)", "s"},
         {"policy", "policy auto/padup/split (官方 auto)", "s"},

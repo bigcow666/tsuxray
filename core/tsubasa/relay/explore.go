@@ -57,6 +57,7 @@ type explorer struct {
 	dead    map[uint16]bool  // ports a flow to which has died, and none since has been heard on
 	seen    time.Time        // the last look while traffic crossed: time without any does not count
 	trial   uint8            // the path on trial, 0 for none
+	idle    int              // looks in a row with no real traffic crossing
 	began   time.Time        // when its trial began
 	judged  time.Time        // when both ends had measured it; zero until then
 	next    time.Time        // when the next trial may begin
@@ -99,14 +100,22 @@ func (e *explorer) heard(l *link.Link, ports []uint16) {
 // exploreLoop asks each session's server for its ports and, given several,
 // tries flows on them for as long as the session lives.
 func (c *Client) exploreLoop(ctx context.Context) {
-	t := time.NewTicker(tryEvery)
+	wait := func() time.Duration {
+		if tryEvery == time.Second {
+			return nextSecond() // the shared phase; the interval is tryEvery still
+		}
+		return tryEvery
+	}
+	t := time.NewTimer(wait())
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			t.Reset(wait())
 		}
+		idleCounters.ExploreLooks.Add(1)
 		c.mu.Lock()
 		l, tun := c.link, c.tun
 		c.mu.Unlock()
@@ -131,6 +140,7 @@ func (c *Client) askPorts(l *link.Link, tun wireConn) {
 	}
 	if said := e.said.Load(); said == nil || said.l != l {
 		tellTo(tun, l.EncodePortsAsk(1)) // once: the link says it again until the server has it
+		c.wakeIdle()
 	}
 }
 
@@ -146,6 +156,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	said := e.said.Load()
 	if said == nil || said.l != l {
 		tellTo(mw, l.EncodePortsAsk(c.cfg.paths())) // once: the link says it again until the server has it
+		c.wakeIdle()
 		return
 	}
 	ports := said.ports
@@ -154,8 +165,82 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	}
 	l.Carry(c.cfg.paths())
 	if !l.Busy() {
-		return // nothing crossing: nothing is measured
+		// Nothing really crossing: nothing is measured, and a trial
+		// under way is retired at the first such look. Busy already
+		// has a two-second tail (busyFor) and a two-bucket count, so
+		// this look is not a momentary pause between bursts: by the
+		// time it reads not busy, real traffic has been below the
+		// busy rate for seconds. Waiting two more one-second looks
+		// only kept the peer probing the unjudged trial a hundred
+		// times a second into the post-download tail (pumpwire 549
+		// and ack 108 in ten seconds after a download, against
+		// pumpwire 15 and ack 43-48 at true idle). Left open, the
+		// peer -- whose busy is any datagram in the last moments, a
+		// phone's trickle included -- keeps probing the unjudged
+		// trial a hundred times a second, and every probe wakes this
+		// end. Retired, its flow is closed and the probes are dropped
+		// by the kernel; when traffic crosses again a fresh trial is
+		// drawn. The carrying path is never the trial, and is
+		// untouched.
+		e.idle++
+		if e.trial != 0 {
+			c.cfg.logf("path %d: trial retired, no traffic crossing", e.trial)
+			l.ClosePath(e.trial)
+			mw.dropPath(e.trial)
+			e.trial, e.judged = 0, time.Time{}
+			e.next = now.Add(e.wait())
+			c.wakeIdle()
+		}
+		// A trial taken up in the download's last seconds is no
+		// longer e.trial, so the retire above never sees it: it
+		// stays open past the carrying few, neither active here
+		// nor carrying the peer's traffic in, while the peer --
+		// busy on the phone's trickle -- goes on probing it into
+		// the post-download tail (3220: path 4 taken up at the
+		// download's end, then pumpwire 496 and ack 110 in the
+		// ten seconds after, the same tail 3220's first-look
+		// retire was meant to cut; true idle is pumpwire 15-16,
+		// ack 43-48). Close the excess over the carrying count
+		// the same way, worst first. A path the peer still sends
+		// on (CarriesIn) is kept however excess it is: idle push
+		// may be arriving on it, and closing its flow would
+		// black-hole that until the peer re-picks. It becomes
+		// excess only once the peer's traffic has come by other
+		// paths for CarriesIn's span, which is the peer having
+		// left it. The session's first path is kept likewise.
+		if carry := c.cfg.paths(); carry > 0 {
+			stats := l.Paths()
+			for excess := len(stats) - carry; excess > 0; excess-- {
+				path, found, worst := uint8(0), false, -1.0
+				for _, st := range stats {
+					if st.ID == 0 || st.Active || st.CarriesIn() {
+						continue
+					}
+					score := 2.0 // not measured: nothing is known in its favour
+					if st.Known && st.InKnown {
+						score = st.Loss + st.LossIn
+					}
+					if score > worst {
+						path, found, worst = st.ID, true, score
+					}
+				}
+				if !found {
+					break
+				}
+				c.cfg.logf("path %d: excess path retired, no traffic crossing", path)
+				l.ClosePath(path)
+				mw.dropPath(path)
+				if e.trial == path {
+					e.trial, e.judged = 0, time.Time{}
+				}
+				e.next = now.Add(e.wait())
+				c.wakeIdle()
+				stats = l.Paths()
+			}
+		}
+		return
 	}
+	e.idle = 0
 	if gap := now.Sub(e.seen); !e.seen.IsZero() && gap > 3*tryEvery {
 		// Traffic again after a pause, in which nothing was measured: a trial
 		// under way has had no more of its time than before it.
@@ -202,6 +287,11 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 		}
 		switch {
 		case st.Dead:
+			// Trial over, flow gone: close the path and its wire at
+			// once, as the idle retire does, instead of leaving an
+			// open path (reader, probes, reports) behind.
+			l.ClosePath(e.trial)
+			mw.dropPath(e.trial)
 			e.trial, e.next = 0, now.Add(e.wait())
 			c.cfg.logf("path %d: its flow died on trial; the next in %v", st.ID, e.wait().Round(100*time.Millisecond))
 		case used(st):
@@ -222,6 +312,13 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			// the server has not seen as much yet, and will. Not given up
 			// while that is so.
 		case (!e.judged.IsZero() && now.Sub(e.judged) >= trySettle) || now.Sub(e.began) > tryFor:
+			// Judged and not taken up by either end (used() above is
+			// false): retire the path and its wire now. Left open,
+			// each such trial stayed as an extra measured path --
+			// a reader goroutine and probe/report load -- and the
+			// open paths accumulated past the carrying few.
+			l.ClosePath(e.trial)
+			mw.dropPath(e.trial)
 			e.trial, e.next = 0, now.Add(e.wait())
 			c.cfg.logf("path %d: not taken up after %v on trial (loss out %s, back %s); the next in %v", st.ID,
 				now.Sub(e.began).Round(time.Second), pct(st.Loss, st.Known), pct(st.LossIn, st.InKnown), e.wait().Round(100*time.Millisecond))
@@ -259,6 +356,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			return
 		}
 	}
+	c.wakeIdle() // a path opened or moved: its probes and reports are ackLoop's now
 	e.once.Do(func() { close(e.paths) })
 	port := e.draw(ports)
 	if err := c.drawFlow(l, mw, path, port); err != nil {

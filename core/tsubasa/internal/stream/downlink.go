@@ -148,8 +148,17 @@ func (s *Stream) dlClassify(off, end uint64) (newBytes, fillsHole bool) {
 	// The new intervals are [off, end) less what is already held:
 	// [0, recvNext) and the kept segments.
 	type span struct{ lo, hi uint64 }
-	news := []span{{max(off, s.recvNext), end}}
-	for _, sg := range s.segs {
+	var newsArr [16]span
+	newsArr[0] = span{max(off, s.recvNext), end}
+	news := newsArr[:1]
+	// Segments ending at or before the frame's new part cannot
+	// overlap it; under loss that prefix is most of the list, and
+	// walking it with an allocation per segment was the cost.
+	start := 0
+	for start < len(s.segs) && s.segs[start].off+uint64(len(s.segs[start].b)) <= news[0].lo {
+		start++
+	}
+	for _, sg := range s.segs[start:] {
 		if sg.off >= end {
 			break // segments are by offset; none later overlaps the frame
 		}
@@ -176,13 +185,9 @@ func (s *Stream) dlClassify(off, end uint64) (newBytes, fillsHole bool) {
 			continue
 		}
 		newBytes = true
-		for _, h := range s.dlHoles {
-			if h.start >= n.hi {
-				break // holes are by offset; none later overlaps
-			}
-			if n.lo < h.end {
-				return true, true
-			}
+		hi := sort.Search(len(s.dlHoles), func(i int) bool { return s.dlHoles[i].end > n.lo })
+		if hi < len(s.dlHoles) && s.dlHoles[hi].start < n.hi {
+			return true, true
 		}
 	}
 	return newBytes, false

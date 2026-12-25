@@ -19,7 +19,9 @@ func (s *mmsgScratch) sendBatchUDP(c *net.UDPConn, bufs [][]byte, segment bool) 
 	return 0, errBatchWouldBlock
 }
 
-func recvBatchUDP(c *net.UDPConn, bufs [][]byte, lens []int) (int, error) {
+type recvScratch struct{}
+
+func (s *recvScratch) recvBatchUDP(c *net.UDPConn, bufs [][]byte, lens []int) (int, error) {
 	return 0, nil
 }
 

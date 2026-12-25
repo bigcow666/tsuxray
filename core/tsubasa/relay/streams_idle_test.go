@@ -45,7 +45,7 @@ func TestStreamConnRotatesTokenAfterIdle(t *testing.T) {
 	// An arriving packet refreshes lastRecv, so a connection that looked
 	// stale a moment ago is kept.
 	cs1.lastRecv.Store(time.Now().Add(-streamIdle - time.Minute).UnixNano())
-	c.onStream(link.Event{Token: cs1.token, Data: []byte{0}})
+	c.onStream(link.Event{Token: cs1.token, Data: []byte{0}}, time.Now())
 	if cs1.stale(time.Now()) {
 		t.Fatal("onStream did not refresh lastRecv")
 	}
@@ -55,7 +55,7 @@ func TestStreamConnRotatesTokenAfterIdle(t *testing.T) {
 
 	// A packet for another token must not refresh it.
 	cs1.lastRecv.Store(time.Now().Add(-streamIdle - time.Minute).UnixNano())
-	c.onStream(link.Event{Token: cs1.token + 1, Data: []byte{0}})
+	c.onStream(link.Event{Token: cs1.token + 1, Data: []byte{0}}, time.Now())
 	if !cs1.stale(time.Now()) {
 		t.Fatal("onStream refreshed lastRecv for a foreign token")
 	}

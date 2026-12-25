@@ -68,3 +68,37 @@ func segmentSize(oob []byte) int {
 	}
 	return 0
 }
+
+// udpConn is the socket under the coalescing: writes (sendmmsg/GSO)
+// do not care about receive offload, and asserting *net.UDPConn on
+// the groConn failed, silently killing every batch write.
+func (g *groConn) udpConn() *net.UDPConn { return g.UDPConn }
+
+// readBatchRaw hands over up to len(bufs) datagrams at once: the
+// segments of one GRO read, copied into the caller's buffers. The
+// first read waits as Read does; segments already in hand never
+// wait. Without this the batch read path asserted *net.UDPConn,
+// failed on groConn, and every datagram took a single Read plus a
+// channel hop. recvmmsg on the GRO socket itself is not an option:
+// a coalesced super-datagram would truncate into a datagram buffer.
+func (g *groConn) readBatchRaw(bufs [][]byte, out [][]byte, src []int) (int, error) {
+	if len(g.left) == 0 {
+		n, oobn, _, _, err := g.ReadMsgUDPAddrPort(g.buf, g.oob[:])
+		if err != nil {
+			return 0, err
+		}
+		g.left, g.size = g.buf[:n], n
+		if size := segmentSize(g.oob[:oobn]); size > 0 {
+			g.size = size
+		}
+	}
+	added := 0
+	for len(g.left) > 0 && added < len(bufs) {
+		d := g.left[:min(g.size, len(g.left))]
+		g.left = g.left[len(d):]
+		m := copy(bufs[added], d)
+		out[added], src[added] = bufs[added][:m], added
+		added++
+	}
+	return added, nil
+}

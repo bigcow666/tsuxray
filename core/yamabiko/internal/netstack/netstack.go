@@ -175,18 +175,43 @@ func (e *Engine) Inject(pkt []byte) {
 	pkb.DecRef()
 }
 
+// flattenInto copies buf's views into scratch, reused across packets:
+// Flatten allocated a fresh packet-sized slice for every packet. The out
+// callback consumes the slice synchronously (a TUN write, or a copy when
+// queueing), so lending it the scratch is safe.
+func flattenInto(scratch []byte, buf *buffer.Buffer) []byte {
+	scratch = scratch[:0]
+	buf.Apply(func(v *buffer.View) {
+		scratch = append(scratch, v.AsSlice()...)
+	})
+	return scratch
+}
+
 // Run pumps packets the stack produces out to the TUN until ctx is done. Call
-// it in its own goroutine.
+// it in its own goroutine. Packets already queued behind the first are
+// drained without re-entering the blocking read for each: at download
+// rates that was a channel wakeup and context check per packet. Nothing
+// waits to accumulate a batch.
 func (e *Engine) Run(ctx context.Context) {
+	var scratch []byte
 	for {
 		pkb := e.ep.ReadContext(ctx)
 		if pkb == nil {
 			return // ctx cancelled
 		}
-		buf := pkb.ToBuffer()
-		_ = e.out(buf.Flatten())
-		buf.Release()
-		pkb.DecRef()
+		for batch := 0; ; batch++ {
+			buf := pkb.ToBuffer()
+			scratch = flattenInto(scratch, &buf)
+			_ = e.out(scratch)
+			buf.Release()
+			pkb.DecRef()
+			if batch >= 63 {
+				break
+			}
+			if pkb = e.ep.Read(); pkb == nil {
+				break
+			}
+		}
 	}
 }
 
@@ -388,6 +413,15 @@ type spliceResult struct {
 // splice copies bytes in both directions until either side closes. When idle > 0
 // (UDP) each direction uses an idle read deadline so a quiet flow is reaped, since
 // UDP never signals EOF on its own; TCP (idle == 0) relies on EOF/CloseWrite.
+// spliceBufPool holds the copy buffers of spliced TCP flows. io.Copy's
+// 32 KiB default made a stream read, a stack write and their wakeups for
+// every 32 KiB of a download; 256 KiB pooled cuts those turns eightfold
+// without allocating per flow.
+var spliceBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 256*1024)
+	return &b
+}}
+
 // TCP has no idle timeout here: a silent long-lived connection stays up until
 // a side closes it or the engine stops.
 func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil) }
@@ -429,7 +463,9 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 		if idle > 0 {
 			n, err, last = copyIdleStats(dst, src, idle, &sharedActive)
 		} else {
-			n, err = io.Copy(dst, src)
+			bp := spliceBufPool.Get().(*[]byte)
+			n, err = io.CopyBuffer(dst, src, *bp)
+			spliceBufPool.Put(bp)
 			if n > 0 {
 				last = time.Now()
 			}

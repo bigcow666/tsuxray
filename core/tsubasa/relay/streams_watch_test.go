@@ -282,6 +282,65 @@ func TestProbeStreamsSuccessKeepsToken(t *testing.T) {
 	}
 }
 
+// Session change keeping the connection: a real downlink probe on
+// the existing token, rotate only on failure (no core restart -- a
+// hop or reconnect is routine, and a filtered probe target must not
+// rebuild the core), the shared cooldown bounds repetition, and a
+// connection already replaced is not probed at all.
+func TestProbeAfterSession(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	var restarts atomic.Int32
+	c.health.restartRequest = func(string) { restarts.Add(1) }
+	cs := c.streamConn()
+
+	// Live plane: kept, success logged.
+	c.probeAfterSessionWith(cs, fakeProbeOpener(t, map[string]bool{streamProbeTargets[0]: true}))
+	if c.currentStreams() != cs {
+		t.Fatal("session probe rotated a live connection")
+	}
+	if !strings.Contains(logs.String(), "session 变化后 stream 验数据面成功") {
+		t.Fatalf("session probe success not logged: %q", logs.String())
+	}
+	// Cooldown: an immediate second session change does not re-probe,
+	// even with a dead plane scripted.
+	logs.Reset()
+	c.probeAfterSessionWith(cs, fakeProbeOpener(t, map[string]bool{}))
+	if c.currentStreams() != cs || !strings.Contains(logs.String(), "验数据面冷却中") {
+		t.Fatalf("session probe ran inside its cooldown: %q", logs.String())
+	}
+	// Past the cooldown, a dead plane rotates the token and does not
+	// escalate to a core restart.
+	c.health.mu.Lock()
+	c.health.lastProbe = time.Now().Add(-streamProbeCooldown - time.Second)
+	c.health.mu.Unlock()
+	c.probeAfterSessionWith(cs, fakeProbeOpener(t, map[string]bool{}))
+	if c.currentStreams() != nil {
+		t.Fatal("session probe failure did not rotate the token")
+	}
+	waitDone(t, cs)
+	if restarts.Load() != 0 {
+		t.Fatal("session probe failure escalated to core restart")
+	}
+	// A replaced connection is not probed; its successor stands.
+	cs2 := c.streamConn()
+	var probed atomic.Bool
+	c.health.mu.Lock()
+	c.health.lastProbe = time.Now().Add(-streamProbeCooldown - time.Second)
+	c.health.mu.Unlock()
+	c.probeAfterSessionWith(cs, func(got *clientStreams, addr string) (net.Conn, error) {
+		probed.Store(true)
+		return nil, errors.New("stream: reset")
+	})
+	if probed.Load() {
+		t.Fatal("session probe probed a replaced connection")
+	}
+	if c.currentStreams() != cs2 {
+		t.Fatal("session probe verdict killed the successor")
+	}
+}
+
 func TestProbeStreamsFailureRotatesAndReprobes(t *testing.T) {
 	var logs bytes.Buffer
 	c := watchClient(&logs)

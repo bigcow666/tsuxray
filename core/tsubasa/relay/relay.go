@@ -1557,8 +1557,10 @@ func (s *Server) pumpUpstream(ctx context.Context, ss *serverSession) {
 		} else {
 			cl.b, err = up.ReadApp()
 		}
+		idleCounters.PumpLocalReads.Add(1)
 		if err != nil {
 			if err == errUpTimeout {
+				idleCounters.PumpLocalTout.Add(1)
 				continue
 			}
 			return // upstream closed by reaper, or fatal
@@ -2001,6 +2003,36 @@ type Client struct {
 	// then at most one per 10s carrying the suppressed count.
 	noAnswerSuppressed int
 	noAnswerLoggedAt   time.Time
+	// ackWake/fecWake wake ackLoop/fecLoops when activity makes work while
+	// they are parked on a deadline further off than their old tick
+	// (pathTick / the FEC flush interval). Parked says so: activity while a
+	// loop is awake, or due within its tick, does not wake it -- the tick
+	// it already waits on comes round first -- so a stream of packets does
+	// not become a stream of wakeups. A loop that parks rechecks the work
+	// after saying so, so activity that raced the parking is seen either
+	// by the recheck or by the wake, never neither.
+	ackWake   chan struct{}
+	fecWake   chan struct{}
+	ackParked atomic.Bool
+	fecParked atomic.Bool
+	// lastTell is when ackLoop last sent owed reports (unix nano):
+	// wakeIdle wakes a parked ackLoop for a report newly owed only
+	// once a ReportEvery has passed since then, so the wake is the
+	// report round itself, not a stream of them under traffic
+	// whose reports ride outgoing datagrams anyway.
+	lastTell atomic.Int64
+	// fecParkUntil is the deadline fecLoops parked on (unix nano;
+	// 0: no timer armed). wakeIdle wakes it for a NACK due before
+	// that deadline -- or any NACK at all while no timer is armed,
+	// the tail-of-burst case: the last packets make the shortfall
+	// and then the wire goes quiet, so no later drain can rescan.
+	// The scan itself is never cached across drains: a cached
+	// "none due" from a drain moments before the tail packet
+	// stood for the tail too, and the NACK slept until the adapt
+	// report. While parked the traffic is light by construction,
+	// so a fresh scan a drain is the cheap side of that trade.
+	fecParkUntil atomic.Int64
+	wokeFor      atomic.Pointer[link.Link] // the session wakeIdle last forced both loops awake for
 	// last calibration result, replayed onto a fresh link after re-handshake
 	haveCalib  bool
 	calWin     sizing.Window
@@ -2014,11 +2046,10 @@ type Client struct {
 
 	strays strayLog // datagrams on the wire that did not authenticate
 
-	streamMu sync.Mutex
-	streams  *clientStreams // the stream connection, once a stream was opened
-	health   streamHealth   // stream watchdog / probe state (streams.go)
-
-	wayOutProbeAt atomic.Int64 // unix nano of last way-out change; streamsAfterHandshake probes the data plane then
+	streamMu    sync.Mutex
+	streams     *clientStreams // the stream connection, once a stream was opened
+	streamDatas [][]byte       // pumpWire's scratch for one drain's stream packets
+	health      streamHealth   // stream watchdog / probe state (streams.go)
 
 	chain *Client // the client of the chain that carries this one's session, when this one runs it (NewCarriedClientVia)
 
@@ -2172,6 +2203,10 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	c.exp.paths = make(chan struct{})
 	c.asked = make(chan struct{})
+	if c.ackWake == nil {
+		c.ackWake = make(chan struct{}, 1)
+		c.fecWake = make(chan struct{}, 1)
+	}
 	var workers sync.WaitGroup
 	run := func(fn func()) {
 		workers.Add(1)
@@ -2337,10 +2372,138 @@ func (c *Client) cardSample() report.Sample {
 // hundred; ok is false while nothing has been measured.
 func (c *Client) Score() (points int, ok bool) { return c.recent.Score() }
 
+// wakeIdle tells ackLoop and fecLoops that activity may have made work for
+// them, if either is parked past its tick. Call it after the activity has
+// changed the link's state, never before: a loop parking meanwhile
+// rechecks that state after saying it is parked.
+//
+// It wakes a loop only for work that is actually due sooner than the
+// deadline it parked on: a probe or report due within a tick, a
+// silent link, a FEC generation open, a NACK scan due within a flush
+// interval -- or a new session, whose greeting and paths are the
+// loops' to take up. Waking on every packet made each inbound
+// keepalive report wake both loops to find nothing due: on a phone
+// at idle that was ~100 fecLoops wakeups a second on top of the
+// probes themselves. Work that falls due later is met by the timer
+// the loop parked on, at the same time as before.
+func (c *Client) wakeIdle() {
+	ackParked, fecParked := c.ackParked.Load(), c.fecParked.Load()
+	if !ackParked && !fecParked {
+		return
+	}
+	c.mu.Lock()
+	l := c.link
+	c.mu.Unlock()
+	force := l != nil && c.wokeFor.Load() != l
+	if force {
+		c.wokeFor.Store(l)
+	}
+	now := time.Now()
+	if ackParked {
+		// Coalescing, with the report round driven by the debt
+		// itself: a report newly owed wakes a parked ackLoop at
+		// once and is told in that round, but only once a
+		// ReportEvery has passed since the last Tell -- the rate
+		// reports are asked for at, and the cap the park already
+		// had. Waking on every owed bit under traffic would make
+		// ackLoop chase reports that ride outgoing datagrams;
+		// never waking made it wake at the cap, find the debt,
+		// and wake again a tick later to tell it (some twenty
+		// extra wakes in ten seconds of small traffic). The cap
+		// stays as the backstop whatever happens, so no report
+		// goes later than before; most go a little earlier.
+		// What must not wait wakes it at once as before: a new
+		// session (force), a silent link, an urgent declaration,
+		// and a trial path on the probeNew schedule, whose
+		// measurement rate is the schedule itself. Only those are
+		// asked after first: scanning NextProbe/NextTell on every
+		// drain of the wire, to then not wake for what they said,
+		// was hot-path work for a discarded answer. The due scan
+		// still gates those wakes, and Silent is asked once.
+		silent := l != nil && l.Silent()
+		fast := l != nil && l.FastProbing()
+		// While a trial is on the probeNew schedule the loop is
+		// already coming round every pathTick for the probes, and
+		// reports ride the outgoing datagrams between its Tell
+		// rounds (throttled to ReportEvery in ackLoop): an owed
+		// wake on top only turned a report that was about to ride
+		// into one sent by itself. The debt-driven wake is for
+		// the parked, light-traffic loop it was made for.
+		owedDue := l != nil && !fast && l.Owed() &&
+			now.UnixNano()-c.lastTell.Load() >= int64(link.ReportEvery)
+		urgent := force || l == nil || silent || l.TellUrgent() || fast
+		if (owedDue || urgent && (force || ackWorkDue(l, now, silent))) && c.ackParked.Swap(false) {
+			select {
+			case c.ackWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if fecParked && (force || fecWorkDue(c, l, now)) && c.fecParked.Swap(false) {
+		select {
+		case c.fecWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ackWorkDue says whether ackLoop has work due within its tick.
+// silent is the caller's Silent answer, asked once there.
+func ackWorkDue(l *link.Link, now time.Time, silent bool) bool {
+	if l == nil {
+		return true
+	}
+	if silent {
+		return true
+	}
+	if at, ok := l.NextProbe(); ok && !at.After(now.Add(pathTick)) {
+		return true
+	}
+	if at, ok := l.NextTell(); ok && !at.After(now.Add(pathTick)) {
+		return true
+	}
+	return false
+}
+
+// fecWorkDue says whether fecLoops, parked, has work its parked
+// timer would miss or meet late: a generation open, or a NACK due
+// before the deadline it parked on -- any NACK at all while it
+// parked with no timer armed. That last case is a burst's tail:
+// the settle (50ms) outlasts the flush interval the old horizon
+// allowed, the wire then goes quiet, and no later drain rescans,
+// so the shortfall slept until the adapt report and the sticker
+// at the tail never buffered. Waking lets fecLoops park on the
+// NACK's own deadline instead. A NACK due at or after the parked
+// deadline needs no wake: the timer already meets it.
+func fecWorkDue(c *Client, l *link.Link, now time.Time) bool {
+	if l == nil {
+		return true
+	}
+	if l.FECPending() {
+		return true
+	}
+	at, ok := l.NextNack()
+	if !ok {
+		return false
+	}
+	until := c.fecParkUntil.Load()
+	return until == 0 || at.UnixNano() < until
+}
+
+// nextSecond is how long until the next whole second: the phase the
+// client's one-second loops share, so they wake together once a second
+// instead of once each at phases of their own. Their intervals and what
+// they judge are unchanged; only the phase moves, by less than a second,
+// once.
+func nextSecond() time.Duration {
+	now := time.Now()
+	return now.Truncate(time.Second).Add(time.Second).Sub(now)
+}
+
 // watchLoop looks at the session once a second, for its score, and emits a
 // scorecard every Report interval (and once on shutdown).
 func (c *Client) watchLoop(ctx context.Context) {
-	look := time.NewTicker(time.Second)
+	look := time.NewTimer(nextSecond())
 	defer look.Stop()
 	var card *report.Card
 	var emit <-chan time.Time
@@ -2367,6 +2530,8 @@ func (c *Client) watchLoop(ctx context.Context) {
 			emitCard()
 			return
 		case <-look.C:
+			idleCounters.WatchLooks.Add(1)
+			look.Reset(nextSecond())
 			s := c.cardSample()
 			c.recent.Observe(s)
 			if card == nil {
@@ -2482,7 +2647,8 @@ func (c *Client) autotuneLoop(ctx context.Context) {
 	}
 }
 
-// The client's ack loop stretches its tick from pathTick to ackIdleTick
+// Retained from the formal build (acktick tests); ackLoop now parks
+// on due times instead of ticking. Historically: the client's ack loop stretched its tick from pathTick to ackIdleTick
 // while application traffic is light, saving wakeups: at pathTick it wakes
 // 100 times a second even for a few KB/s of background chatter. The gate
 // goes by rate over a sampling window, not by whether the counter moved:
@@ -2537,60 +2703,284 @@ func (g *ackTickGate) tick(now time.Time, traffic uint64, fastProbing bool) time
 	return pathTick
 }
 
-// ackLoop periodically ACKs what the client has received, so the server can
-// estimate the server->client RTT and delivery rate. It also emits the
-// path keepalives that are due; while traffic is heavy it ticks every
-// pathTick exactly as before, and stretches the tick while the rate is
-// light (see ackTickGate). Reports themselves go by Tell: a report is
-// owed when the peer's asked-for interval (WantReports) has passed since
-// the last, or it asks now, and rides outgoing datagrams meanwhile, so
-// this loop only lands what found nothing to ride -- at most ackIdleTick
-// late while light, which the peer's estimate does not need fresher at a
-// few KB/s. The tick never stretches while a trial path is fast-probing,
-// while questions to the peer are being followed up (Asking: PathProbes
-// puts the next question every pathTick), or while the peer wants its
-// reports oftener than the stretched tick (wantsSoon).
+// ackLoop reports what the client has received and asks after its paths,
+// so the server can estimate the server->client RTT and delivery rate, and
+// a path that stops answering is found dead.
+//
+// It used to come round every pathTick whenever the session had several
+// paths -- which, once the explorer has tried a flow, is always -- to
+// find, nearly every time, that no probe was due (probeIdle is five
+// seconds), no report was owed (ReportEvery is 250 ms) and nothing was
+// silent: a hundred wakeups a second on an idle phone, for nothing. Now
+// it parks on the next time any of that falls due (link.NextProbe,
+// link.NextTell) and activity wakes it sooner when it makes work: a
+// packet sent or received, a keepalive's question, a path opened, a new
+// session. The intervals are the link's own and unchanged -- a probe goes
+// when it fell due, a report within pathTick of being owed, as the tick
+// had it -- and while paths are measured (Measure/CC/autotune) it still
+// comes round every pathTick, as it did.
 func (c *Client) ackLoop(ctx context.Context) {
-	var gate ackTickGate
+	measures := c.cfg.Measure || c.cfg.CC || c.cfg.Autotune > 0
 	var lastPaths string
-	nextLog := time.Now().Add(time.Second) // 首报 1 秒, 之后 pathLogEvery
-	t := time.NewTimer(pathTick)
+	var tellDue, silencedAt time.Time
+	nextLog := time.Now().Add(time.Second) // 首报 1 秒, 之后 pathLogEvery (正式版口径)
+	var silenced *link.Link
+	rechecks := 0
+	t := time.NewTimer(0)
+	if !t.Stop() {
+		<-t.C
+	}
 	defer t.Stop()
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-t.C:
-			c.mu.Lock()
-			tun, l := c.tun, c.link
-			c.mu.Unlock()
-			fastProbing := false
-			if tun != nil && l != nil {
-				for _, w := range l.PathProbes() {
-					_, _ = tun.Write(w)
+		idleCounters.AckWakes.Add(1)
+		now := time.Now()
+		c.mu.Lock()
+		tun, l := c.tun, c.link
+		c.mu.Unlock()
+		var next time.Time
+		fastProbing := false
+		if tun != nil && l != nil {
+			// FastProbing scans the paths under their mutex; this
+			// round asked it twice (the Tell throttle and the park
+			// cap below, the cap after this block). Ask once, at
+			// the round's start: a trial that becomes fast
+			// mid-round is woken by wakeIdle, which asks fresh on
+			// the drain that made it fast, so parking on the
+			// round-start answer cannot leave it unprobed.
+			fastProbing = !measures && l.FastProbing()
+			probeAt, probeOK := l.NextProbe()
+			tellAt, tellOK := l.NextTell()
+			switch {
+			case !tellOK:
+				tellDue = time.Time{}
+			case !tellAt.After(now):
+				// Owed now, whatever a declaration's again
+				// time had set tellDue to: tell this round.
+				tellDue = now
+			case tellDue.IsZero():
+				if tellAt.After(now) {
+					tellDue = tellAt
+				} else {
+					// Already owed: tell it in this round. Waiting
+					// a tick only bought another wake to say the
+					// same thing; earlier, never later.
+					tellDue = now
 				}
+			}
+			// tellNow is the one place owed reports go out, so
+			// lastTell is stamped on every Tell, whichever
+			// branch of the round reaches it: a Tell that left
+			// lastTell stale would leave owedDue true in
+			// wakeIdle and wake this loop on every drain.
+			tellNow := func() {
+				l.ReportSync()
+				c.lastTell.Store(time.Now().UnixNano())
 				for _, w := range l.Tell() {
 					_, _ = tun.Write(w)
 				}
-				if l.Silent() {
-					select {
-					case c.silence <- l:
-					default:
+				tellDue = time.Time{}
+			}
+			doProbe := probeOK && !now.Before(probeAt)
+			doTell := tellOK && !tellDue.IsZero() && !now.Before(tellDue)
+			if measures {
+				doProbe, doTell = true, true
+			}
+			// While a trial is being measured (FastProbing) this
+			// loop comes round every pathTick for the probes, and
+			// owed is near always lit under a download (ReportNow
+			// owes every path with news; only the steady path's
+			// report rides an outgoing datagram), so an unthrottled
+			// Tell sent a report datagram a path some sixty times
+			// a second -- the peer asked for one every ReportEvery.
+			// Probes keep their schedule; the Tell round is held to
+			// ReportEvery, urgent declarations excepted, and the
+			// reports still ride outgoing datagrams meanwhile.
+			tellHeld := false
+			if doTell && !measures && !l.TellUrgent() && fastProbing {
+				if at := time.Unix(0, c.lastTell.Load()).Add(link.ReportEvery); now.Before(at) {
+					doTell, tellHeld, tellDue = false, true, at
+				}
+			}
+			if doProbe {
+				for _, w := range l.PathProbes() {
+					_, _ = tun.Write(w)
+				}
+			}
+			if doTell {
+				// Every path with news reports in this round, so
+				// their next reports fall due together: at their
+				// own phases of the 250 ms interval, five paths
+				// woke this loop some twenty times a second to
+				// send one report each (ack 196 in ten seconds of
+				// small traffic on a phone).
+				tellNow()
+			}
+			if doProbe || doTell {
+				// Measures keep the official tick: park one pathTick
+				// instead of spinning. The same floor applies when a
+				// due probe made no progress and still reads due.
+				// Otherwise fall through and reckon what is due next
+				// from what just went, in this same turn: continuing
+				// round the loop to do it doubled ackLoop's wakeups
+				// (measured ~200 a second for ~100 probes a second).
+				stillDue := measures
+				if !stillDue {
+					if at, ok := l.NextProbe(); ok && !now.Before(at) {
+						stillDue = true
 					}
 				}
-				if l.Multipath() && !now.Before(nextLog) {
-					for !nextLog.After(now) {
-						nextLog = nextLog.Add(pathLogEvery)
+				if stillDue {
+					next = now.Add(pathTick)
+				} else {
+					probeAt, probeOK = l.NextProbe()
+					tellAt, tellOK = l.NextTell()
+					switch {
+					case !tellOK:
+						tellDue = time.Time{}
+					case tellAt.After(now):
+						if tellDue.IsZero() {
+							tellDue = tellAt
+						}
+					default:
+						if tellHeld {
+							// Held to the ReportEvery round
+							// above: tellDue already names it.
+							break
+						}
+						// Owed since this round's Tell (or
+						// beside its probes): tell it now,
+						// through tellNow so lastTell is
+						// stamped here too. If a debt still
+						// stands after it, floor the next
+						// round at a tick instead of spinning.
+						tellNow()
+						if at, ok := l.NextTell(); ok {
+							if at.After(now) {
+								tellDue = at
+							} else {
+								tellDue = now.Add(pathTick)
+							}
+						}
 					}
+				}
+			}
+			if l.Silent() && (silenced != l || now.Sub(silencedAt) >= time.Second) {
+				select {
+				case c.silence <- l:
+				default:
+				}
+				silenced, silencedAt = l, now
+			}
+			if l.Multipath() {
+				if nextLog.IsZero() {
+					nextLog = now.Add(pathLogEvery)
+				} else if !now.Before(nextLog) {
 					if line := describePaths(l.Paths()); line != lastPaths {
 						lastPaths = line
 						c.cfg.logf("paths (* carries traffic): %s", line)
 					}
+					nextLog = now.Add(pathLogEvery)
 				}
-				fastProbing = l.FastProbing()
 			}
-			t.Reset(gate.tick(now, c.up.Load()+c.down.Load(), fastProbing))
+			consider := func(at time.Time, ok bool) {
+				if ok && at.After(now) && (next.IsZero() || at.Before(next)) {
+					next = at
+				}
+			}
+			consider(probeAt, probeOK)
+			consider(tellDue, !tellDue.IsZero())
+			consider(nextLog, l.Multipath())
+			if silenced == l {
+				consider(silencedAt.Add(time.Second), true)
+			}
+			if measures {
+				next = now.Add(pathTick)
+			}
 		}
+		// Park cap: while no trial is on the probeNew schedule,
+		// wake at least every ReportEvery, whether or not the peer
+		// asked for reports. That cap is the guarantee behind
+		// wakeIdle's coalescing: probe/report work that fell due
+		// while parked is met within ReportEvery, never left
+		// waiting on a far deadline.
+		if tun != nil && l != nil && !measures && !fastProbing {
+			if capAt := now.Add(link.ReportEvery); next.IsZero() || next.After(capAt) {
+				next = capAt
+			}
+		}
+		// Park until the next work falls due, or activity makes some.
+		// Parked only past pathTick: within it the timer comes first and
+		// activity need not wake the loop at all.
+		parked := next.IsZero() || next.Sub(now) > pathTick
+		if parked {
+			c.ackParked.Store(true)
+			// Activity that raced the parking: seen here, or it wakes
+			// the select below. Never neither.
+			c.mu.Lock()
+			cur := c.link
+			c.mu.Unlock()
+			if cur != l {
+				c.ackParked.Store(false)
+				idleCounters.AckRechecks.Add(1)
+				if rechecks++; rechecks > 2 {
+					rechecks = 0
+					next = now.Add(pathTick)
+					goto parkAck
+				}
+				continue
+			}
+			if l != nil {
+				if at, ok := l.NextProbe(); ok && (next.IsZero() || at.Before(next)) {
+					c.ackParked.Store(false)
+					idleCounters.AckRechecks.Add(1)
+					if rechecks++; rechecks > 2 {
+						rechecks = 0
+						next = now.Add(pathTick)
+						goto parkAck
+					}
+					continue
+				}
+				if at, ok := l.NextTell(); ok && tellDue.IsZero() && !at.After(now) {
+					c.ackParked.Store(false)
+					idleCounters.AckRechecks.Add(1)
+					if rechecks++; rechecks > 2 {
+						rechecks = 0
+						next = now.Add(pathTick)
+						goto parkAck
+					}
+					continue
+				}
+				if l.Silent() && (silenced != l || time.Since(silencedAt) >= time.Second) {
+					c.ackParked.Store(false)
+					idleCounters.AckRechecks.Add(1)
+					if rechecks++; rechecks > 2 {
+						rechecks = 0
+						next = now.Add(pathTick)
+						goto parkAck
+					}
+					continue
+				}
+			}
+		}
+	parkAck:
+		rechecks = 0
+		idleCounters.AckParks.Add(1)
+		if next.IsZero() {
+			t.Stop()
+		} else {
+			// Floor: a deadline already past with the work just done
+			// could not progress; retry at the official tick, not
+			// a tenth of it. Activity wakes sooner by channel.
+			t.Reset(max(next.Sub(time.Now()), pathTick))
+		}
+		select {
+		case <-ctx.Done():
+			c.ackParked.Store(false)
+			return
+		case <-t.C:
+		case <-c.ackWake:
+		}
+		c.ackParked.Store(false)
 	}
 }
 
@@ -2733,14 +3123,33 @@ func (c *Client) Stats() Stats {
 // fecLoops runs the client's FEC flush timer (emit repairs for partial
 // generations) and loss-feedback timer (tell the server how much redundancy to
 // use for the server->client path). It follows link/tun across re-handshakes.
+//
+// The flush used to tick every flush interval whether or not a generation
+// was open: forty wakeups a second on an idle phone to flush nothing, scan
+// for NACKs nobody owed and check a calm nobody had earned. Now the timer
+// is armed by the first packet of a generation and fires one flush
+// interval later, as the tick would have closed it; a NACK is scanned for
+// when one falls due (link.NextNack); a new session is greeted and a calm
+// found stirred on the activity that made them so, not up to a tick
+// later. With nothing pending, nothing short and nobody to greet, the
+// loop parks until activity or the adapt report. No interval changes:
+// the first packet is not delayed, and its generation is closed one
+// flush interval after it, never an idle-stretched one.
 func (c *Client) fecLoops(ctx context.Context) {
-	flush := time.NewTicker(c.cfg.FEC.flushInterval())
+	flush := time.NewTimer(0)
+	if !flush.Stop() {
+		<-flush.C
+	}
+	defer flush.Stop()
 	adapt := time.NewTimer(jittered(c.cfg.FEC.adaptInterval())) // drawn each time: a report every two seconds to the millisecond is a beat
+	defer adapt.Stop()
 	var reported fecReported
 	var fecLog fecAdaptLog
 	var rest calm
 	var announced *link.Link // the link whose peer has heard what we ask of it, and that we answer NACKs
 	var asked fecAsk         // what was last asked, and of whom
+	var flushDue, nackDue time.Time
+	rechecks := 0
 	ask := func(l *link.Link, tun wireConn) {
 		w, r, loss, symbols, k := c.cfg.FEC.ask(l, &rest)
 		tellTo(tun, w)
@@ -2751,7 +3160,7 @@ func (c *Client) fecLoops(ctx context.Context) {
 		fecLog.report(c.cfg, l, "client", loss, symbols, k, r)
 	}
 	// greet tells a new session's peer at once what is asked of it: before
-	// anything else is said on the session, at whichever tick finds it.
+	// anything else is said on the session, at whichever wake finds it.
 	greet := func(l *link.Link, tun wireConn) {
 		if l == announced {
 			return
@@ -2773,47 +3182,131 @@ func (c *Client) fecLoops(ctx context.Context) {
 			tellTo(tun, l.EncodeFecKeep(c.cfg.FEC.minR(), false))
 		}
 	}
-	defer flush.Stop()
-	defer adapt.Stop()
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-flush.C:
-			c.mu.Lock()
-			l, tun := c.link, c.tun
-			c.mu.Unlock()
-			if l == nil || tun == nil {
-				continue
-			}
-			for _, w := range l.Flush() {
-				if _, err := tun.Write(w); err != nil {
-					break
-				}
-			}
+		idleCounters.FecWakes.Add(1)
+		now := time.Now()
+		c.mu.Lock()
+		l, tun := c.link, c.tun
+		c.mu.Unlock()
+		var next time.Time
+		if l != nil && tun != nil {
 			greet(l, tun)
 			if c.cfg.FEC.stirred(l, &rest) { // the rest is over: repairs again, now
 				ask(l, tun)
 			}
-			for _, w := range l.NackScan() {
-				if _, err := tun.Write(w); err != nil {
-					break
+			if !flushDue.IsZero() && !now.Before(flushDue) {
+				flushDue = time.Time{}
+				for _, w := range l.Flush() {
+					if _, err := tun.Write(w); err != nil {
+						break
+					}
 				}
 			}
+			nackScanned := false
+			if at, ok := l.NextNack(); ok && !now.Before(at) {
+				nackScanned = true
+				nackDue = time.Time{}
+				for _, w := range l.NackScan() {
+					if _, err := tun.Write(w); err != nil {
+						break
+					}
+				}
+			}
+			if l.FECPending() {
+				if flushDue.IsZero() {
+					flushDue = now.Add(c.cfg.FEC.flushInterval())
+				}
+			} else {
+				flushDue = time.Time{} // sealed full, or nothing open: no flush owed
+			}
+			if at, ok := l.NextNack(); ok {
+				nackDue = at
+				if nackScanned && !nackDue.After(now) {
+					// Scan made no progress; recheck after one flush
+					// interval instead of spinning on a past deadline.
+					nackDue = now.Add(c.cfg.FEC.flushInterval())
+				}
+			} else {
+				nackDue = time.Time{}
+			}
+			consider := func(at time.Time) {
+				if !at.IsZero() && (next.IsZero() || at.Before(next)) {
+					next = at
+				}
+			}
+			consider(flushDue)
+			consider(nackDue)
+			if rest.judging {
+				consider(rest.due)
+			}
+		} else {
+			flushDue, nackDue = time.Time{}, time.Time{}
+		}
+		// Parked only past a flush interval, as ackLoop parks past its
+		// tick: within it the timer comes first.
+		parked := next.IsZero() || next.Sub(now) > c.cfg.FEC.flushInterval()
+		if parked {
+			c.fecParked.Store(true)
+			c.mu.Lock()
+			cur := c.link
+			c.mu.Unlock()
+			if cur != l || (l != nil && announced != l) ||
+				(l != nil && l.FECPending() && flushDue.IsZero()) {
+				c.fecParked.Store(false)
+				idleCounters.FecRechecks.Add(1)
+				if rechecks++; rechecks > 2 {
+					rechecks = 0
+					next = now.Add(c.cfg.FEC.flushInterval())
+					goto parkFec
+				}
+				continue
+			}
+			if l != nil {
+				if at, ok := l.NextNack(); ok && (next.IsZero() || at.Before(next)) {
+					c.fecParked.Store(false)
+					idleCounters.FecRechecks.Add(1)
+					if rechecks++; rechecks > 2 {
+						rechecks = 0
+						next = now.Add(c.cfg.FEC.flushInterval())
+						goto parkFec
+					}
+					continue
+				}
+			}
+		}
+	parkFec:
+		rechecks = 0
+		idleCounters.FecParks.Add(1)
+		if next.IsZero() {
+			c.fecParkUntil.Store(0)
+			flush.Stop()
+		} else {
+			c.fecParkUntil.Store(next.UnixNano())
+			// Floor as in ackLoop: a past deadline (calm judging, a
+			// nack already scanned) retries at the flush interval,
+			// not a tenth of it. Activity wakes sooner by channel.
+			flush.Reset(max(next.Sub(time.Now()), c.cfg.FEC.flushInterval()))
+		}
+		select {
+		case <-ctx.Done():
+			c.fecParked.Store(false)
+			return
+		case <-flush.C:
+		case <-c.fecWake:
 		case <-adapt.C:
 			adapt.Reset(jittered(c.cfg.FEC.adaptInterval()))
 			c.mu.Lock()
 			l, tun := c.link, c.tun
 			c.mu.Unlock()
-			if l == nil || tun == nil {
-				continue
+			if l != nil && tun != nil {
+				greet(l, tun)
+				if reported.due(l) {
+					ask(l, tun)
+				}
 			}
-			greet(l, tun)
-			if !reported.due(l) {
-				continue
-			}
-			ask(l, tun)
 		}
+		c.fecParked.Store(false)
+		c.fecParkUntil.Store(0)
 	}
 }
 
@@ -3311,6 +3804,7 @@ func (c *Client) install(d dialed) {
 		c.mu.Unlock()
 	}
 	c.streamsAfterHandshake()
+	c.wakeIdle() // a new session to greet, and its paths to keep measured
 }
 
 // arrival is the keepalive a client sends on l when it has moved there from
@@ -3400,7 +3894,7 @@ func (c *Client) drainOld(w wireConn, l *link.Link) {
 					_, _ = w.Write(r)
 				}
 			case link.EventStream:
-				c.onStream(ev)
+				c.onStream(ev, time.Now())
 			}
 		}
 	}
@@ -3429,7 +3923,7 @@ func (c *Client) failoverLoop(ctx context.Context) {
 	if len(c.servers) == 0 {
 		return
 	}
-	t := time.NewTicker(time.Second)
+	t := time.NewTimer(nextSecond())
 	defer t.Stop()
 	var lastTickWall int64 // unix nanoseconds, wall clock
 	for {
@@ -3437,6 +3931,8 @@ func (c *Client) failoverLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			idleCounters.FailoverLooks.Add(1)
+			t.Reset(nextSecond())
 			// A tick gap far past the 1s period means the process was
 			// frozen (Doze/screen off; nothing ran, nothing woke it).
 			// On resume, probe the stream data plane at once instead of
@@ -3805,6 +4301,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 				break
 			}
 		}
+		c.wakeIdle() // a generation may be open, a report owed: arm the timers
 	}
 }
 
@@ -3815,6 +4312,8 @@ func (c *Client) pumpLocal(ctx context.Context) {
 func (c *Client) pumpWire(ctx context.Context) {
 	buf := make([]byte, maxDatagram)
 	var room [1]link.Event
+	var streamEvs []link.Event // stream packets of one drain, handed over together
+	var pending []*[]byte      // their wire buffers, released after the hand-over
 	var rb *reorder.Buffer
 	var rbLink uint32
 	if c.cfg.Reorder || c.cfg.paths() > 1 { // packets that took different paths arrive out of order
@@ -3857,6 +4356,10 @@ func (c *Client) pumpWire(ctx context.Context) {
 		var due time.Time
 		if rb != nil {
 			due = rb.Deadline()
+			if !due.IsZero() && !time.Now().Before(due) {
+				rb.Release(time.Now(), deliver)
+				due = rb.Deadline()
+			}
 		}
 		if left == 0 || tun != armedOn || !due.Equal(armed) {
 			if ctx.Err() != nil {
@@ -3864,7 +4367,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 			}
 			at := due
 			if at.IsZero() {
-				at = time.Now().Add(time.Second)
+				at = time.Now().Add(nextSecond()) // the shared phase: one wakeup a second, not one each
 			}
 			_ = tun.SetReadDeadline(at)
 			armedOn, armed, left = tun, due, 64
@@ -3884,10 +4387,10 @@ func (c *Client) pumpWire(ctx context.Context) {
 		// reads a stream packet where it lies in pkt, so the buffer
 		// goes back only once the events are dealt with, below.
 		var pkt []byte
-		var release func()
+		var release *[]byte
 		var err error
 		if ow, ok := tun.(interface {
-			readOwned() ([]byte, func(), error)
+			readOwned() ([]byte, *[]byte, error)
 		}); ok {
 			pkt, release, err = ow.readOwned()
 		} else {
@@ -3900,6 +4403,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 			done()
 			left = 0 // the deadline has passed, or the wire is gone
 			if isTimeout(err) {
+				idleCounters.PumpWireTout.Add(1)
 				if rb != nil {
 					rb.Release(now, deliver)
 				}
@@ -3917,75 +4421,119 @@ func (c *Client) pumpWire(ctx context.Context) {
 			c.reconnect()
 			continue
 		}
-		evs, err := l.DecodeInto(room[:], pkt, now)
-		if l.Due() {
-			c.askedOnce.Do(func() { close(c.asked) })
-		}
-		if err != nil {
-			if release != nil {
-				release()
+		// Process this datagram, then any already queued behind it: a burst
+		// that has arrived is drained without a timer, deadline lookup, or
+		// wakeIdle per packet. Nothing waits to accumulate a batch.
+		// Stream packets in the burst are handed to the stream
+		// connection together at the end of the drain (flushStream):
+		// one inbox lock and one wake for the batch, so its loop
+		// turns once over all of it instead of waking mid-batch.
+		// Their wire buffers are released only after that hand-over.
+		streamEvs = streamEvs[:0]
+		pending = pending[:0]
+		reads := uint64(1)
+		process := func(pkt []byte, now time.Time) {
+			evs, err := l.DecodeInto(room[:], pkt, now)
+			if l.Due() {
+				c.askedOnce.Do(func() { close(c.asked) })
 			}
-			if errors.Is(err, crypto.ErrAuth) || errors.Is(err, crypto.ErrWrongSession) {
-				c.strays.note(c.cfg, "tunnel", now)
+			if err != nil {
+				if errors.Is(err, crypto.ErrAuth) || errors.Is(err, crypto.ErrWrongSession) {
+					c.strays.note(c.cfg, "tunnel", now)
+				}
+				return
 			}
-			continue
-		}
-		for _, ev := range evs {
-			switch ev.Type {
-			case link.EventData:
-				if rb != nil {
-					rb.Push(ev.Seq, ev.Data, now, deliver)
-					rb.Release(now, deliver) // a packet given up while others kept arriving
-				} else if err := c.handUp(ev.Data); err != nil {
-					c.cfg.logf("app write: %v", err)
-				}
-			case link.EventAnswer:
-				tellTo(tun, l.TellOn(ev.Path))
-			case link.EventProbe:
-				if c.cal != nil {
-					c.cal.OnProbe(ev.Gen, ev.ProbeSize)
-				}
-			case link.EventProbeReq:
-				c.respondProbeReq(tun, l, ev.Gen, ev.Specs)
-			case link.EventShapeCfg:
-				if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
-					c.cfg.logf("shapecfg rejected: %v", err)
-				}
-			case link.EventPorts:
-				c.exp.heard(l, ev.Ports)
-				c.learnPorts(c.currentServer(), ev.Ports)
-			case link.EventFecCfg:
-				l.SetRedundancy(ev.Redundancy) // server's loss feedback for our egress
-				l.SetEgressLoss(ev.LossPPM)
-				// One line when the server's HARQ announcement first arrives
-				// (and if it ever changes), so a HARQ counter stuck at zero
-				// can be told apart from a server that never offered HARQ.
-				state := int32(1)
-				if ev.PeerHARQ {
-					state = 2
-				}
-				if c.peerHARQState.Swap(state) != state {
+			for _, ev := range evs {
+				switch ev.Type {
+				case link.EventData:
+					if rb != nil {
+						rb.Push(ev.Seq, ev.Data, now, deliver)
+						rb.Release(now, deliver) // a packet given up while others kept arriving
+					} else if err := c.handUp(ev.Data); err != nil {
+						c.cfg.logf("app write: %v", err)
+					}
+				case link.EventAnswer:
+					tellTo(tun, l.TellOn(ev.Path))
+				case link.EventProbe:
+					if c.cal != nil {
+						c.cal.OnProbe(ev.Gen, ev.ProbeSize)
+					}
+				case link.EventProbeReq:
+					c.respondProbeReq(tun, l, ev.Gen, ev.Specs)
+				case link.EventShapeCfg:
+					if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
+						c.cfg.logf("shapecfg rejected: %v", err)
+					}
+				case link.EventPorts:
+					c.exp.heard(l, ev.Ports)
+					c.learnPorts(c.currentServer(), ev.Ports)
+				case link.EventFecCfg:
+					l.SetRedundancy(ev.Redundancy) // server's loss feedback for our egress
+					l.SetEgressLoss(ev.LossPPM)
+					// One line when the server's HARQ announcement first arrives
+					// (and if it ever changes), so a HARQ counter stuck at zero
+					// can be told apart from a server that never offered HARQ.
+					state := int32(1)
 					if ev.PeerHARQ {
-						c.cfg.logf("fec: peerHARQ=true 服务端支持 HARQ 后补偿 (FECCFG 已宣布, 会应答 NACK)")
+						state = 2
+					}
+					if c.peerHARQState.Swap(state) != state {
+						if ev.PeerHARQ {
+							c.cfg.logf("fec: peerHARQ=true 服务端支持 HARQ 后补偿 (FECCFG 已宣布, 会应答 NACK)")
+						} else {
+							c.cfg.logf("fec: peerHARQ=false 服务端未宣布 HARQ 后补偿 (FECCFG 无 HARQ 标志, 本端不会发 NACK)")
+						}
+					}
+				case link.EventNack:
+					for _, w := range l.AnswerNack(ev.Nacks) {
+						if _, err := tun.Write(w); err != nil {
+							break
+						}
+					}
+				case link.EventHops:
+					c.setHops(ev.Hops)
+				case link.EventStream:
+					if _, bare := c.app.(barePort); bare {
+						c.onStream(ev, now)
 					} else {
-						c.cfg.logf("fec: peerHARQ=false 服务端未宣布 HARQ 后补偿 (FECCFG 无 HARQ 标志, 本端不会发 NACK)")
+						streamEvs = append(streamEvs, ev)
 					}
 				}
-			case link.EventNack:
-				for _, w := range l.AnswerNack(ev.Nacks) {
-					if _, err := tun.Write(w); err != nil {
-						break
-					}
-				}
-			case link.EventHops:
-				c.setHops(ev.Hops)
-			case link.EventStream:
-				c.onStream(ev)
 			}
 		}
-		if release != nil {
-			release() // the events are dealt with; a stream packet lay in pkt until now
+		for batch := 0; ; batch++ {
+			process(pkt, now)
+			if release != nil {
+				if len(streamEvs) > 0 {
+					pending = append(pending, release)
+				} else {
+					multiReadPool.Put(release) // events dealt with; a stream packet lay in pkt until now
+				}
+				release = nil
+			}
+			if batch >= 63 {
+				break
+			}
+			mw, ok := tun.(*multiWire)
+			if !ok {
+				break
+			}
+			bp, rel, ok := mw.tryReadOwned()
+			if !ok {
+				break
+			}
+			reads++
+			pkt, release, now = bp, rel, time.Now()
 		}
+		if len(streamEvs) > 0 {
+			c.flushStream(streamEvs, now)
+		}
+		for _, rel := range pending {
+			multiReadPool.Put(rel)
+		}
+		// The monitor counter in one add a drain, not one a packet.
+		idleCounters.PumpWireReads.Add(reads)
+		c.wakeIdle() // a report may be owed, a generation short: arm the timers
 	}
 }
 
@@ -4024,6 +4572,7 @@ func (c *Client) Hops() []link.HopStatus {
 	c.mu.Unlock()
 	if l != nil && l.PeerAnnounced(crypto.CapHops) && l.AskHops() {
 		c.askedOnce.Do(func() { close(c.asked) }) // the question goes behind what next goes, or by itself (ackLoop)
+		c.wakeIdle()
 	}
 
 	var out []link.HopStatus
@@ -4070,7 +4619,9 @@ func (c *Client) keepaliveLoop(ctx context.Context) {
 			tun, l := c.tun, c.link
 			c.mu.Unlock()
 			if tun != nil && l != nil {
+				idleCounters.Keepalives.Add(1)
 				_, _ = tun.Write(l.Keepalive()) // a question: unanswered, the link asks again (PathProbes)
+				c.wakeIdle()
 			}
 		}
 	}
@@ -4122,7 +4673,7 @@ func (c *Client) watchWayOut(ctx context.Context) {
 	if len(c.servers) == 0 {
 		return
 	}
-	t := time.NewTicker(time.Second)
+	t := time.NewTimer(nextSecond())
 	defer t.Stop()
 	var confirm wayOutConfirm
 	for {
@@ -4130,6 +4681,8 @@ func (c *Client) watchWayOut(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			idleCounters.WayOutLooks.Add(1)
+			t.Reset(nextSecond())
 			c.mu.Lock()
 			was, l := c.wayOut, c.link
 			c.mu.Unlock()
@@ -4145,7 +4698,6 @@ func (c *Client) watchWayOut(ctx context.Context) {
 			c.mu.Lock()
 			c.silenceBackoff, c.silenceRetryAt, c.silenceSuppressed = 0, time.Time{}, 0
 			c.mu.Unlock()
-			c.wayOutProbeAt.Store(time.Now().UnixNano())
 			c.reconnect()
 		}
 	}

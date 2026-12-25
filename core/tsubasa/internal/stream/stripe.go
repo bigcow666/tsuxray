@@ -905,6 +905,18 @@ type recvSet struct {
 	got         int  // packets of it that arrived
 	whole       bool // every packet of it is here: arrived or rebuilt
 	repairs     []recvRepair
+	// ver counts every change to what a Rebuild would read: a
+	// packet of the set arriving, a repair arriving, the set's
+	// shape first learned, a watermark advance freeing slots.
+	// triedVer is the ver of the last Rebuild that failed: at
+	// the same ver the same have and the same repairs would fail
+	// the same way, so setTry does not run it again for every
+	// packet that follows; any change bumps ver and retries at
+	// once. Counts alone would not do: content can change at
+	// the same got/repair count (a slot freed, a shape learned).
+	ver      uint64
+	triedVer uint64
+	tried    bool
 }
 
 type recvRepair struct {
@@ -924,6 +936,12 @@ func (c *Conn) recvAdvance(w uint64) {
 		i++
 	}
 	c.sets = c.sets[i:]
+	// The sets that remain begin at or above w, so none of their
+	// packets lay below it: nothing a Rebuild of theirs reads was
+	// freed, and their ver stands. (Bumping every set's ver on
+	// every watermark advance -- most packets of a download --
+	// also defeated setTry's triedVer memo for sets nothing had
+	// changed in.)
 }
 
 // setsBelow forgets the stripes that are whole for having no packet
@@ -991,18 +1009,28 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	set := c.setOf(first)
 	if set.k == 0 {
 		set.span, set.k, set.e = span, k, len(f.data)
+		set.ver++
 	}
 	if set.span != span || set.k != k || len(f.data) != set.e || len(set.repairs) >= 2*k+8 {
 		return
 	}
-	set.repairs = append(set.repairs, recvRepair{f.seed, append([]byte(nil), f.data...)})
+	set.repairs = append(set.repairs, recvRepair{f.seed, append(c.spare.get(len(f.data)), f.data...)})
+	set.ver++
 	c.setTry(set, now)
 }
 
 // gather is the packets of a set that are here, by index, and how many are
 // not: each kept packet says which stripe it is of and where in it.
 func (c *Conn) gather(set *recvSet) (have [][]byte, missing int) {
-	have = make([][]byte, set.k)
+	// Scratch reused across tries (the connection's goroutine owns
+	// it): a stripe tried on every packet allocated have, halves
+	// and reps afresh each time. Cleared by the caller after use
+	// so no packet bytes are held by the scratch.
+	if cap(c.setHave) < set.k {
+		c.setHave = make([][]byte, set.k)
+	}
+	have = c.setHave[:set.k]
+	clear(have)
 	missing = set.k
 	for pn := set.first; pn <= set.first+set.span; pn++ {
 		if sl := c.store.slot(pn); sl != nil && sl.got && sl.first == set.first && sl.index < set.k && have[sl.index] == nil {
@@ -1037,7 +1065,11 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if missing := set.k - set.got; missing > 0 && len(set.repairs) < 2*missing {
 		return // wait for more
 	}
+	if set.tried && set.triedVer == set.ver {
+		return // this exact have and these repairs already failed to rebuild
+	}
 	have, missing := c.gather(set)
+	defer clear(have)
 	if missing < 0 {
 		return
 	}
@@ -1049,31 +1081,46 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if len(set.repairs) < 2*missing {
 		return // wait for more
 	}
-	halves := make([][]byte, 2*set.k)
+	if cap(c.setHalves) < 2*set.k {
+		c.setHalves = make([][]byte, 2*set.k)
+	}
+	halves := c.setHalves[:2*set.k]
+	clear(halves)
+	defer clear(halves)
 	for i, b := range have {
 		if b != nil {
 			h := (len(b) + 1) / 2
 			halves[2*i], halves[2*i+1] = b[:h], b[h:]
 		}
 	}
-	reps := make([]fec.Repair, len(set.repairs))
+	if cap(c.setReps) < len(set.repairs) {
+		c.setReps = make([]fec.Repair, len(set.repairs))
+	}
+	reps := c.setReps[:len(set.repairs)]
+	defer clear(reps)
 	for i, r := range set.repairs {
 		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
 	}
 	got := fec.Rebuild(halves, reps, set.e)
 	if got == nil {
+		set.tried, set.triedVer = true, set.ver
 		return // the repairs so far were not all independent: the next may complete them
 	}
 	var rebuilt [][]byte
 	for i, b := range have {
 		if b == nil {
-			rebuilt = append(rebuilt, append(append([]byte(nil), got[2*i]...), got[2*i+1]...))
+			// One allocation for the packet, not one a half and a
+			// second to join them.
+			pkt := c.spare.get(len(got[2*i]) + len(got[2*i+1]))
+			pkt = append(append(pkt, got[2*i]...), got[2*i+1]...)
+			rebuilt = append(rebuilt, pkt)
 		}
 	}
 	c.repairsOver += uint64(len(set.repairs) - 2*missing)
 	c.setWhole(set)
 	for _, b := range rebuilt {
 		c.onRebuilt(b, now)
+		c.spare.put(b) // onRebuilt keeps nothing of it: the store holds nil
 	}
 }
 
@@ -1083,6 +1130,9 @@ func (c *Conn) setWhole(set *recvSet) {
 		if sl := c.store.slot(pn); sl != nil && sl.first == set.first {
 			c.store.free(sl, &c.spare)
 		}
+	}
+	for _, r := range set.repairs {
+		c.spare.put(r.coded)
 	}
 	set.whole, set.repairs = true, nil
 	c.reportWhole(set.first)

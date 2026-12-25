@@ -831,9 +831,16 @@ type streamHealth struct {
 	downCS       atomic.Pointer[clientStreams]
 	downWinStart atomic.Int64
 	downWinBytes atomic.Uint64
-	lastFired    time.Time
-	lastProbe    time.Time
-	lastRestart  time.Time
+	// lastProofAt is when kilobyte-scale downlink last crossed on
+	// downCS (Unix nano): proof by real bytes, which a trickle
+	// never makes. A session change moments after it needs no
+	// probe -- the plane was just carrying -- and a probe verdict
+	// against a plane that just carried is likelier the probe
+	// targets being filtered than the token being dead.
+	lastProofAt atomic.Int64
+	lastFired   time.Time
+	lastProbe   time.Time
+	lastRestart time.Time
 	// Wall-clock twins of lastProbe/lastRestart (monotonic reading
 	// stripped). The monotonic clock does not advance while the device
 	// sleeps, so a probe just before a long sleep would still be "in
@@ -891,6 +898,28 @@ func (w *watchedStream) Read(b []byte) (int, error) {
 		w.c.noteStreamEnded(w.e)
 	}
 	return n, err
+}
+
+// TryRead passes the stream's non-blocking read through, with the
+// same downlink accounting as Read.
+func (w *watchedStream) TryRead(b []byte) (int, bool) {
+	tr, ok := w.Conn.(interface{ TryRead([]byte) (int, bool) })
+	if !ok {
+		return 0, false
+	}
+	n, ok := tr.TryRead(b)
+	if n > 0 {
+		prev := w.e.down.Load()
+		if w.e.down.Add(uint64(n)) == uint64(n) {
+			w.c.clearTargetDry(w.e.target)
+		} else if prev < streamWatchDownBytes && prev+uint64(n) >= streamWatchDownBytes {
+			w.c.clearTargetTrickle(w.e.target)
+		}
+		touchWatch(&w.e.lastDown)
+		w.e.upWritesAtDown.Store(w.e.upWrites.Load())
+		w.c.noteStreamDown(w.cs, n)
+	}
+	return n, ok
 }
 
 func (w *watchedStream) Write(b []byte) (int, error) {
@@ -1408,6 +1437,7 @@ func (c *Client) noteStreamDown(cs *clientStreams, n int) {
 		return // another goroutine claimed this window
 	}
 	h.downWinStart.Store(0)
+	h.lastProofAt.Store(time.Now().UnixNano())
 	// Kilobyte-scale downlink in the window: the plane lives.
 	// Only the global evidence clears — single-app evidence
 	// (targetDry/longDry) survives other applications flowing.
@@ -1426,6 +1456,7 @@ func (c *Client) noteStreamDown(cs *clientStreams, n int) {
 // where a trickle does not clear anything.
 func (c *Client) noteStreamAlive() {
 	h := &c.health
+	h.lastProofAt.Store(time.Now().UnixNano())
 	h.downWinBytes.Store(0)
 	h.downWinStart.Store(0)
 	h.mu.Lock()
@@ -1830,6 +1861,7 @@ func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte, filler []bool
 	}
 	clear(cs.wires)
 	cs.wires = cs.wires[:0]
+	c.wakeIdle() // a report may be owed on them, a generation open behind them
 	if err != nil {
 		return err
 	}
@@ -1853,14 +1885,16 @@ func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet
+		c.wakeIdle()
 		return err
 	}
 	_, err = tun.Write(w)
+	c.wakeIdle() // a report may be owed on it, a generation open behind it
 	return err
 }
 
 // onStream hands a stream packet from the server to the stream connection.
-func (c *Client) onStream(ev link.Event) {
+func (c *Client) onStream(ev link.Event, now time.Time) {
 	if bare, ok := c.app.(barePort); ok {
 		bare.bareIn(ev.Token, ev.Data) // not a stream of this client's: payload its application carries, sent bare
 		return
@@ -1869,10 +1903,44 @@ func (c *Client) onStream(ev link.Event) {
 	cs := c.streams
 	c.streamMu.Unlock()
 	if cs != nil && cs.token == ev.Token {
-		cs.lastRecv.Store(time.Now().UnixNano())
+		if n := now.UnixNano(); n-cs.lastRecv.Load() >= int64(100*time.Millisecond) {
+			cs.lastRecv.Store(n) // staleness is judged in seconds
+		}
 		c.down.Add(uint64(len(ev.Data)))
 		cs.conn.Receive(ev.Data)
 	}
+}
+
+// flushStream hands one drain's stream packets to the stream
+// connection together: one lock, one wake, the byte counter in one
+// add. Packets of another token are dropped, as onStream drops them.
+func (c *Client) flushStream(evs []link.Event, now time.Time) {
+	c.streamMu.Lock()
+	cs := c.streams
+	c.streamMu.Unlock()
+	if cs == nil {
+		return
+	}
+	datas := c.streamDatas[:0]
+	var bytes uint64
+	for _, ev := range evs {
+		if ev.Token != cs.token {
+			continue
+		}
+		datas = append(datas, ev.Data)
+		bytes += uint64(len(ev.Data))
+	}
+	c.streamDatas = datas
+	if len(datas) == 0 {
+		return
+	}
+	if n := now.UnixNano(); n-cs.lastRecv.Load() >= int64(100*time.Millisecond) {
+		cs.lastRecv.Store(n) // staleness is judged in seconds
+	}
+	c.down.Add(bytes)
+	cs.conn.ReceiveBatch(datas)
+	clear(datas) // the copies are the inbox's; drop the wire buffers
+	c.streamDatas = datas[:0]
 }
 
 // streamsAfterHandshake keeps the stream connection on the new session: a ping
@@ -1896,6 +1964,18 @@ func (c *Client) streamsAfterHandshake() {
 	}
 	c.streamMu.Unlock()
 	if cs == nil {
+		if ok {
+			// Pre-negotiate: start the stream connection and ping
+			// it now, in parallel with whatever the application
+			// does next, so the first TCP connection does not pay
+			// for the far end's stream connection being made, its
+			// path account recalled and its windows exchanged.
+			// The capabilities themselves were settled in the
+			// handshake; nothing here waits for an answer.
+			if cs := c.streamConn(); cs != nil {
+				cs.conn.Ping()
+			}
+		}
 		return
 	}
 	if cs.server != server || !ok || stale {
@@ -1908,22 +1988,46 @@ func (c *Client) streamsAfterHandshake() {
 		return
 	}
 	cs.conn.Ping()
-	// Way-out change (network switch): Ping only tells the server
+	// Every session change that keeps the connection (reconnect, hop,
+	// silence, way-out switch alike): Ping only tells the server
 	// where to answer; it does not prove stream bytes still come
-	// down, and a half-dead old connection would otherwise hold
-	// apps (TG) until their own timeout. Verify with a real
-	// downlink probe on the existing token; on failure rotate so
-	// apps RST and reconnect at once. Rotate only -- no core
-	// restart escalation for a transient post-switch failure.
-	if at := c.wayOutProbeAt.Swap(0); at != 0 &&
-		time.Since(time.Unix(0, at)) <= 30*time.Second {
-		go c.probeAfterWayOut(cs)
-	}
+	// down. The zombie this guards is the far end having closed or
+	// forgotten the token while control traffic kept lastRecv fresh
+	// (far-end closing, then media-DC small packets trickling on the
+	// old connection): pinging revives the token server-side as a
+	// fresh connection whose packet numbers this end drops as
+	// duplicates, and the passive watchdog needs minutes of
+	// evidence to fire. Verify with a real downlink probe on the
+	// existing token; on failure rotate so apps RST and reconnect
+	// at once on a fresh token. Rotate only -- no core restart
+	// escalation for what may be a transient post-change failure or
+	// a filtered probe target; the wake probe keeps that escalation.
+	// The shared probe cooldown bounds this to one probe a minute
+	// however often sessions change.
+	go c.probeAfterSession(cs)
 }
 
-// probeAfterWayOut verifies the stream data plane after a network
-// switch installed a new session on the same stream connection.
-func (c *Client) probeAfterWayOut(cs *clientStreams) {
+// probeAfterSession verifies the stream data plane after a new
+// session was installed on the same stream connection.
+func (c *Client) probeAfterSession(cs *clientStreams) {
+	c.probeAfterSessionWith(cs, func(got *clientStreams, addr string) (net.Conn, error) {
+		return got.conn.Open(addr)
+	})
+}
+
+// probeAfterSessionWith is probeAfterSession with the opener injected
+// for tests. A connection already replaced is not probed, and the
+// rotation is expect-checked, so a late verdict cannot kill the
+// successor. The cooldown is the wake probe's own: one data-plane
+// probe a minute however the trigger arose.
+func (c *Client) probeAfterSessionWith(cs *clientStreams, open func(*clientStreams, string) (net.Conn, error)) {
+	if c.currentStreams() != cs {
+		return // already replaced; its successor is judged by use/watchdog
+	}
+	if at := c.health.lastProofAt.Load(); at != 0 && c.health.downCS.Load() == cs &&
+		time.Since(time.Unix(0, at)) < 15*time.Second {
+		return // kilobyte-scale downlink moments ago: the plane was just carrying
+	}
 	h := &c.health
 	if !h.probing.CompareAndSwap(false, true) {
 		return
@@ -1938,17 +2042,17 @@ func (c *Client) probeAfterWayOut(cs *clientStreams) {
 	}
 	h.mu.Unlock()
 	if left > 0 {
-		c.cfg.logf("切网后 stream 验数据面冷却中 (还剩%s), 跳过", left.Round(time.Second))
+		c.cfg.logf("session 变化后 stream 验数据面冷却中 (还剩%s), 跳过", left.Round(time.Second))
 		return
 	}
 	start := time.Now()
-	target, err := probeStreamData(func(addr string) (net.Conn, error) { return cs.conn.Open(addr) })
+	target, err := probeStreamData(func(addr string) (net.Conn, error) { return open(cs, addr) })
 	if err == nil {
 		c.noteStreamAlive()
-		c.cfg.logf("切网后 stream 验数据面成功 target=%s 耗时=%s", target, time.Since(start).Round(time.Millisecond))
+		c.cfg.logf("session 变化后 stream 验数据面成功 target=%s 耗时=%s", target, time.Since(start).Round(time.Millisecond))
 		return
 	}
-	c.cfg.logf("切网后 stream 验数据面失败 (%v), 换新 token RST 旧连接逼应用重连", err)
+	c.cfg.logf("session 变化后 stream 验数据面失败 (%v), 换新 token RST 旧连接逼应用重连", err)
 	c.rotateStreams(cs)
 }
 

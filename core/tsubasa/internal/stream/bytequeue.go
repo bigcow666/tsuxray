@@ -90,7 +90,11 @@ func (q *byteQueue) discard(n int) {
 		q.chunks[0] = nil
 		q.chunks = q.chunks[1:]
 	}
-	if q.n == 0 && len(q.chunks) > 0 && q.head == len(q.chunks[0]) {
+	if len(q.chunks) == 0 {
+		// Keep the slice's room: left sliced to its end, the next
+		// push reallocates it, a download doing so a chunk.
+		q.chunks, q.head = q.chunks[:0], 0
+	} else if q.n == 0 && q.head == len(q.chunks[0]) {
 		q.reset()
 	}
 }

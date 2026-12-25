@@ -135,16 +135,28 @@ func (o *Originator) Inject(pkt []byte) {
 }
 
 // Run pumps the stack's outbound packets to the wire until ctx is done.
+// Already-queued packets are drained without a blocking read each, as in
+// Engine.Run; nothing waits to accumulate a batch.
 func (o *Originator) Run(ctx context.Context) {
+	var scratch []byte
 	for {
 		pkb := o.ep.ReadContext(ctx)
 		if pkb == nil {
 			return
 		}
-		b := pkb.ToBuffer()
-		_ = o.out(b.Flatten())
-		b.Release()
-		pkb.DecRef()
+		for batch := 0; ; batch++ {
+			b := pkb.ToBuffer()
+			scratch = flattenInto(scratch, &b)
+			_ = o.out(scratch)
+			b.Release()
+			pkb.DecRef()
+			if batch >= 63 {
+				break
+			}
+			if pkb = o.ep.Read(); pkb == nil {
+				break
+			}
+		}
 	}
 }
 

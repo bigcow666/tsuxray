@@ -250,8 +250,21 @@ type pathSet struct {
 	judgeOn  atomic.Int32 // packets a path is judged on, in judgeSamples' place (JudgeOn): 0 for that
 	heard    [crypto.MaxPaths]atomic.Bool
 	every    atomic.Int64 // the interval this end asked reports at, nanoseconds (WantReports)
-	lastEval time.Time
+	lastEval atomic.Int64 // unix nanos of the last evaluatePaths that ran; read lock-free as its gate
 	lastData atomic.Int64 // unix nanoseconds of the last application datagram
+
+	// Application datagrams counted in one-second buckets, this second
+	// and the last: what "busy" is judged by (busyAt). A phone is never
+	// quite silent -- a DNS lookup here, a push there -- and counting
+	// any datagram in the last busyFor as busy kept an unjudged trial
+	// path on probeNew keepalives, a hundred a second, for as long as
+	// the trickle lasted, which on a phone is always. Measured on a
+	// real phone at idle: ~100 wire packets a second each way of
+	// probes and reports, ackLoop waking ~200 times a second, and
+	// some 16% of a core for a trickle of application traffic.
+	dataEpoch atomic.Int64 // the second dataCur counts
+	dataCur   atomic.Int64
+	dataPrev  atomic.Int64
 
 	// What carrying the session's traffic costs a path, as it was last seen
 	// to: of what a path taken up had delivered with nothing on it, the
@@ -298,6 +311,68 @@ func (l *Link) JudgeOn(n int) { l.ps.judgeOn.Store(int32(n)) }
 // watched says that what crosses each path is to be kept track of: there is
 // more than one, or there may come to be (Carry).
 func (ps *pathSet) watched() bool { return ps.multi.Load() || ps.carry.Load() > 0 }
+
+// busyDatagrams is how many application datagrams in the last two
+// one-second buckets make the link busy: about 128 a second. Real
+// traffic -- a download or a video -- crosses that at once and
+// stays over it; a phone's background trickle (messenger and push
+// small packets at idle) does not, so it no longer holds every
+// path on the busy probe rate. Below it, paths are not measured
+// at the busy rate and a trial is not judged: there is too little
+// crossing for the choice to matter yet, and the carrying path
+// is untouched either way.
+const busyDatagrams = 256
+
+// noteData counts one application datagram crossing, either way.
+func (ps *pathSet) noteData(now time.Time) {
+	epoch := now.Unix()
+	// The buckets only feed busyAt's >= busyDatagrams test. Once
+	// this second is well past it and lastData is fresh, counting
+	// more is atomic traffic for nothing; the epoch roll below
+	// still runs when the second turns or traffic pauses.
+	if ps.dataEpoch.Load() == epoch && ps.dataCur.Load() >= 2*busyDatagrams &&
+		now.UnixNano()-ps.lastData.Load() < int64(100*time.Millisecond) {
+		return
+	}
+	ps.lastData.Store(now.UnixNano())
+	for {
+		cur := ps.dataEpoch.Load()
+		switch {
+		case cur == epoch:
+			ps.dataCur.Add(1)
+			return
+		case cur == epoch-1:
+			if ps.dataEpoch.CompareAndSwap(cur, epoch) {
+				ps.dataPrev.Store(ps.dataCur.Swap(1))
+				return
+			}
+		default: // a pause: both buckets are stale
+			if ps.dataEpoch.CompareAndSwap(cur, epoch) {
+				ps.dataPrev.Store(0)
+				ps.dataCur.Store(1)
+				return
+			}
+		}
+	}
+}
+
+// busyAt says whether application traffic is really crossing: enough
+// of it in the last two seconds, and some of it lately. The lately
+// half keeps a burst that ended a second ago from holding the busy
+// rate for the whole bucket window.
+func (ps *pathSet) busyAt(now time.Time) bool {
+	if now.UnixNano()-ps.lastData.Load() >= int64(busyFor) {
+		return false
+	}
+	epoch := now.Unix()
+	switch ps.dataEpoch.Load() {
+	case epoch:
+		return ps.dataCur.Load()+ps.dataPrev.Load() >= busyDatagrams
+	case epoch - 1:
+		return ps.dataCur.Load() >= busyDatagrams
+	}
+	return false
+}
 
 // pick is the path the next datagram of the session's traffic goes on.
 func (ps *pathSet) pick() uint8 {
@@ -628,18 +703,27 @@ func (l *Link) evaluatePaths(now time.Time) {
 	if !ps.multi.Load() {
 		return
 	}
-	if now.UnixNano()-ps.lastData.Load() >= int64(busyFor) {
+	if !ps.busyAt(now) {
 		// Nothing of the application's is crossing, so the paths are measured on a
 		// keepalive every few seconds: too little to choose by. What was chosen
 		// while there was traffic stands until there is traffic again.
 		return
 	}
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	if now.Sub(ps.lastEval) < evalEvery {
+	// PathProbes calls this on every ackLoop round -- a hundred a
+	// second while a trial is on the probeNew schedule -- and all
+	// but four a second used to take ps.mu, the lock the wire
+	// paths pick and note under, only to find evalEvery not yet
+	// up. The gate is read lock-free first; the locked recheck
+	// keeps two racing callers from both evaluating.
+	if now.UnixNano()-ps.lastEval.Load() < int64(evalEvery) {
 		return
 	}
-	ps.lastEval = now
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if now.UnixNano()-ps.lastEval.Load() < int64(evalEvery) {
+		return
+	}
+	ps.lastEval.Store(now.UnixNano())
 	current := *ps.active.Load()
 	var cands []candidate
 	for i := range ps.send {
@@ -959,8 +1043,16 @@ func (l *Link) FastProbing() bool {
 		return false
 	}
 	now := time.Now()
-	if now.UnixNano()-ps.lastData.Load() >= int64(busyFor) {
-		return false // not busy: probes run at probeIdle, nothing to starve
+	if !ps.busyAt(now) {
+		// Not busy by rate, however lately a trickle crossed: the
+		// probes themselves run at probeIdle then (PathProbes gates
+		// probeNew on the same busyAt), so there is no fast schedule
+		// to keep up with. Gating on lastData alone held ackLoop
+		// unparked and wakeIdle urgent for as long as background
+		// small traffic kept refreshing it -- on a phone, always --
+		// while the trial it was supposedly feeding was probed
+		// once in five seconds.
+		return false
 	}
 	active := *ps.active.Load()
 	ps.mu.Lock()
@@ -1026,7 +1118,7 @@ func (l *Link) PathProbes() [][]byte {
 		return out
 	}
 	l.evaluatePaths(now)
-	busy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)
+	busy := ps.busyAt(now)
 	active := *ps.active.Load()
 	var due []uint8
 	ps.mu.Lock()
@@ -1067,6 +1159,75 @@ func (l *Link) PathProbes() [][]byte {
 		out = append(out, l.sealOn(p, []byte{byte(frame.TypeKeepalive)}))
 	}
 	return out
+}
+
+// NextProbe is when PathProbes next has something to do, without doing it:
+// a question's answer coming due, a late report becoming a question, a dead
+// path's next asking, or a path's next keepalive. ok is false when nothing
+// is timed -- one path, nothing asked and nothing owed -- so a caller may
+// park until activity (a send, a report, a new path) makes work. The times
+// are PathProbes' own, slack included, so parking on them changes no
+// interval: the caller wakes when the work falls due, not every pathTick
+// to find that it has not.
+func (l *Link) NextProbe() (time.Time, bool) {
+	ps := &l.ps
+	now := time.Now()
+	timed := l.timed.Load()
+	var next time.Time
+	consider := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	for i := range ps.send {
+		s := &ps.send[i]
+		ps.mu.Lock()
+		open, asked, askedAt, wait := s.open, s.asked, s.askedAt, s.wait
+		dead := ps.deadLocked(i, now)
+		ps.mu.Unlock()
+		due := s.dueFrom.Load()
+		switch {
+		case !open:
+		case dead:
+			if timed {
+				consider(askedAt.Add(probeDead - probeSlack))
+			}
+		case asked > 0:
+			consider(askedAt.Add(wait))
+		case timed && due != 0:
+			_, w := l.questionTerms(i)
+			consider(time.Unix(0, due).Add(time.Duration(ps.every.Load()) + max(20*time.Millisecond, w)))
+		}
+	}
+	if !ps.multi.Load() {
+		return next, !next.IsZero()
+	}
+	busy := ps.busyAt(now)
+	active := *ps.active.Load()
+	ps.mu.Lock()
+	for i := range ps.send {
+		s := &ps.send[i]
+		if !s.open || ps.deadLocked(i, now) {
+			continue
+		}
+		every := probeIdle
+		on := isActive(active, uint8(i))
+		switch {
+		case busy && !on && (l.paths[i].est.LossSamples() < joinSamples || (ps.carry.Load() > 0 && !s.judged)):
+			every = probeNew
+		case busy:
+			every = probeBusy
+		}
+		last := s.lastProbe
+		if on {
+			if t := time.Unix(0, s.lastSend.Load()); t.After(last) {
+				last = t
+			}
+		}
+		consider(last.Add(every - probeSlack))
+	}
+	ps.mu.Unlock()
+	return next, !next.IsZero()
 }
 
 // Paths is what the link knows of each path it may send on.
@@ -1127,7 +1288,7 @@ func (l *Link) Paths() []PathStat {
 // way, in the last moments: only then are paths measured well enough to choose
 // among. It knows on a link with several paths, or one given Carry.
 func (l *Link) Busy() bool {
-	return time.Now().UnixNano()-l.ps.lastData.Load() < int64(busyFor)
+	return l.ps.busyAt(time.Now())
 }
 
 // Carry sets the most paths that carry this end's traffic, 0 for every one
@@ -1155,6 +1316,24 @@ func (l *Link) OpenPath() (path uint8, ok bool) {
 		}
 	}
 	return 0, false
+}
+
+// ClosePath says that this end will not send on a path again until it is
+// opened again: what was measured of it is forgotten, as PathMoved
+// forgets. The peer is not told -- there is no word for it -- so it goes
+// on probing the flow it last heard the path on until its own measure
+// gives the path up; the caller closes that flow, and the probes are
+// dropped by the kernel instead of waking the application a hundred
+// times a second. It is how a trial path is retired when traffic
+// stops: measured while traffic crosses, gone while it does not.
+func (l *Link) ClosePath(path uint8) {
+	if path == 0 || path >= crypto.MaxPaths {
+		return
+	}
+	l.ps.mu.Lock()
+	l.resetPathLocked(path)
+	l.ps.send[path].open = false
+	l.ps.mu.Unlock()
 }
 
 // PathMoved says that a path's flow has been exchanged for another -- other

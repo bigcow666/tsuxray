@@ -852,7 +852,7 @@ func TestReassemblyOfOverlappingPieces(t *testing.T) {
 		}
 		rng.Shuffle(len(pieces), func(i, j int) { pieces[i], pieces[j] = pieces[j], pieces[i] })
 		for _, p := range pieces {
-			c.onStreamData(s, uint64(p.off), data[p.off:p.end], p.end == len(data))
+			c.onStreamData(s, uint64(p.off), data[p.off:p.end], p.end == len(data), time.Now())
 		}
 		got := s.readQ.appendAt(nil, 0, s.readQ.len())
 		if !bytes.Equal(got, data) || len(s.segs) != 0 {
@@ -865,7 +865,7 @@ func TestReassemblyOfOverlappingPieces(t *testing.T) {
 	s := newStream(c, 2, "x:1", false)
 	data := randomBytes(3000)
 	for _, p := range [][2]int{{1000, 1500}, {1000, 2000}, {0, 1000}, {2000, 3000}} {
-		c.onStreamData(s, uint64(p[0]), data[p[0]:p[1]], p[1] == len(data))
+		c.onStreamData(s, uint64(p[0]), data[p[0]:p[1]], p[1] == len(data), time.Now())
 	}
 	if got := s.readQ.appendAt(nil, 0, s.readQ.len()); !bytes.Equal(got, data) {
 		t.Fatalf("a longer copy at the same offset was not kept: %d bytes of %d", len(got), len(data))
@@ -1665,4 +1665,73 @@ func namesWhole(p []byte) bool {
 		}
 	}
 	return false
+}
+
+// A probe timeout's poke repairs all go at once, window shut or not:
+// they are sized to rebuild a packet (four symbols and up), and only
+// the first two bypassing the window left a lost tail short of
+// symbols until the next probe timeout, twice as far off.
+func TestPokeRepairsBypassShutWindow(t *testing.T) {
+	var out [][]byte
+	conn := newConn(Config{Client: true, TailRepair: true, Send: func(p []byte, _ bool) error {
+		out = append(out, append([]byte(nil), p...))
+		return nil
+	}})
+	conn.loss.share, conn.loss.seen = 0.3, lossSpan
+	s, _ := conn.Open("x:1")
+	s.sendQ.push(randomBytes(1100))
+	now := time.Now()
+	conn.sendAll(now)
+	if len(out) != 1 {
+		t.Fatalf("%d packets for the write, want 1", len(out))
+	}
+	// The tail is lost and the window is full of it: a probe timeout
+	// pokes the stripe, and every poke repair goes in this turn.
+	st := conn.stripes[0]
+	conn.stripeClose(st, now, 0)
+	st.poke = 4
+	conn.stripeQueue(st)
+	conn.pv.Window = 0
+	conn.pv.InFlight = 1 << 20
+	conn.nextSend = now.Add(time.Second) // pacing shut too
+	out = out[:0]
+	conn.sendAll(now)
+	repairs := 0
+	for _, p := range out {
+		_, _, fs, err := parsePacket(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range fs {
+			if f.typ == fRepair {
+				repairs++
+			}
+		}
+	}
+	if repairs != 4 {
+		t.Fatalf("%d poke repairs went past a shut window, want 4", repairs)
+	}
+	if conn.probesDue != 0 {
+		t.Fatalf("probesDue = %d after poke repairs, want 0", conn.probesDue)
+	}
+}
+
+// A small buffer met on the way to a packet-sized one is kept for a
+// packet it fits, not thrown away: the pool mixes sizes, and shedding
+// one a get was a steady allocation a packet at download rates.
+func TestBuffersGetKeepsSmall(t *testing.T) {
+	var s buffers
+	s.most = 8
+	s.put(make([]byte, 0, 1400))
+	s.put(make([]byte, 0, 64))
+	b := s.get(1400)
+	if cap(b) < 1400 {
+		t.Fatalf("get(1400) cap %d", cap(b))
+	}
+	if len(s.b) != 1 || cap(s.b[0]) != 64 {
+		t.Fatalf("small buffer not kept: %d buffers", len(s.b))
+	}
+	if b2 := s.get(64); cap(b2) != 64 {
+		t.Fatalf("get(64) cap %d, want the kept 64", cap(b2))
+	}
 }

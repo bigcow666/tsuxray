@@ -159,6 +159,28 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 }
 
+// TryRead is Read without waiting: ok=false when nothing is queued
+// yet (and no terminal state), so a caller aggregating toward a
+// segment can take what is already there before arming a deadline.
+func (s *Stream) TryRead(p []byte) (n int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readQ.len() > 0 {
+		n = s.readQ.read(p)
+		if !s.resetRecv && !s.resetSent {
+			s.consumed += uint64(n)
+		}
+		if s.recvLimit() >= s.recvMax+s.window()/windowStep || s.consumed >= s.said+s.step {
+			s.c.signal()
+		}
+		return n, true
+	}
+	if (s.finRecv && s.recvNext >= s.recvFinOff) || s.err != nil || s.readClosed {
+		return 0, true // terminal: a following Read returns at once
+	}
+	return 0, false
+}
+
 // CloseWrite sends FIN after what has been written.
 func (s *Stream) CloseWrite() error {
 	s.mu.Lock()
@@ -218,16 +240,24 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.readDeadline = t
-	if s.deadlineTimer != nil {
-		s.deadlineTimer.Stop()
-		s.deadlineTimer = nil
+	if t.IsZero() {
+		if s.deadlineTimer != nil {
+			s.deadlineTimer.Stop() // kept for the next deadline: a timer a chunk was alloc a chunk
+		}
+		return nil
 	}
-	if !t.IsZero() {
+	if s.deadlineTimer == nil {
 		s.deadlineTimer = time.AfterFunc(time.Until(t), func() {
 			s.mu.Lock()
 			s.cond.Broadcast()
 			s.mu.Unlock()
 		})
+	} else {
+		// Reset on a fired or stopped timer is sound; a callback
+		// already running only broadcasts, which a reader with a
+		// fresh deadline re-checks against readDeadline and waits
+		// again -- the same race Stop+AfterFunc always had.
+		s.deadlineTimer.Reset(time.Until(t))
 	}
 	return nil
 }

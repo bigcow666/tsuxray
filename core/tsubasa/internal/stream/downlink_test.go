@@ -35,7 +35,7 @@ func dlConn() (*Conn, *Stream) {
 func dlPkt(pn uint64) []byte { return binary.AppendUvarint(binary.AppendUvarint(nil, pn), pn-1) }
 
 func dlFrame(c *Conn, s *Stream, off uint64, n int) {
-	c.onStreamData(s, off, make([]byte, n), false)
+	c.onStreamData(s, off, make([]byte, n), false, time.Now())
 }
 
 // Direct is a new frame filling no known hole; recovered is one filling a
@@ -55,7 +55,7 @@ func TestDownlinkDirectRecoveredDuplicateFinOnlyDatagram(t *testing.T) {
 	dlCheck(t, c, 3, 2, 1, 0)
 	dlFrame(c, s, 2500, 1000) // part repeat, new bytes beyond the extent: direct
 	dlCheck(t, c, 4, 3, 1, 0)
-	c.onStreamData(s, 3500, nil, true) // FIN-only
+	c.onStreamData(s, 3500, nil, true, time.Now()) // FIN-only
 	dlCheck(t, c, 4, 3, 1, 0)
 
 	now := time.Now()
@@ -130,7 +130,7 @@ func TestDownlinkMissingOnResetAndClose(t *testing.T) {
 	// Connection close, with the hole revealed only by a FIN.
 	c, s = dlConn()
 	dlFrame(c, s, 0, 1000)
-	c.onStreamData(s, 4000, nil, true) // FIN at 4000: hole [1000,4000)
+	c.onStreamData(s, 4000, nil, true, time.Now()) // FIN at 4000: hole [1000,4000)
 	dlCheck(t, c, 1, 1, 0, 0)
 	c.Close()
 	dlCheck(t, c, 4, 1, 0, 3)
@@ -237,7 +237,7 @@ func TestDownlinkInvariantUnderSimulatedLoss(t *testing.T) {
 	if st.DlRecovered == 0 {
 		t.Fatal("no retransmission counted recovered")
 	}
-	c.onStreamData(s, frames*1000, nil, true)
+	c.onStreamData(s, frames*1000, nil, true, time.Now())
 	check()
 	c.Close()
 	check()

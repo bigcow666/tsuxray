@@ -13,6 +13,22 @@ import java.util.Locale;
 final class ViaGuard {
     private ViaGuard() {}
 
+    // 节能合并包: 直连集成隧道 TUN MTU 9000 (establish/核心
+    // tun-mtu/gVisor 同值; 线上 wire mtu 仍 1452 不变, 外层
+    // UDP 仍约 1400)。via 保持正式版 viaTunMtu (默认 1343,
+    // 跟自定义 mtu), 不跟直连放大。establish 被 OEM 拒时
+    // 单次回退 FALLBACK_TUN_MTU 并同步改核心 tun-mtu。
+    // paths 不强制, 保持节点设置/正式版默认。
+    static final int TUN_MTU = 9000;
+    static final int FALLBACK_TUN_MTU = 1380;
+
+    // 顶层键强制改写/插入 (文件头插入在顶层区)。
+    static String forceTopKey(String config, String key, int value) {
+        if (topValue(config, key) == null)
+            return key + " = " + value + "\n" + config;
+        return rewriteTopKeyRaw(config, key, String.valueOf(value));
+    }
+
     // 去行尾 # 注释 (引号内 # 不算, 转义引号不切换状态), 同核心。
     static String stripComment(String s) {
         boolean inQuote = false;
@@ -269,33 +285,33 @@ final class ViaGuard {
     }
 
     static final class GuardResult {
-        String config;   // 守卫后配置 (via 时 tun-mtu 已改写)
+        String config;   // 守卫后配置 (tun-mtu 已改写)
         int tunMtu;      // establish 应使用的 MTU
         String error;    // 非空 = 拒绝启动的原因 (人话)
         boolean via;
+        String origTunMtu; // 落盘原值 (日志报覆盖, 可空)
     }
 
     // 落盘配置守卫: 开机自启/被杀恢复直接复用 config.toml,
     // 不经 MainActivity 写配置路径, 必须在这里再过一遍:
     // via 非空只能 UDP (大小写/转义/裸值归一后判), TLS 伪装
-    // 与 via 不共存, tun-mtu 按 mtu 改写 (旧配置 1380 也纠正)。
+    // 与 via 不共存。直连 tun-mtu 强制 9000 (旧落盘 1380 与
+    // 粘贴值都不生效, 原值记下供日志报覆盖); via 时 tun-mtu
+    // 按 mtu 改写 (正式版口径)。
     static GuardResult guardConfig(String config) {
         GuardResult r = new GuardResult();
         r.config = config == null ? "" : config;
-        r.tunMtu = 1380;
-        String tunMtuRaw = topValue(r.config, "tun-mtu");
-        if (tunMtuRaw != null) {
-            try {
-                int v = Integer.parseInt(tunMtuRaw.trim());
-                if (v > 0) r.tunMtu = v;
-            } catch (Exception ignored) {}
-        }
+        r.origTunMtu = topValue(r.config, "tun-mtu");
         String via = null;
         for (String v : topValues(r.config, "via-password")) {
             if (!v.isEmpty()) via = v;
         }
         r.via = via != null;
-        if (!r.via) return r;
+        if (!r.via) {
+            r.tunMtu = TUN_MTU;
+            r.config = forceTopKey(r.config, "tun-mtu", TUN_MTU);
+            return r;
+        }
         String lookRaw = topValue(r.config, "look");
         String look = lookRaw == null ? ""
                 : lookRaw.trim().toLowerCase(Locale.ROOT);

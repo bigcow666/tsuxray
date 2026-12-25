@@ -32,10 +32,17 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
+	"github.com/AFK-in-RL/tsubasa/internal/fec"
 	"github.com/AFK-in-RL/tsubasa/internal/near"
 )
 
 // Config sets up one end of a connection.
+// LoopTurns counts every turn of every connection loop, and TimerTurns
+// those woken by their own deadline: idle diagnostics, read on demand.
+// PacketTurns and WakeTurns split the rest: a download's turns could not
+// be told apart (batch size against report wakes) from the total alone.
+var LoopTurns, TimerTurns, PacketTurns, WakeTurns atomic.Uint64
+
 type Config struct {
 	// Client opens streams; the other end accepts them. (Stream numbers: odd
 	// from the client, even from the server.)
@@ -231,30 +238,38 @@ type Conn struct {
 	connConsumed uint64
 	ctrl         []ctrlFrame
 
-	lastRecv     time.Time // when a packet last arrived
-	lastSendAt   time.Time // when an ack-eliciting packet last went out
-	pingDue      bool
-	pingReq      chan struct{}
-	dumpReq      chan chan string
-	sentBytes    uint64 // handed to Send, every kind of packet
-	sentPackets  uint64
-	turns        [3]uint64  // turns of the loop: for a packet, for the timer, for anything else
-	flushes      uint64     // calls of SendBatch
-	turn         []*Stream  // the streams, for the packets of the turn under way
-	fed          []*Stream  // streams this turn took bytes from: their writers are woken at its end
-	trace        [24]string // the latest notable events, for Dump
-	traceN       int
-	outq         [][]byte     // packets built and waiting for SendBatch
-	outFiller    []bool       // and whether each is a filler (Config.Send)
-	freed        [][]byte     // buffers nothing holds any more but, it may be, outq
-	spare        buffers      // of packets sent and packets that came
-	trimmed      time.Time    // when spare last was
-	most         int          // packets taken from in at once, lately
-	frames       []sentFrame  // of the packet being built
-	records      []sentPacket // for the packets to come, made many at a time
-	headLen      int          // the bytes of the packet being built that every packet begins with
-	sendErrAt    time.Time    // when a failed Send was last logged
-	sendErrCount int
+	lastRecv      time.Time // when a packet last arrived
+	lastSendAt    time.Time // when an ack-eliciting packet last went out
+	pingDue       bool
+	pingReq       chan struct{}
+	dumpReq       chan chan string
+	sentBytes     uint64 // handed to Send, every kind of packet
+	sentPackets   uint64
+	turns         [3]uint64  // turns of the loop: for a packet, for the timer, for anything else
+	turnsPending  uint64     // LoopTurns not yet flushed (run loop's own)
+	pktPending    uint64     // PacketTurns not yet flushed
+	wakePending   uint64     // WakeTurns not yet flushed
+	flushes       uint64     // calls of SendBatch
+	turn          []*Stream  // the streams, for the packets of the turn under way
+	lastReap      time.Time  // reap scans every stream; 100ms is often enough
+	fed           []*Stream  // streams this turn took bytes from: their writers are woken at its end
+	trace         [24]string // the latest notable events, for Dump
+	traceN        int
+	outq          [][]byte     // packets built and waiting for SendBatch
+	outFiller     []bool       // and whether each is a filler (Config.Send)
+	freed         [][]byte     // buffers nothing holds any more but, it may be, outq
+	spare         buffers      // of packets sent and packets that came
+	trimmed       time.Time    // when spare last was
+	most          int          // packets taken from in at once, lately
+	frames        []sentFrame  // of the packet being built
+	reportScratch []byte       // appendReport's buffer, reused (reportPart copies out of it)
+	setHave       [][]byte     // setTry's gather scratch, reused
+	setHalves     [][]byte     // setTry's halves scratch, reused
+	setReps       []fec.Repair // setTry's reps scratch, reused
+	records       []sentPacket // for the packets to come, made many at a time
+	headLen       int          // the bytes of the packet being built that every packet begins with
+	sendErrAt     time.Time    // when a failed Send was last logged
+	sendErrCount  int
 
 	odds         odds
 	loss         lossShare     // the share of the path's packets lost lately, by its account
@@ -268,6 +283,8 @@ type Conn struct {
 	lossPermille atomic.Uint32 // loss.share as last published, for PacketLoss
 	newData      bool          // the packet being built carries data never sent before
 	backlog      uint64        // bytes the streams hold unsent, as of the turn's start
+	sendable     bool          // some stream could send then (backlog alone may be window-held)
+	wakeWanted   atomic.Bool   // the loop ended a turn with something a report could let go
 	burstLeft    int           // bytes of a short burst after a pause still to send at burstRate
 	burstRate    float64       // bytes per second
 	lostCount    uint64
@@ -309,6 +326,8 @@ type Conn struct {
 	// the peer's repairs: arrived; for a stripe already whole; held by a stripe beyond its need when it became whole
 	repairsIn, repairsLate, repairsOver uint64
 
+	lastPeerID uint64     // the stream the last peer frame named (loop only)
+	lastPeer   *Stream    // it, so a download's frames skip mu and the map
 	dl         dlLedger   // the downlink account (downlink.go)
 	dlSuppress int        // >0 while a rebuilt packet's frames are fed in: they are not counted singly
 	dlRebuilt  *dlRebuilt // what the rebuilt packet being fed in carried
@@ -360,6 +379,7 @@ type sentFrame struct {
 // New starts a connection. Feed it the packets that arrive with Receive.
 func New(cfg Config) *Conn {
 	c := newConn(cfg)
+	c.wakeWanted.Store(true) // until the first turn says otherwise
 	go c.run()
 	return c
 }
@@ -403,6 +423,14 @@ func newConn(cfg Config) *Conn {
 // not block.
 func (c *Conn) Receive(p []byte) { c.in.put(p, c.cfg.ConnWindow) }
 
+// ReceiveBatch hands the connection packets that arrived together -- one
+// drain of the wire -- copying each as Receive does, under one lock and
+// with one signal: the loop wakes once for the batch and looks at all of
+// it in one turn, instead of waking mid-batch for the first few and
+// turning again for the rest. Nothing waits to accumulate a batch; the
+// caller hands over only what has already arrived.
+func (c *Conn) ReceiveBatch(pkts [][]byte) { c.in.putBatch(pkts, c.cfg.ConnWindow) }
+
 // buffers is those of packets done with, kept for packets to come. At a
 // gigabit a second one end goes through a hundred megabytes of them in that
 // second: made anew each time, a fifth of the processor's time went into
@@ -413,11 +441,20 @@ type buffers struct {
 	least int // the fewest there have been since trim
 }
 
-// get is a buffer with room for n bytes, empty.
+// get is a buffer with room for n bytes, empty. A buffer too small
+// for n stays for a packet it fits: popping past it threw it away,
+// and a pool mixed with report- and segment-sized buffers shed a
+// packet buffer for every small one it met. The search is bounded
+// so a pool of nothing but small buffers costs a short scan, not
+// the whole pool, a packet.
 func (s *buffers) get(n int) []byte {
-	for len(s.b) > 0 {
-		if b := s.pop(); cap(b) >= n {
-			if k := len(s.b); k > 0 {
+	for i, scanned := len(s.b)-1, 0; i >= 0 && scanned < 16; i, scanned = i-1, scanned+1 {
+		if cap(s.b[i]) >= n {
+			b := s.b[i]
+			k := len(s.b) - 1
+			s.b[i], s.b[k], s.b = s.b[k], nil, s.b[:k]
+			s.least = min(s.least, k)
+			if k > 0 {
 				near.Write(s.b[k-1]) // the next
 			}
 			return b[:0]
@@ -483,6 +520,27 @@ func (a *inbox) put(p []byte, limit uint64) {
 	first := len(a.q) == 1
 	a.mu.Unlock()
 	if first {
+		a.again()
+	}
+}
+
+// putBatch is put for packets that arrived together: one lock, one
+// signal. A packet that would take the inbox past limit is dropped as
+// put drops it; the rest still land.
+func (a *inbox) putBatch(pkts [][]byte, limit uint64) {
+	a.mu.Lock()
+	first := len(a.q) == 0
+	added := false
+	for _, p := range pkts {
+		if a.bytes += uint64(len(p)); a.bytes > limit {
+			a.bytes -= uint64(len(p))
+			continue
+		}
+		a.q = append(a.q, append(a.spare.get(len(p)), p...))
+		added = true
+	}
+	a.mu.Unlock()
+	if first && added {
 		a.again()
 	}
 }
@@ -753,7 +811,7 @@ func (c *Conn) publish() {
 	if v.LossKnown {
 		st.Loss = v.LossBelow
 	}
-	st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing = c.dlSnapshot()
+	// Dl* stay zero in the snapshot: Stats reads the account live.
 	c.lossPermille.Store(uint32(c.loss.share * 1000))
 	c.mu.Lock()
 	st.Streams = len(c.streams)
@@ -782,6 +840,7 @@ func (c *Conn) run() {
 		select {
 		case <-c.in.ready:
 			c.turns[0]++
+			c.pktPending++
 			// All that waits was here by now: the clock read again would only
 			// add to a packet's round trip the time the others took.
 			now := time.Now()
@@ -807,25 +866,60 @@ func (c *Conn) run() {
 			}
 		case <-c.wake:
 			c.turns[2]++
+			c.wakePending++
 		case <-c.pingReq:
 			c.turns[2]++
+			c.wakePending++
 			c.pingDue = true
 		case r := <-c.dumpReq:
 			r <- c.dump(time.Now())
 		case <-t.C:
 			c.turns[1]++
+			TimerTurns.Add(1)
 		case <-c.done:
 			return
+		}
+		// The monitor counter is flushed in batches: an atomic add a
+		// turn was hot-path work for a number read on demand.
+		if c.turnsPending++; c.turnsPending >= 32 {
+			LoopTurns.Add(c.turnsPending)
+			PacketTurns.Add(c.pktPending)
+			WakeTurns.Add(c.wakePending)
+			c.turnsPending, c.pktPending, c.wakePending = 0, 0, 0
 		}
 		now := time.Now()
 		c.look()
 		c.onTimers(now)
 		c.sendAll(now)
-		c.reap()
+		// Backlog, not sendable alone: wantSend is false while the
+		// peer's window holds bytes that are waiting, and a report
+		// that opens room (cwnd, credit) must still wake the loop
+		// for them or they stall until the next packet or timer.
+		// Backlog is as of the turn's start; a stale yes only
+		// costs a wakeup, and the next turn recounts.
+		// Cached, as nextDeadline already is: backlog (this turn's
+		// count) covers unsent data, and the rest sendable/ctrl/
+		// probes/supply/dgWait cover; walking every stream again
+		// here was a second map walk and lock a stream a turn.
+		c.wakeWanted.Store(c.backlog > 0 || c.wantSendCached())
+		if now.Sub(c.lastReap) >= 100*time.Millisecond {
+			c.lastReap = now
+			c.reap()
+		}
 		c.publish()
 		if c.live == 0 && len(c.store.slots) == 0 {
 			c.spare.b, c.spare.least, c.most = nil, 0, 0 // nothing is under way: the memory is given back
-		} else if now.Sub(c.trimmed) >= time.Second {
+		} else if now.Sub(c.trimmed) >= time.Second && now.Sub(c.lastRecv) >= 2*time.Second {
+			// Trimming by the fewest spare there have been is for
+			// giving memory back between bursts. While packets
+			// arrive the count is drawn to nothing by take
+			// topping the inbox up, so the least is no measure
+			// of surplus: trimming then threw the whole pool
+			// away each second of a download, and the next
+			// second's packets allocated theirs anew -- about
+			// a byte allocated a byte delivered. The pool is
+			// capped by most either way; it is trimmed once
+			// the wire has been quiet.
 			c.spare.trim()
 			c.trimmed, c.most = now, c.most/2
 		}
@@ -889,7 +983,9 @@ func (c *Conn) onPacket(p []byte, now time.Time) (kept bool) {
 		}
 		if isMember {
 			kept = c.store.slot(pn) != nil // below the watermark none is
-			c.setOf(of).got++
+			set := c.setOf(of)
+			set.got++
+			set.ver++
 		}
 	}
 	// The sender waits to hear of a number given up, and of one it was told
@@ -983,7 +1079,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			}
 		case fStream:
 			if s := c.peerStream(f.id); s != nil {
-				c.onStreamData(s, f.off, f.data, f.fin)
+				c.onStreamData(s, f.off, f.data, f.fin, now)
 			} else {
 				c.lateData(f.id, f.off+uint64(len(f.data)))
 			}
@@ -1054,9 +1150,13 @@ func (c *Conn) stream(id uint64) *Stream {
 
 // peerStream finds a stream by number, making one when the peer opens it.
 func (c *Conn) peerStream(id uint64) *Stream {
+	if id != 0 && id == c.lastPeerID && c.lastPeer != nil {
+		return c.lastPeer // reap clears this when it forgets the stream
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s := c.streams[id]; s != nil {
+		c.lastPeerID, c.lastPeer = id, s
 		return s
 	}
 	peerOdd := !c.cfg.Client
@@ -1077,10 +1177,11 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	}
 	s := newStream(c, id, "", false)
 	c.streams[id] = s
+	c.lastPeerID, c.lastPeer = id, s
 	return s
 }
 
-func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
+func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool, now time.Time) {
 	end := off + uint64(len(data))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1115,6 +1216,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	// fill a known hole are recovered, other new bytes direct, a pure
 	// repeat nothing. A FIN-only frame is not counted, but its extent
 	// can reveal a hole, so it still updates the holes below.
+	readableBefore := s.readQ.len() > 0 || (s.finRecv && s.recvNext >= s.recvFinOff)
 	newBytes, fillsHole := false, false
 	if len(data) > 0 {
 		newBytes, fillsHole = s.dlClassify(off, end)
@@ -1154,7 +1256,10 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 			}
 		}
 	}
-	missingDelta := c.dlUpdateHoles(s, off, end, extent0, time.Now())
+	missingDelta := c.dlUpdateHoles(s, off, end, extent0, now) // the turn's clock, not a fresh read a frame
+	// One dl lock for the whole frame's accounting and the closed
+	// check (was up to three).
+	c.dl.mu.Lock()
 	if !newBytes && missingDelta != 0 {
 		// No classification, but the charge itself moved: land it so
 		// no charge is orphaned from the holes it was for.
@@ -1163,9 +1268,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 				c.dlRebuilt.missingDelta += missingDelta
 			}
 		} else {
-			c.dl.mu.Lock()
 			c.dlAddMissingLocked(missingDelta)
-			c.dl.mu.Unlock()
 		}
 	}
 	if newBytes {
@@ -1177,23 +1280,24 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 				c.dlRebuilt.newData = true
 				c.dlRebuilt.missingDelta += missingDelta
 			}
-			c.dl.mu.Lock()
 			c.dl.frameBytes += uint64(len(data))
 			c.dl.frameCount++
-			c.dl.mu.Unlock()
 		} else {
-			c.dl.mu.Lock()
 			c.dlApplyLocked(fillsHole, missingDelta, len(data))
-			c.dl.mu.Unlock()
 		}
 	}
-	c.dl.mu.Lock()
 	closed := c.dl.closed
 	c.dl.mu.Unlock()
 	if closed {
 		c.dlFinalizeStream(s)
 	}
-	s.cond.Broadcast()
+	if !readableBefore && (s.readQ.len() > 0 || (s.finRecv && s.recvNext >= s.recvFinOff)) {
+		// Only data becoming readable can unblock a reader (Read
+		// never waits while readQ is non-empty). Broadcasting on
+		// every new-bytes frame woke the synth reader for frames
+		// held behind a hole, to contend on s.mu and sleep again.
+		s.cond.Broadcast()
+	}
 }
 
 // look takes the path's account as it stands: what the connection sends by
@@ -1234,8 +1338,23 @@ func (c *Conn) rtt() time.Duration {
 }
 
 // Wake has the connection's loop take a turn: for when the path's account
-// has heard a report, which may let more go.
-func (c *Conn) Wake() { c.signal() }
+// has heard a report, which may let more go. A receiving connection with
+// nothing waiting to send gains nothing from the turn -- the account is
+// read at the next packet's turn regardless -- and reports arriving on
+// non-stream datagrams were waking it hundreds of times in a download.
+// The loop says at each turn's end whether a report could let anything
+// go; only then does Wake signal. Anything newly queued signals for
+// itself (Write, datagrams), so nothing waits on a stale no.
+func (c *Conn) Wake() {
+	// dgWait beside wakeWanted: a datagram queued after the turn
+	// that last set wakeWanted is in the backlog only from the next
+	// turn's count, and a report opening the window for it must not
+	// be gated on that stale no. (SendDatagram signals for itself;
+	// this is for the report that follows it.)
+	if c.wakeWanted.Load() || c.dgWait.Load() {
+		c.signal()
+	}
+}
 
 func (c *Conn) onFramesAcked(p *sentPacket) {
 	for _, f := range p.frames {
@@ -1310,7 +1429,11 @@ func (c *Conn) pto() time.Duration {
 	if 4*v < time.Millisecond {
 		v = time.Millisecond / 4
 	}
-	return (srtt + 4*v + c.cfg.MaxAckDelay) << c.ptoCount
+	// 3290: cap the backoff at twice the base PTO. Unbounded
+	// doubling made a lost tail wait 1s, then 2s, then 2.5s;
+	// probes stay bounded (maxPTOProbes + poke<=16) and only
+	// while bytes are unsettled, so this cannot spin idle.
+	return (srtt + 4*v + c.cfg.MaxAckDelay) << min(c.ptoCount, 1)
 }
 
 func (c *Conn) onTimers(now time.Time) {
@@ -1348,7 +1471,14 @@ func (c *Conn) onTimers(now time.Time) {
 func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	next := now.Add(time.Hour)
 	consider := func(t time.Time) {
-		if !t.IsZero() && t.Before(next) {
+		// Only future deadlines arm the timer. A deadline already past
+		// was attempted this turn (onTimers/sendAll) and could not
+		// progress -- a shut window, a report with nothing to ride,
+		// pacing holding. Waking again for it spins (the old 200µs
+		// floor was up to 5000 turns a second); what unblocks it is
+		// a packet arriving or a write, and both wake the loop by
+		// channel at once. Sleep until the next thing falls due.
+		if t.After(now) && t.Before(next) {
 			next = t
 		}
 	}
@@ -1367,14 +1497,11 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	mp := c.cfg.MaxPacket()
-	if c.wantSend() && c.windowOpen(mp) {
+	if c.wantSendCached() && c.windowOpen(mp) {
 		consider(c.paceWake())
 	}
 	d := next.Sub(now)
-	if d < 0 {
-		d = 0
-	}
-	if mp < minPacketBytes && d < noPacketPoll {
+	if mp < minPacketBytes && d > noPacketPoll {
 		// No packet can go: the tunnel under the connection is between
 		// links. What is due stays due, and with nothing to send it by the
 		// loop came straight back, a processor's worth for as long as that
@@ -1451,6 +1578,14 @@ func (c *Conn) reporting() {
 }
 
 func (c *Conn) wantSend() bool {
+	if c.sendable {
+		// As of this turn's start; a stale yes only costs a wakeup, and
+		// the next turn recounts. Backlog alone is not enough: bytes
+		// held by the peer's stream window cannot go however often the
+		// loop wakes, and paceWake in the past then spun it every
+		// 200µs until the window opened.
+		return true
+	}
 	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
 		return true
 	}
@@ -1470,6 +1605,22 @@ func (c *Conn) wantSend() bool {
 		}
 	}
 	return false
+}
+
+// wantSendCached is wantSend as of this turn's queueWindowUpdates,
+// without walking every stream again: sendable already says whether
+// a stream could send then (data, a FIN, an unopened stream), and
+// the rest is what the loop itself queued. Anything queued since --
+// a Write, an Open, a datagram -- signals the loop's wake for
+// itself, and a report that opens room arrives as a packet, which
+// wakes it too; so a stale no here only leaves the pacing deadline
+// unarmed for work that will wake the loop when it is queued.
+// nextDeadline, at every turn's end, is the caller: wantSend's
+// stream walk there was fixed cost a download turn paid for a
+// receiver with nothing to send.
+func (c *Conn) wantSendCached() bool {
+	return c.sendable || len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue ||
+		len(c.supply) > 0 || c.dgWait.Load()
 }
 
 func (c *Conn) sendAll(now time.Time) {
@@ -1504,10 +1655,22 @@ func (c *Conn) sendAll(now time.Time) {
 	if mp < minPacketBytes {
 		return
 	}
-	c.turn = c.list(c.turn[:0])
+	// c.turn is queueWindowUpdates' snapshot of the streams, taken
+	// at this turn's start: listing them again here was a second
+	// map walk and lock a turn for the same set. A stream opened
+	// since signals its own wake and is in the next turn's list.
 	for i := 0; i < 1024; i++ {
 		c.reporting()
-		probe := c.probesDue > 0
+		// A stripe's poke repairs go whatever the window and pacing
+		// say, as the probe timeout's own packets do: they are sized
+		// to rebuild a packet (stripeProbe: four symbols and up, two
+		// to a packet), and only the first maxPTOProbes of them
+		// bypassing left a tail short of symbols until the next
+		// probe timeout, twice as far off each time -- the window
+		// being full of the very packets that were lost. Bounded by
+		// the poke itself (at most 16 half-size symbols, and only
+		// after a probe timeout or for the one prompt repair).
+		probe := c.probesDue > 0 || (len(c.supply) > 0 && c.supply[0].poke > 0)
 		cwndOK := c.windowOpen(mp)
 		if !probe && !(cwndOK && c.paceMaySend(now)) {
 			if c.ackNow {
@@ -1540,7 +1703,7 @@ func (c *Conn) sendAll(now time.Time) {
 			}
 			return
 		}
-		if probe && eliciting {
+		if probe && eliciting && c.probesDue > 0 {
 			c.probesDue--
 		}
 		if !eliciting {
@@ -1597,7 +1760,8 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() && withData)) && !c.arr.topAt.IsZero() {
-		ack := c.appendReport(nil, now)
+		ack := c.appendReport(c.reportScratch[:0], now)
+		c.reportScratch = ack
 		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket) || (need > 0 && n+need > maxPacket-memberRoom) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the
@@ -1806,13 +1970,16 @@ func (c *Conn) sendFailed(now time.Time, n int, err error) {
 // nothing was renewed.
 func (c *Conn) queueWindowUpdates(now time.Time) {
 	c.backlog = 0
+	c.sendable = false
+	left := c.creditLeft()
 	rtt := c.rtt()
 	renew := max(c.free()/windowStep, 1) // by the last turn's count of what was read: no more than now
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.turn[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
+	c.turn = ss // sendAll's fill takes its streams from here
 	c.mu.Unlock()
 	var consumed uint64
 	var resets []*Stream
@@ -1824,6 +1991,9 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		consumed += s.consumedTotal()
 		if !s.resetSent && !s.resetRecv {
 			c.backlog += s.finOff() - s.sendNext
+		}
+		if !c.sendable && s.hasSendable(left) {
+			c.sendable = true
 		}
 		s.readerPace(now, rtt)
 		s.step = renew
@@ -1996,6 +2166,9 @@ func (c *Conn) reap() {
 		if done {
 			c.connConsumedBase += consumed
 			delete(c.streams, id)
+			if id == c.lastPeerID {
+				c.lastPeerID, c.lastPeer = 0, nil
+			}
 			c.forgotten[id] = goneStream{time.Now(), high}
 		}
 	}

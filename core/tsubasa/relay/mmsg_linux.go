@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -137,15 +138,24 @@ func (s *mmsgScratch) sendBatchUDP(c *net.UDPConn, bufs [][]byte, segment bool) 
 	return sent, opErr
 }
 
+// recvScratch is one wire reader's reusable recvmmsg storage.
+type recvScratch struct {
+	msgs [recvBatchMax]unix.Mmsghdr
+	iovs [recvBatchMax]unix.Iovec
+	raw  syscall.RawConn // cached: SyscallConn a drain was a lookup a batch
+}
+
 // recvBatchUDP drains up to len(bufs) datagrams already waiting on c
 // into bufs[0:] with one recvmmsg, returning their lengths in lens.
 // It never waits: nothing waiting is (0, nil).
-func recvBatchUDP(c *net.UDPConn, bufs [][]byte, lens []int) (int, error) {
+func (s *recvScratch) recvBatchUDP(c *net.UDPConn, bufs [][]byte, lens []int) (int, error) {
 	if len(bufs) == 0 {
 		return 0, nil
 	}
-	msgs := make([]unix.Mmsghdr, len(bufs))
-	iovs := make([]unix.Iovec, len(bufs))
+	msgs := s.msgs[:len(bufs)]
+	iovs := s.iovs[:len(bufs)]
+	clear(msgs)
+	clear(iovs)
 	for i, b := range bufs {
 		if len(b) > 0 {
 			iovs[i].Base = &b[0]
@@ -154,13 +164,16 @@ func recvBatchUDP(c *net.UDPConn, bufs [][]byte, lens []int) (int, error) {
 		msgs[i].Hdr.Iov = &iovs[i]
 		msgs[i].Hdr.SetIovlen(1)
 	}
-	raw, err := c.SyscallConn()
-	if err != nil {
-		return 0, err
+	if s.raw == nil {
+		raw, err := c.SyscallConn()
+		if err != nil {
+			return 0, err
+		}
+		s.raw = raw
 	}
 	got := 0
 	var opErr error
-	cerr := raw.Control(func(fd uintptr) {
+	cerr := s.raw.Control(func(fd uintptr) {
 		for {
 			n, _, errno := unix.Syscall6(unix.SYS_RECVMMSG, fd,
 				uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)),
@@ -202,4 +215,3 @@ func gsoRefusedErr(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) ||
 		errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
-

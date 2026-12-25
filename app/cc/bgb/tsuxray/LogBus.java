@@ -186,12 +186,16 @@ public final class LogBus {
         }
     }
 
+    private static final SimpleDateFormat STAMP_FMT =
+            new SimpleDateFormat("HH:mm:ss", Locale.US);
+
     private static String stamp(String line) {
         // 墙钟 + 单调时钟 (elapsedRealtime 毫秒): 竞态验收按
         // 单调时间排序, 墙钟跳变/跨进程广播乱序可判读。
-        return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
-                + " [mono=" + SystemClock.elapsedRealtime() + "] "
-                + line;
+        // 格式器复用 (旧版每行 new 一个), 同步防多线程串格式。
+        String time;
+        synchronized (STAMP_FMT) { time = STAMP_FMT.format(new Date()); }
+        return time + " [mono=" + SystemClock.elapsedRealtime() + "] " + line;
     }
 
     public static synchronized void setListener(Listener l) { listener = l; }

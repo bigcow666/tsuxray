@@ -275,9 +275,11 @@ public class MainActivity extends Activity {
     private JSONArray nodes = new JSONArray();
     private int nodeSel = 0;
 
-    private final View[] pages = new View[8]; // home, nodes, log, settings, apps, xray cores, yamabiko cores, backup
+    private final View[] pages = new View[8];
+    // home, nodes, log, settings, apps, xray cores, yamabiko cores, backup
+    private FrameLayout pageContainer; // 只挂当前页, 隐藏页摘下不常驻
     private final Button[] tabBtns = new Button[4];
-    private int curTab = 0;
+    private volatile int curTab = 0;
     private boolean backCallbackActive = false; // API 33+ 预测性返回回调已注册
 
     // home
@@ -286,7 +288,9 @@ public class MainActivity extends Activity {
     private TextView lossLabel, recoveredLabel;
     private LinearLayout pathsCard, pathsRows;
     private TextView pathsActiveLabel;
-    private String lastPathsJson = "";
+    private String lastPathsSig = null;
+    private JSONArray cachedPathsArr = null;
+    private volatile String cachedPathsSig = "";
     private LinearLayout udpSwitchRow;
     private Button udpSwitchBtn;
     private boolean manualUdpSwitchPending = false;
@@ -370,6 +374,14 @@ public class MainActivity extends Activity {
     private AppAdapter appAdapter;
 
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
+    // control 轮询复用单线程, 不再每 3 秒 new Thread (线程创建/
+    // 销毁与栈分配)。单线程也天然串行, 慢请求不堆积。
+    private final java.util.concurrent.ExecutorService statusPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "status-poll");
+                t.setDaemon(true);
+                return t;
+            });
     private long lastRx = -1, lastTx = -1, lastTime = 0;
     // 隧道延迟只靠 control stats (tsubasa 恒集成 TUN 无 SOCKS
     // 监听, 不做 SOCKS 探针兜底)。
@@ -379,7 +391,6 @@ public class MainActivity extends Activity {
     private volatile String cachedLoss = "--";
     private volatile String cachedRecovered = "--";
     private volatile String cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
-    private volatile String cachedPathsJson = "";
     private volatile String cachedRtt = "--";
     // 统计代次: 切节点/重启/停止时递增, 旧轮询线程结果作废,
     // 防旧会话统计覆盖新会话显示。
@@ -532,6 +543,7 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
+        LogBus.add("[版本] TsuXray 0.2.0.0 (3340正式包)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -576,6 +588,7 @@ public class MainActivity extends Activity {
         });
 
         FrameLayout container = new FrameLayout(this);
+        pageContainer = container;
         container.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         pages[0] = buildHomePage();
@@ -586,7 +599,11 @@ public class MainActivity extends Activity {
         pages[5] = buildXrayCorePage();
         pages[6] = buildYamabikoCorePage();
         pages[7] = buildBackupPage();
-        for (View p : pages) container.addView(p);
+        // 隐藏页不挂载: gfxinfo 实测 8 页全挂 230 views/410kB render nodes,
+        // 单帧中位 8ms。只挂初始页, showTab 换挂, 控件引用/状态/滚动位置保留。
+        container.addView(pages[savedInstanceState == null ? 0
+                : Math.max(0, Math.min(pages.length - 1,
+                        savedInstanceState.getInt("tab", 0)))]);
         root.addView(container);
 
         // 启动/停止大按钮固定在主页底部, 选项卡上方, 只在主页显示
@@ -602,7 +619,7 @@ public class MainActivity extends Activity {
         toggleButton.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        toggleButton.setElevation(dp(4));
+        // 无 elevation 阴影: 每帧阴影合成是单帧 8ms/GPU6-7ms 成本之一, 颜色边框不变
         toggleButton.setLetterSpacing(0.08f);
         toggleButton.setOnClickListener(v -> toggle());
         toggleBar.addView(toggleButton);
@@ -612,7 +629,7 @@ public class MainActivity extends Activity {
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setBackgroundColor(TABBG);
         tabBar.setPadding(dp(12), dp(4), dp(12), dp(6));
-        tabBar.setElevation(dp(8));
+        // 无 elevation 阴影: 每帧阴影合成是单帧 8ms/GPU6-7ms 成本之一, 颜色边框不变
         String[] tabs = {"⌂\n主页", "⬢\n节点", "☰\n日志", "⚙\n设置"};
         for (int i = 0; i < 4; i++) {
             Button b = new Button(this);
@@ -643,13 +660,11 @@ public class MainActivity extends Activity {
         // 后台不做 UI append (日志在 LogBus 里, 回前台 onResume 重建);
         // 不再每条 refreshHome, 主页靠 1 秒 tick 刷新。
         LogBus.setListener(line -> {
-            if (!activityResumed) return;
-            runOnUiThread(() -> {
-                // 日志页不可见时不 append/滚动: 每条日志都触发
-                // 整窗 relayout, 会打断设置页输入/粘贴。回日志页
-                // showTab 时 rebuildLogView 全量补上, 不丢行。
-                if (activityResumed && curTab == 2) appendLog(line);
-            });
+            // 日志页不可见时连 UI 线程都不投递 (旧版每行 post 一个
+            // runnable 到主线程再判 tab)。日志在 LogBus 里照常存,
+            // 回日志页 showTab 时 rebuildLogView 全量补上, 不丢行。
+            if (!activityResumed || curTab != 2) return;
+            queueLogLine(line);
         });
 
         if (Build.VERSION.SDK_INT >= 33
@@ -711,7 +726,11 @@ public class MainActivity extends Activity {
         inner.setOrientation(LinearLayout.VERTICAL);
         inner.setPadding(dp(20), dp(20), dp(20), dp(20));
         ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(BG);
+        // 不设背景 (根布局已有 BG, 重复全屏背景是 overdraw);
+        // 关滚动条/边缘发光: 淡出动画是突发帧来源, 滚动功能不变。
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setHorizontalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
         sv.addView(inner);
         sv.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -722,7 +741,6 @@ public class MainActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(16), dp(10), dp(16), dp(6));
-        page.setBackgroundColor(BG);
         page.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -730,7 +748,7 @@ public class MainActivity extends Activity {
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         headRow.setGravity(Gravity.CENTER_VERTICAL);
         headRow.setPadding(dp(4), 0, dp(4), dp(8));
-        TextView title = text("TsuXray", 22, TXT, true);
+        TextView title = text("TsuXray 激进", 22, TXT, true);
         title.setLetterSpacing(-0.01f);
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -746,7 +764,7 @@ public class MainActivity extends Activity {
         LinearLayout stateCard = new LinearLayout(this);
         stateCard.setOrientation(LinearLayout.VERTICAL);
         stateCard.setBackground(rounded(CARD, dp(20)));
-        stateCard.setElevation(dp(2));
+        // 无 elevation 阴影: 每帧阴影合成是单帧 8ms/GPU6-7ms 成本之一, 颜色边框不变
         stateCard.setPadding(dp(16), dp(12), dp(16), dp(12));
         LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -821,11 +839,45 @@ public class MainActivity extends Activity {
         switchBtn.setLayoutParams(swlp);
         switchBtn.setOnClickListener(v -> showNodePicker());
         stateCard.addView(switchBtn);
+        // 10秒监控默认隐藏: 连点首页标题5次显示; 只存实例状态
+        // 不落盘, 下次打开 App 依旧隐藏。
+        final Button monitorBtn = new Button(this);
+        monitorBtn.setText("10秒监控");
+        monitorBtn.setTextSize(14 * uiScale);
+        monitorBtn.setBackground(rippleBg(FIELD, dp(16)));
+        monitorBtn.setTextColor(ACCENT);
+        monitorBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        monitorBtn.setMinHeight(dp(40));
+        monitorBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams monlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        monlp.topMargin = dp(8);
+        monitorBtn.setLayoutParams(monlp);
+        monitorBtn.setOnClickListener(v -> runMonitor(monitorBtn));
+        monitorBtn.setVisibility(View.GONE);
+        stateCard.addView(monitorBtn);
+        final int[] titleTaps = {0};
+        final long[] lastTitleTap = {0};
+        title.setOnClickListener(v -> {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastTitleTap[0] > 2000) titleTaps[0] = 0;
+            lastTitleTap[0] = now;
+            if (++titleTaps[0] >= 5) {
+                titleTaps[0] = 0;
+                monitorBtn.setVisibility(View.VISIBLE);
+            }
+        });
         stateCard.setOnClickListener(v -> showNodePicker());
 
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
-        speedView = statCell(stats, "速度", "--", null);
+        speedView = statCell(stats, "速度 MB/s", "↑--\n↓--", null);
+        // 速度上下两行: 关单行/截断, 最多两行, 其余格不动。
+        speedView.setSingleLine(false);
+        speedView.setMaxLines(2);
+        speedView.setEllipsize(null);
+        speedView.setTextSize(10 * uiScale); // 两行初始字号同 setSpeedText 首档, 首刷前也不裁 ↓
         // 分开显示: 下行/已补回大格并排, 残余/上行/上行TCP
         // 小字单列, 不合并线损。
         TextView[] lossLabelOut = new TextView[1];
@@ -844,6 +896,14 @@ public class MainActivity extends Activity {
         page.addView(stats);
 
         homeLossNote = text("上行丢包 -- · 残余 -- · 上行TCP丢包 --", 11, SUB, false);
+        homeLossNote.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        homeLossNote.setSingleLine(true);
+        // 固定字号: AutoSize 每帧重做字号二分测量并可能改行高触发
+        // 整页 relayout, 是面板 RenderThread 偏高嫌疑; 小字行文本
+        // 长度基本固定, 10sp 不截断。
+        homeLossNote.setTextSize(10 * uiScale);
         homeLossNote.setGravity(Gravity.CENTER);
         homeLossNote.setPadding(dp(4), 0, dp(4), dp(6));
         page.addView(homeLossNote);
@@ -852,7 +912,7 @@ public class MainActivity extends Activity {
         pathsCard = new LinearLayout(this);
         pathsCard.setOrientation(LinearLayout.VERTICAL);
         pathsCard.setBackground(rounded(CARD, dp(24)));
-        pathsCard.setElevation(dp(2));
+        // 无 elevation 阴影: 每帧阴影合成是单帧 8ms/GPU6-7ms 成本之一, 颜色边框不变
         pathsCard.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -889,7 +949,9 @@ public class MainActivity extends Activity {
         // 断开按钮仍固定在 toggleBar。fillViewport 让内容不足一屏
         // 时仍铺满, 原一屏观感不变。
         ScrollView homeScroll = new ScrollView(this);
-        homeScroll.setBackgroundColor(BG);
+        homeScroll.setVerticalScrollBarEnabled(false);
+        homeScroll.setHorizontalScrollBarEnabled(false);
+        homeScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         homeScroll.setFillViewport(true);
         homeScroll.addView(page);
         homeScroll.setLayoutParams(new FrameLayout.LayoutParams(
@@ -898,28 +960,107 @@ public class MainActivity extends Activity {
         return homeScroll;
     }
 
+    private volatile boolean monitoring = false;
+
+    private void runMonitor(Button btn) {
+        if (monitoring) return;
+        monitoring = true;
+        btn.setEnabled(false);
+        btn.setText("监控中10秒...");
+        LogBus.add("[监控] 开始: App主进程 + :tun核心进程 同采10秒");
+        try {
+            Intent i = new Intent(TunService.ACTION_MONITOR);
+            i.setClass(this, TunService.class);
+            startService(i);
+        } catch (Exception e) {
+            LogBus.add("[监控] :tun监控启动失败: " + e);
+        }
+        Thread t = new Thread(() -> {
+            java.util.Map<String, long[]> traffic0 = Diagnostics.tunTraffic();
+            for (String line : Diagnostics.sampleProcess(
+                    "App主进程面板", Process.myPid(), 10)) {
+                LogBus.add(line);
+            }
+            java.util.Map<String, long[]> traffic1 = Diagnostics.tunTraffic();
+            String bestName = "";
+            long bestRx = -1, bestRxP = 0, bestTx = 0, bestTxP = 0;
+            for (java.util.Map.Entry<String, long[]> e : traffic1.entrySet()) {
+                long[] before = traffic0.getOrDefault(e.getKey(), new long[4]);
+                long rx = e.getValue()[0] - before[0];
+                if (rx > bestRx) {
+                    bestName = e.getKey(); bestRx = rx;
+                    bestRxP = e.getValue()[1] - before[1];
+                    bestTx = e.getValue()[2] - before[2];
+                    bestTxP = e.getValue()[3] - before[3];
+                }
+            }
+            if (bestName.isEmpty()) {
+                LogBus.add("[监控] tun流量: /proc/net/dev未暴露tun接口");
+            } else {
+                LogBus.add("[监控] tun流量 " + bestName + " 下行 "
+                        + Diagnostics.mib(bestRx) + "/" + bestRxP + "包 上行 "
+                        + Diagnostics.mib(bestTx) + "/" + bestTxP + "包");
+            }
+            LogBus.add("[监控] 对比: 空闲目标1-3%单核; 下载对比2130约29.6Mbps/49.2%/0.139");
+            runOnUiThread(() -> {
+                monitoring = false;
+                btn.setEnabled(true);
+                btn.setText("10秒监控");
+            });
+        }, "tsu-ui-monitor");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // 主页四格统一排版: 等宽 (weight 1) 等高, 同圆角同底色
+    // 同间距, 数值在上等宽字体居中, 标签小字在下同字号
+    // (速度描述放下方, 四格统一标签在下才对齐)。
+    // 高度是 3150 以前的矮长方形 (圆角 20, 不加大边框):
+    // 上下内边距 4dp + 数值区 30dp + 标签, 总高与改前相同
+    // (内边距让出 2dp 给数值区), 速度 ↑↓ 两行完整显示
+    // 不裁切: 10sp + 行距 0.9 倍, 两行约 22dp, 系统字体
+    // 放大与 uiScale 叠加也留有余量 (改前 11.5sp 两行贴满
+    // 28dp, ↓ 行被裁)。
     private TextView statCell(LinearLayout parent, String label, String value,
                               TextView[] labelOut) {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(Gravity.CENTER);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setBackground(rounded(CARD, dp(20)));
-        cell.setElevation(dp(2));
-        cell.setPadding(dp(4), dp(8), dp(4), dp(8));
+        // statCell 无阴影 (见 stateCard 注)
+        cell.setPadding(dp(4), dp(4), dp(4), dp(4));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         lp.leftMargin = dp(4);
         lp.rightMargin = dp(4);
         cell.setLayoutParams(lp);
+        TextView l = text(label, 10, SUB, false);
+        l.setSingleLine(true);
+        l.setGravity(Gravity.CENTER);
+        l.setLetterSpacing(0.04f);
+        l.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = dp(1);
+        l.setLayoutParams(llp);
         TextView v = text(value, 14, GOOD, true);
+        // 固定满宽: 每秒速度/延迟文字变化只重绘本格, 不再因
+        // WRAP_CONTENT 宽度变化触发整页 measure/relayout。
+        // 数值区四格同高固定 30dp: 速度 ↑↓ 两行 (10sp, 行距
+        // 0.9) 与单行数值 (14sp) 都在同一高度内垂直居中,
+        // 总高与基线对齐, 位数变化不撑框不跳动。
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
+        v.setLayoutParams(vlp);
         v.setGravity(Gravity.CENTER);
         v.setTypeface(Typeface.MONOSPACE);
         v.setSingleLine(true);
+        v.setLineSpacing(0f, 0.9f);
+        v.setIncludeFontPadding(false);
+        // 不用 AutoSize (每秒文本变化重测字号+可能整页 relayout);
+        // 速度格超长数字由 setSpeedText 按长度分档字号防截断。
         cell.addView(v);
-        TextView l = text(label, label.length() > 6 ? 9 : 10, SUB, false);
-        l.setSingleLine(true);
-        l.setGravity(Gravity.CENTER);
-        l.setPadding(0, dp(2), 0, 0);
         cell.addView(l);
         if (labelOut != null) labelOut[0] = l;
         parent.addView(cell);
@@ -1062,7 +1203,9 @@ public class MainActivity extends Activity {
         logView.setTextIsSelectable(true);
         logScroll = new ScrollView(this);
         logScroll.setBackground(rounded(CARD, dp(24)));
-        logScroll.setElevation(dp(2));
+        logScroll.setVerticalScrollBarEnabled(false);
+        logScroll.setHorizontalScrollBarEnabled(false);
+        logScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         logScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
         logScroll.addView(logView);
         logScroll.setLayoutParams(new LinearLayout.LayoutParams(
@@ -4049,13 +4192,18 @@ public class MainActivity extends Activity {
             toggleBar.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         }
         saveSettingsQuiet();
-        for (int i = 0; i < pages.length; i++)
-            pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-        if (changed && idx < pages.length) {
+        // 只挂当前页, 其余摘下: 隐藏页不进 view hierarchy,
+        // 不参与 traversal/合成。切页无 220ms 动画 (120Hz 下
+        // 一次切页约 26 帧突发, gfxinfo 成串帧来源之一)。
+        if (pageContainer != null && idx < pages.length) {
             View pg = pages[idx];
-            pg.setAlpha(0f);
-            pg.setTranslationY(dp(14));
-            pg.animate().alpha(1f).translationY(0f).setDuration(220).start();
+            if (pg.getParent() != pageContainer) {
+                pageContainer.removeAllViews();
+                pg.setVisibility(View.VISIBLE);
+                pg.setAlpha(1f);
+                pg.setTranslationY(0f);
+                pageContainer.addView(pg);
+            }
         }
         for (int i = 0; i < 4; i++) {
             tabBtns[i].setTextColor(i == idx ? ACCENT : SUB);
@@ -4075,20 +4223,113 @@ public class MainActivity extends Activity {
         }
     }
 
+    // 面板省电: 值没变不 setText/setTextColor/setVisibility。
+    // TextView.setText 即使同值也触发 requestLayout+整窗 relayout,
+    // 每秒 tick 无条件刷十余个控件是前台 10.6% 单核的主因之一。
+    private static void setTextIfChanged(TextView v, String t) {
+        if (v == null) return;
+        CharSequence cur = v.getText();
+        if (cur == null ? t != null : !cur.toString().equals(t)) v.setText(t);
+    }
+    // 速度格: 上下两行 (↑上行/↓下行, 单位 MB/s 在标签),
+    // 按最长行长度分档字号防截断 (替代 AutoSize), 档位不变
+    // 不调 setTextSize; 量化后同档字符串不变, setTextIfChanged
+    // 不重绘, 面板不回升常驻刷新。
+    private int lastSpeedTier = -1;
+    private void setSpeedText(String t) {
+        if (speedView == null) return;
+        int len = 0;
+        if (t != null) {
+            // 两行补齐等宽 (空格补在箭头后): 等宽字体下箭头与
+            // 小数点上下对齐, 数字变化不左右跳。
+            String[] lines = t.split("\n", -1);
+            for (String line : lines) len = Math.max(len, line.length());
+            if (lines.length == 2 && lines[0].length() != lines[1].length()) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 2; i++) {
+                    if (i > 0) sb.append('\n');
+                    String line = lines[i];
+                    sb.append(line.charAt(0));
+                    for (int k = line.length(); k < len; k++) sb.append(' ');
+                    sb.append(line.substring(1));
+                }
+                t = sb.toString();
+            }
+        }
+        // 速度两行 10sp + 行距 0.9 排进 30dp 数值区 (原长方形
+        // 总高不变), ↓ 行完整不裁; 超长才再降档防横向截断。
+        int tier = len <= 6 ? 0 : len <= 7 ? 1 : len <= 8 ? 2 : 3;
+        if (tier != lastSpeedTier) {
+            lastSpeedTier = tier;
+            float sp = tier == 0 ? 10f : tier == 1 ? 9.5f : tier == 2 ? 8.5f : 8f;
+            speedView.setTextSize(sp * uiScale);
+        }
+        setTextIfChanged(speedView, t);
+    }
+    // 字节差分 -> MB/s 量化文本: 0 显示 0.00, 非零但不足
+    // 0.01 显示 <0.01 不假 0; >=100 整数, >=10 一位小数,
+    // 其余两位小数。同档文本不变即不重绘。
+    private static String formatSpeedMBps(long deltaBytes, long dtMs) {
+        if (deltaBytes <= 0 || dtMs <= 0) return "0.00";
+        double mbps = deltaBytes * 1000.0 / dtMs / 1048576.0;
+        if (mbps < 0.005) return "<0.01";
+        if (mbps >= 100) return String.format(Locale.US, "%.0f", mbps);
+        if (mbps >= 10) return String.format(Locale.US, "%.1f", mbps);
+        return String.format(Locale.US, "%.2f", mbps);
+    }
+    private static void setColorIfChanged(TextView v, int c) {
+        if (v != null && v.getCurrentTextColor() != c) v.setTextColor(c);
+    }
+    private static void setVisIfChanged(View v, int vis) {
+        if (v != null && v.getVisibility() != vis) v.setVisibility(vis);
+    }
+    private String lastToggleKey = null;
+
     // 多路径轨道渲染: pathsJson 为 control paths 数组原文, 空/无数据整卡隐藏。
     // 只在 UI 线程调用; 内容没变不重建行, 避免每秒 tick 抖动。
-    private void renderPaths(String pathsJson) {
+    // 显示签名: id/死活/活跃/rtt/上丢包/下丢包(0.1% 量化)/
+    // 条宽占比(2% 量化)。计数 sent/received 本身不显示,
+    // 只影响条宽, 量化后签名不变就不重绘。
+    private static String pathsSignature(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return "";
+        long maxTotal = 1;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject pa = arr.optJSONObject(i);
+            if (pa == null) continue;
+            long total = Math.max(0, pa.optLong("sent", 0))
+                    + Math.max(0, pa.optLong("received", 0));
+            if (total > maxTotal) maxTotal = total;
+        }
+        StringBuilder sb = new StringBuilder(arr.length() * 24);
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject pa = arr.optJSONObject(i);
+            if (pa == null) { sb.append("x;"); continue; }
+            long total = Math.max(0, pa.optLong("sent", 0))
+                    + Math.max(0, pa.optLong("received", 0));
+            float frac = total <= 0 ? 0f
+                    : Math.max(0.04f, (float) total / maxTotal);
+            sb.append(pa.optInt("id", i)).append(',')
+              .append(pa.optBoolean("dead", false) ? 1 : 0)
+              .append(pa.optBoolean("active", false) ? 1 : 0).append(',')
+              .append(pa.optLong("rtt_ms", 0) / 50).append(',') // rtt 50ms 档: 抖动不整表重刷
+              .append(pa.has("loss") ? Math.round(pa.optDouble("loss", 0) * 100) : -1).append(',')
+              .append(pa.has("recv_loss") ? Math.round(pa.optDouble("recv_loss", 0) * 100) : -1).append(',')
+              .append(Math.round(frac * 20)).append(';');
+        }
+        return sb.toString();
+    }
+
+    // paths 数组直传渲染, 不再 paths.toString() 序列化后
+    // renderPaths 再 new JSONArray 解析一遍; 签名只含显示
+    // 相关字段的量化值, 签名不变直接返回 (每秒 tick 零成本)。
+    private void renderPaths(JSONArray arr, String sig) {
         if (pathsCard == null || curTab != 0) return;
-        String json = pathsJson == null ? "" : pathsJson;
-        if (json.equals(lastPathsJson)) return;
-        lastPathsJson = json;
-        JSONArray arr = null;
-        try {
-            if (!json.isEmpty()) arr = new JSONArray(json);
-        } catch (Exception ignored) {}
+        String s2 = sig == null ? "" : sig;
+        if (s2.equals(lastPathsSig)) return;
+        lastPathsSig = s2;
         if (arr == null || arr.length() == 0) {
-            pathsCard.setVisibility(View.GONE);
-            pathsRows.removeAllViews();
+            setVisIfChanged(pathsCard, View.GONE);
+            if (pathsRows.getChildCount() > 0) pathsRows.removeAllViews();
             return;
         }
         long maxTotal = 1;
@@ -4100,7 +4341,10 @@ public class MainActivity extends Activity {
             if (total > maxTotal) maxTotal = total;
         }
         int activeCount = 0;
-        pathsRows.removeAllViews();
+        // 行复用: 轨道数不变时只更新文字/条宽, 不每 3 秒
+        // removeAllViews 重建整表 (每行 7 个 View+drawable)。
+        boolean reuse = pathsRows.getChildCount() == arr.length();
+        if (!reuse) pathsRows.removeAllViews();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject pa = arr.optJSONObject(i);
             if (pa == null) continue;
@@ -4108,6 +4352,45 @@ public class MainActivity extends Activity {
             boolean active = pa.optBoolean("active", false) && !dead;
             if (active) activeCount++;
             int id = pa.optInt("id", i);
+            if (reuse) {
+                LinearLayout row = (LinearLayout) pathsRows.getChildAt(i);
+                setTextIfChanged((TextView) row.getChildAt(0), "轨道 " + (id + 1));
+                TextView status = (TextView) row.getChildAt(1);
+                setTextIfChanged(status, "● " + (dead ? "已死"
+                        : active ? "活跃" : "未用"));
+                setColorIfChanged(status, dead ? Color.rgb(220, 90, 90)
+                        : active ? GOOD : SUB);
+                long total = Math.max(0, pa.optLong("sent", 0))
+                        + Math.max(0, pa.optLong("received", 0));
+                float frac = total <= 0 ? 0f
+                        : Math.max(0.04f, (float) total / maxTotal);
+                frac = Math.round(frac * 20) / 20f; // 量化 5% 步进, 微变不重绘
+                FrameLayout bar = (FrameLayout) row.getChildAt(2);
+                View fill = bar.getChildAt(0);
+                // scaleX 是变换不是布局: 条宽变化只重绘, 不再
+                // 改 weight 触发整行/整页 relayout。
+                if (Math.abs(fill.getScaleX() - frac) > 0.001f) {
+                    fill.setScaleX(frac);
+                }
+                if (!Boolean.valueOf(active).equals(fill.getTag())) {
+                    fill.setTag(active);
+                    fill.setBackground(rounded(active ? GOOD : SUB, dp(3)));
+                }
+                long rttMs = pa.optLong("rtt_ms", 0);
+                setTextIfChanged((TextView) row.getChildAt(3),
+                        rttMs >= 10 && rttMs <= 5000 ? (Math.round(rttMs / 50.0) * 50) + " ms" : "--");
+                String upLoss = pa.has("loss")
+                        ? pctText(Math.max(0, Math.min(100,
+                                pa.optDouble("loss", 0) * 100)))
+                        : "--";
+                String downLoss = pa.has("recv_loss")
+                        ? pctText(Math.max(0, Math.min(100,
+                                pa.optDouble("recv_loss", 0) * 100)))
+                        : "--";
+                setTextIfChanged((TextView) row.getChildAt(4),
+                        "上" + upLoss + " 下" + downLoss);
+                continue;
+            }
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -4128,8 +4411,7 @@ public class MainActivity extends Activity {
                     + Math.max(0, pa.optLong("received", 0));
             float frac = total <= 0 ? 0f
                     : Math.max(0.04f, (float) total / maxTotal);
-            LinearLayout bar = new LinearLayout(this);
-            bar.setOrientation(LinearLayout.HORIZONTAL);
+            FrameLayout bar = new FrameLayout(this);
             bar.setBackground(rounded(FIELD, dp(3)));
             LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0,
                     dp(5), 1f);
@@ -4137,17 +4419,17 @@ public class MainActivity extends Activity {
             barLp.rightMargin = dp(10);
             bar.setLayoutParams(barLp);
             View fill = new View(this);
+            fill.setTag(active);
             fill.setBackground(rounded(active ? GOOD : SUB, dp(3)));
-            fill.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, frac));
+            fill.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            fill.setPivotX(0f);
+            fill.setScaleX(Math.round(frac * 50) / 50f);
             bar.addView(fill);
-            View rest = new View(this);
-            rest.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f - frac));
-            bar.addView(rest);
             row.addView(bar);
             long rttMs = pa.optLong("rtt_ms", 0);
-            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? rttMs + " ms" : "--",
+            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? (Math.round(rttMs / 50.0) * 50) + " ms" : "--",
                     11, TXT, false);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
@@ -4158,14 +4440,12 @@ public class MainActivity extends Activity {
             // (recv_loss, Go 新增字段, 老核心缺失显示 --)。两者均为
             // Go 瞬时衰减值 (τ≈15s) 原样显示。
             String upLoss = pa.has("loss")
-                    ? String.format(java.util.Locale.US, "%.1f%%",
-                            Math.max(0, Math.min(100,
-                                    pa.optDouble("loss", 0) * 100)))
+                    ? pctText(Math.max(0, Math.min(100,
+                            pa.optDouble("loss", 0) * 100)))
                     : "--";
             String downLoss = pa.has("recv_loss")
-                    ? String.format(java.util.Locale.US, "%.1f%%",
-                            Math.max(0, Math.min(100,
-                                    pa.optDouble("recv_loss", 0) * 100)))
+                    ? pctText(Math.max(0, Math.min(100,
+                            pa.optDouble("recv_loss", 0) * 100)))
                     : "--";
             TextView loss = text("上" + upLoss + " 下" + downLoss,
                     11, SUB, false);
@@ -4176,72 +4456,100 @@ public class MainActivity extends Activity {
             row.addView(loss);
             pathsRows.addView(row);
         }
-        pathsActiveLabel.setText(activeCount + "/" + arr.length() + " 条活跃");
-        pathsCard.setVisibility(View.VISIBLE);
+        setTextIfChanged(pathsActiveLabel, activeCount + "/" + arr.length() + " 条活跃");
+        setVisIfChanged(pathsCard, View.VISIBLE);
     }
 
     // 分开显示: 下行/已补回大格 + 残余/上行TCP 小字单列。
+    private boolean lossLabelsSized = false;
     private void updateLossLabels() {
-        if (lossLabel != null) {
-            lossLabel.setText("下行丢包");
-            lossLabel.setTextSize(9 * uiScale);
-        }
-        if (recoveredLabel != null) {
-            recoveredLabel.setText("已补回");
-            recoveredLabel.setTextSize(9 * uiScale);
+        setTextIfChanged(lossLabel, "下行丢包");
+        setTextIfChanged(recoveredLabel, "已补回");
+        if (!lossLabelsSized) {
+            lossLabelsSized = true;
+            if (lossLabel != null) lossLabel.setTextSize(9 * uiScale);
+            if (recoveredLabel != null) recoveredLabel.setTextSize(9 * uiScale);
         }
     }
 
-    private void refreshHome() {
+    private String lastHomeKey = null;
+
+    private void refreshHome() { refreshHome(true); }
+
+    // force=false 是每秒 tick 路径: 主页静态部分 (状态/节点/
+    // 规则/传输/按钮) 只在相关状态变化时才刷, 稳态 tick 直接
+    // 返回, 不再每秒拼 nodeSummary/读 prefs/逐控件比对。
+    // 速度/丢包/延迟/paths 是动态数, 由 pollStatus 单独刷,
+    // 不受此缓存影响, 数据新鲜度不变。用户动作/onResume/
+    // showTab 走 force=true 全刷。
+    private void refreshHome(boolean force) {
         // 主页不可见时不刷控件: 每秒 tick 的 setText 会触发整窗
         // relayout, 打断设置页输入。回主页 showTab 时刷新。
         if (homeState == null || curTab != 0) return;
-        updateLossLabels();
         boolean running = CoreService.running;
         boolean mismatch = running && LogBus.versionMismatch;
-        homeState.setText(mismatch ? "● 版本不符"
+        JSONObject n0 = selNode();
+        if (!force) {
+            String key = running + "/" + mismatch + "/" + nodeSel + "/"
+                    + (n0 == null ? "-" : n0.optString("remark", "") + "|"
+                            + n0.optString("server", "") + "|"
+                            + nodeType(n0) + "|" + n0.optLong("delayMs", -2))
+                    + "/" + prefs.getInt("ruleMode", 0)
+                    + "/" + prefs.getBoolean("tun", true)
+                    + "/" + CoreService.tunnelTransport
+                    + "/" + darkTheme + "/" + manualUdpSwitchPending
+                    + "/" + restartInProgress;
+            if (key.equals(lastHomeKey)) return;
+            lastHomeKey = key;
+        } else {
+            lastHomeKey = null;
+        }
+        updateLossLabels();
+        setTextIfChanged(homeState, mismatch ? "● 版本不符"
                 : running ? "● 已连接" : "○ 未连接");
-        homeState.setTextColor(mismatch ? DANGER : running ? GOOD : SUB);
+        setColorIfChanged(homeState, mismatch ? DANGER : running ? GOOD : SUB);
         JSONObject n = selNode();
-        homeNode.setText(n == null ? "暂无节点, 去节点页添加/导入"
+        setTextIfChanged(homeNode, n == null ? "暂无节点, 去节点页添加/导入"
                 : n.optString("remark", "节点"));
         if (homeNodeType != null) {
-            homeNodeType.setText(n == null ? "" : nodeSummary(n));
-            homeNodeType.setVisibility(n == null ? View.GONE : View.VISIBLE);
+            setTextIfChanged(homeNodeType, n == null ? "" : nodeSummary(n));
+            setVisIfChanged(homeNodeType, n == null ? View.GONE : View.VISIBLE);
         }
         int mode = prefs.getInt("ruleMode", 0);
         boolean tunnel = n != null && "tsubasa".equals(nodeType(n));
         // tsubasa 恒集成 TUN (TUN 开关只影响普通节点), 关开关
         // 也不显示纯 SOCKS; 普通节点才按开关分 TUN/纯 SOCKS。
-        homeRule.setText(RULE_MODES[Math.min(mode, 2)]
+        setTextIfChanged(homeRule, RULE_MODES[Math.min(mode, 2)]
                 + (tunnel ? " · TUN 集成核心"
                         : prefs.getBoolean("tun", true)
                                 ? " · TUN 全局" : " · 纯 SOCKS"));
         refreshTransportLabel(tunnel, running);
         if (rttLabel != null) {
-            rttLabel.setText(tunnel && running
+            setTextIfChanged(rttLabel, tunnel && running
                     ? "延迟" : "延迟");
         }
         if (homeDelayNote != null) {
-            homeDelayNote.setText(tunnel
+            setTextIfChanged(homeDelayNote, tunnel
                     ? "延迟为隧道往返实测 · 未连接时显示手动测速值"
                     : "延迟为手动测速值 · 丢包统计仅隧道节点");
         }
         if (!running || !tunnel) {
             // 未连接或普通节点: 主页延迟显示手动测速值, 不等自动实测
             if (rttView != null) {
-                rttView.setText(n == null ? "--" : delayText(n, false));
+                setTextIfChanged(rttView, n == null ? "--" : delayText(n, false));
             }
-            if (lossView != null) lossView.setText("--");
-            if (recoveredView != null) recoveredView.setText("--");
-            if (homeLossNote != null)
-                homeLossNote.setText("上行丢包 -- · 残余 -- · 上行TCP丢包 --");
-            cachedPathsJson = "";
-            renderPaths("");
+            setTextIfChanged(lossView, "--");
+            setTextIfChanged(recoveredView, "--");
+            setTextIfChanged(homeLossNote, "上行丢包 -- · 残余 -- · 上行TCP丢包 --");
+            cachedPathsArr = null; cachedPathsSig = "";
+            renderPaths(null, "");
         }
-        if (toggleButton != null) {
+        String toggleKey = running + "/" + darkTheme;
+        if (toggleButton != null && !toggleKey.equals(lastToggleKey)) {
+            lastToggleKey = toggleKey;
             toggleButton.setText(running ? "断开" : "连接");
             // 已连接保持绿色; 未连接淡灰区分, 深色文字保证可读。
+            // 背景 drawable 每秒新建会触发整窗 relayout, 只在状态变时换。
             toggleButton.setBackground(rippleBg(running ? GREEN
                     : (darkTheme ? Color.rgb(74, 82, 78)
                             : Color.rgb(214, 216, 210)), dp(999)));
@@ -4254,24 +4562,24 @@ public class MainActivity extends Activity {
     private void refreshTransportLabel(boolean tunnel, boolean running) {
         if (homeTransport == null) return;
         if (!tunnel || !running) {
-            homeTransport.setVisibility(View.GONE);
+            setVisIfChanged(homeTransport, View.GONE);
             manualUdpSwitchPending = false;
             updateUdpSwitchRow(false);
             return;
         }
-        homeTransport.setVisibility(View.VISIBLE);
+        setVisIfChanged(homeTransport, View.VISIBLE);
         if (LogBus.versionMismatch) {
-            homeTransport.setText(LogBus.versionMismatchShort);
-            homeTransport.setTextColor(DANGER);
+            setTextIfChanged(homeTransport, LogBus.versionMismatchShort);
+            setColorIfChanged(homeTransport, DANGER);
             updateUdpSwitchRow(false);
             return;
         }
-        homeTransport.setTextColor(GOOD);
+        setColorIfChanged(homeTransport, GOOD);
         String t = CoreService.tunnelTransport;
-        if ("udp".equals(t)) homeTransport.setText("隧道 UDP");
-        else if ("tcp-fallback".equals(t)) homeTransport.setText("隧道 TCP 回退");
-        else if ("tcp".equals(t)) homeTransport.setText("隧道 TCP");
-        else homeTransport.setText("隧道连接中…");
+        if ("udp".equals(t)) setTextIfChanged(homeTransport, "隧道 UDP");
+        else if ("tcp-fallback".equals(t)) setTextIfChanged(homeTransport, "隧道 TCP 回退");
+        else if ("tcp".equals(t)) setTextIfChanged(homeTransport, "隧道 TCP");
+        else setTextIfChanged(homeTransport, "隧道连接中…");
         if (!"tcp-fallback".equals(t)) manualUdpSwitchPending = false;
         // 仅 auto 节点回退到 TCP 时给手动重试入口; 显式 udp/tcp 不显示。
         updateUdpSwitchRow("tcp-fallback".equals(t)
@@ -4281,7 +4589,7 @@ public class MainActivity extends Activity {
 
     private void updateUdpSwitchRow(boolean show) {
         if (udpSwitchRow == null) return;
-        udpSwitchRow.setVisibility(show ? View.VISIBLE : View.GONE);
+        setVisIfChanged(udpSwitchRow, show ? View.VISIBLE : View.GONE);
         if (udpSwitchBtn != null) udpSwitchBtn.setEnabled(show);
     }
 
@@ -4463,27 +4771,38 @@ public class MainActivity extends Activity {
             toast("未忽略电池优化, 熄屏可能断连 (设置里可忽略)");
         }
         pollStatus();
-        statusHandler.postDelayed(tickRunnable, 1000);
+        statusHandler.postDelayed(tickRunnable, 5000); // 面板 5 秒一刷, 断联状态最迟 5 秒反映, 用户动作即时刷
     }
 
     private void pollStatus() {
-        int uid = Process.myUid();
-        long rx = TrafficStats.getUidRxBytes(uid);
-        long tx = TrafficStats.getUidTxBytes(uid);
         long now = System.currentTimeMillis();
-        String up = "--", down = "--";
-        if (lastRx >= 0 && rx >= lastRx && tx >= lastTx && now > lastTime) {
-            double sec = (now - lastTime) / 1000.0;
-            down = String.format(java.util.Locale.US, "%.0f", (rx - lastRx) / 1024.0 / sec);
-            up = String.format(java.util.Locale.US, "%.0f", (tx - lastTx) / 1024.0 / sec);
+        // 不在主页时速度/control 都没人看: 不读 TrafficStats、
+        // 不发 control 请求。回主页当秒 tick 立即补查 (lastRx
+        // 清零防速度尖峰, lastControlPollAt 已过期立即轮询),
+        // 显示新鲜度不打折。切换代次检测在下面照常跑。
+        boolean home = curTab == 0;
+        String speed = null;
+        if (home) {
+            int uid = Process.myUid();
+            long rx = TrafficStats.getUidRxBytes(uid);
+            long tx = TrafficStats.getUidTxBytes(uid);
+            String up = "--", down = "--";
+            if (lastRx >= 0 && rx >= lastRx && tx >= lastTx && now > lastTime) {
+                long dtMs = now - lastTime;
+                down = formatSpeedMBps(rx - lastRx, dtMs);
+                up = formatSpeedMBps(tx - lastTx, dtMs);
+            }
+            lastRx = rx; lastTx = tx; lastTime = now;
+            speed = "↑" + up + "\n↓" + down;
+        } else {
+            lastRx = -1; lastTx = -1;
         }
-        lastRx = rx; lastTx = tx; lastTime = now;
-        final String speed = "↑" + up + " ↓" + down;
         JSONObject sel = selNode();
         boolean tunnel = sel != null && "tsubasa".equals(nodeType(sel));
         // 每秒刷新主页状态行: VPN 撤销/核心异常后 running 变
         // false, 主页及时改未连接不留 stale 的已连接。
-        refreshHome();
+        // 静态缓存键含 running, 状态一变当秒就刷, 不留 stale。
+        refreshHome(false);
         if (!CoreService.running || !tunnel) {
             // 普通节点没有隧道控制面: 延迟显示手动测速值, 丢包无数据
             controlRttValid = false;
@@ -4491,22 +4810,22 @@ public class MainActivity extends Activity {
             cachedLoss = "--";
             cachedRecovered = "--";
             cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
-            cachedPathsJson = "";
-            renderPaths("");
+            cachedPathsArr = null; cachedPathsSig = "";
+            renderPaths(null, "");
             cachedRtt = "--";
             if (curTab == 0) {
-                speedView.setText(speed);
-                lossView.setText("--");
-                recoveredView.setText("--");
-                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
-                rttView.setText(sel == null ? "--" : delayText(sel, false));
-                if (rttLabel != null) rttLabel.setText("延迟");
+                setSpeedText(speed);
+                setTextIfChanged(lossView, "--");
+                setTextIfChanged(recoveredView, "--");
+                setTextIfChanged(homeLossNote, cachedLossNote);
+                setTextIfChanged(rttView, sel == null ? "--" : delayText(sel, false));
+                setTextIfChanged(rttLabel, "延迟");
             }
             return;
         }
         if (curTab == 0) {
-            if (rttLabel != null) rttLabel.setText("延迟");
-            speedView.setText(speed);
+            setTextIfChanged(rttLabel, "延迟");
+            setSpeedText(speed);
         }
         // 切换完成时刻或 control 端口变化 = 新会话: 先清旧统计再轮询。
         int curPort = prefs.getInt("runtimeControlPort", -1);
@@ -4520,35 +4839,37 @@ public class MainActivity extends Activity {
             // 切换中旧 control 已死/新 control 未起: 显示 --,
             // 不轮询旧会话。
             if (curTab == 0) {
-                lossView.setText("--");
-                recoveredView.setText("--");
-                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
-                rttView.setText(cachedRtt);
+                setTextIfChanged(lossView, "--");
+                setTextIfChanged(recoveredView, "--");
+                setTextIfChanged(homeLossNote, cachedLossNote);
+                setTextIfChanged(rttView, cachedRtt);
             }
-            renderPaths("");
+            renderPaths(null, "");
             return;
         }
         // tsubasa 恒集成 TUN 无 SOCKS 监听, 延迟只靠 control,
         // TUN 开关关也不启动 SOCKS 延迟探针。
         // control 稳态每 3 秒查一次; 启动后延迟未出数时 700ms
         // 快查, 主页秒级出延迟/路径, 不等满 3 秒轮询周期。
-        long controlEveryMs = controlRttValid ? 3000 : 700;
+        if (!home) return; // 非主页不轮询 control, 回主页立即补
+        long controlEveryMs = controlRttValid ? 5000 : 700;
         if (now - lastControlPollAt < controlEveryMs) {
             if (curTab == 0) {
-                lossView.setText(cachedLoss);
-                recoveredView.setText(cachedRecovered);
-                if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
-                rttView.setText(cachedRtt);
+                setTextIfChanged(lossView, cachedLoss);
+                setTextIfChanged(recoveredView, cachedRecovered);
+                setTextIfChanged(homeLossNote, cachedLossNote);
+                setTextIfChanged(rttView, cachedRtt);
             }
-            renderPaths(cachedPathsJson);
+            renderPaths(cachedPathsArr, cachedPathsSig);
             return;
         }
         lastControlPollAt = now;
         final int epoch = statsEpoch;
-        new Thread(() -> {
+        statusPool.execute(() -> {
             String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", tcpText = "--", rtt = "--";
             long diagDelivered = 0, diagRecovered = 0;
-            String pathsJson = "";
+            JSONArray pathsArr = null;
+            String pathsSig = "";
             try {
                 int controlPort = prefs.getInt("runtimeControlPort", -1);
                 HttpURLConnection c = controlConn(controlPort, "/status");
@@ -4602,7 +4923,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 JSONObject stats = root.optJSONObject("stats");
-                if (stats == null) {
+                if (stats == null && statusDiagDue("stats-missing")) {
                     statusDiag("stats-missing",
                             "延迟诊断: control /status 无 stats, 原始响应="
                                     + truncate(sb.toString(), 500));
@@ -4673,7 +4994,7 @@ public class MainActivity extends Activity {
                     // 丢弃退 min_rtt, 不显示假延迟。
                     if (r < 10 || r > 5000) r = stats.optDouble("min_rtt_ms", 0);
                     if (r >= 10 && r <= 5000) {
-                        rtt = String.format(java.util.Locale.US, "%.0f ms", r);
+                        rtt = String.format(java.util.Locale.US, "%.0f ms", Math.round(r / 50.0) * 50.0); // 50ms 档, 同档不重绘
                     }
                 }
                 JSONArray paths = root.optJSONArray("paths");
@@ -4709,16 +5030,16 @@ public class MainActivity extends Activity {
                         uplinkText = pctText(w.uplink);
                     }
                     // 每轨上/下丢包保留 Go 瞬时衰减值原样渲染/缓存。
-                    if (paths != null) pathsJson = paths.toString();
+                    if (paths != null) { pathsArr = paths; pathsSig = pathsSignature(paths); }
                 } else if (paths != null && paths.length() > 0) {
-                    pathsJson = paths.toString();
+                    pathsArr = paths; pathsSig = pathsSignature(paths);
                 }
                 controlRttValid = !"--".equals(rtt);
-                if (stats != null) {
+                if (stats != null && statusDiagDue(controlRttValid ? "stats-ok" : "stats-zero")) {
                     statusDiag(controlRttValid ? "stats-ok" : "stats-zero",
                             "延迟诊断: control stats=" + truncate(stats.toString(), 500)
                                     + ", paths=" + (paths == null ? 0 : paths.length())
-                            + " " + truncate(pathsJson, 400)
+                            + " " + truncate(pathsSig, 400)
                                     + ", 解析延迟=" + rtt
                                     + ", 解析下行丢包=" + loss
                                     + ", 解析已补回=" + recoveredText
@@ -4745,6 +5066,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception e) {
                 controlRttValid = false;
+                if (statusDiagDue("control-error:" + e.getClass().getSimpleName()))
                 statusDiag("control-error:" + e.getClass().getSimpleName(),
                         "延迟诊断: control /status 请求失败: "
                                 + e.getClass().getSimpleName()
@@ -4761,19 +5083,21 @@ public class MainActivity extends Activity {
             cachedLoss = lossF;
             cachedRecovered = recoveredF;
             cachedLossNote = lossNoteF;
-            cachedPathsJson = pathsJson;
+            cachedPathsArr = pathsArr;
+            cachedPathsSig = pathsSig;
             cachedRtt = rtt;
-            final String pathsJsonF = pathsJson;
+            final JSONArray pathsArrF = pathsArr;
+            final String pathsSigF = pathsSig;
             runOnUiThread(() -> {
                 if (curTab != 0) return;
                 updateLossLabels();
-                lossView.setText(lossF);
-                recoveredView.setText(recoveredF);
-                if (homeLossNote != null) homeLossNote.setText(lossNoteF);
-                renderPaths(pathsJsonF);
-                rttView.setText(rttF);
+                setTextIfChanged(lossView, lossF);
+                setTextIfChanged(recoveredView, recoveredF);
+                setTextIfChanged(homeLossNote, lossNoteF);
+                renderPaths(pathsArrF, pathsSigF);
+                setTextIfChanged(rttView, rttF);
             });
-        }, "status-poll").start();
+        });
     }
 
     // 切节点/重启/停止: 统计全清零显示 --, 旧轮询结果作废。
@@ -4787,19 +5111,20 @@ public class MainActivity extends Activity {
         cachedLoss = "--";
         cachedRecovered = "--";
         cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
-        cachedPathsJson = "";
+        cachedPathsArr = null; cachedPathsSig = "";
         cachedRtt = "--";
         lastControlPollAt = 0;
-        if (lossView != null) lossView.setText("--");
-        if (recoveredView != null) recoveredView.setText("--");
-        if (homeLossNote != null) homeLossNote.setText(cachedLossNote);
-        renderPaths("");
+        if (lossView != null) setTextIfChanged(lossView, "--");
+        if (recoveredView != null) setTextIfChanged(recoveredView, "--");
+        setTextIfChanged(homeLossNote, cachedLossNote);
+        renderPaths(null, "");
     }
 
     static String pctText(double v) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return "--";
-        if (v > 0 && v < 0.05) return "<0.1%";
-        return String.format(java.util.Locale.US, "%.1f%%", Math.max(0, v));
+        // 整数% 档: 0.1% 抖动不每轮重绘; >0 不取整成假 0。
+        if (v > 0 && v < 0.5) return "<1%";
+        return Math.round(Math.max(0, v)) + "%";
     }
 
     // 一本账三率 (百分比): 已补回=recovered/expected,
@@ -5038,6 +5363,14 @@ public class MainActivity extends Activity {
     // 延迟诊断限流: 同类最多每 60 秒一条; 类别变化 (ok/zero/error
     // 来回跳) 也受全局 30 秒下限, 否则状态抖动时每 3 秒一条,
     // 500 行日志几分钟就被诊断冲掉, 断联原因找不回来。
+    private boolean statusDiagDue(String key) {
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastStatusDiagAnyAt < 30000) return false;
+            return !(key.equals(lastStatusDiagKey) && now - lastStatusDiagAt < 60000);
+        }
+    }
+
     private void statusDiag(String key, String message) {
         long now = System.currentTimeMillis();
         synchronized (this) {
@@ -5746,7 +6079,7 @@ public class MainActivity extends Activity {
                     + RULE_MODES[ruleMode] + " (android.mode="
                     + new String[]{"split", "global", "direct"}[ruleMode]
                     + "), control=127.0.0.1:" + specControlPort
-                    + ", MTU " + (viaOn(n) ? viaTunMtu(n) : 1380)
+                    + ", MTU " + (viaOn(n) ? viaTunMtu(n) : ViaGuard.TUN_MTU)
                     + ", 更新走临时 SOCKS");
             int ipv6Mode = ipv6ModePref();
             try {
@@ -6259,9 +6592,9 @@ i.putExtra("integrated", tsu);
             topLines = stripTopKeyLine(topLines, "tcp-sni");
             pasteTop = stripTopKeyLine(pasteTop, "tcp-sni");
         }
-        // tun-mtu 钳死 1380 与 TunService establish 对齐 (简单
-        // 可靠: 不跟随配置, 防 netstack 与 TUN 接口 MTU 不一致
-        // 分片/黑洞); 表单/粘贴写了也剥掉统一写 1380。
+        // tun-mtu 钳死与 TunService establish 对齐 (直连 9000,
+        // via 按 mtu; 防 netstack 与 TUN 接口 MTU 不一致
+        // 分片/黑洞); 表单/粘贴写了也剥掉统一写。
         if (integrated) {
             topLines = stripTopKeyLine(topLines, "tun-mtu");
             pasteTop = stripTopKeyLine(pasteTop, "tun-mtu");
@@ -6282,7 +6615,7 @@ i.putExtra("integrated", tsu);
                         ? "," + nodeTunAddr6(node) + "/64" : "")
                 + "\"\n")
                 + (integrated ? "tun-mtu = "
-                        + (viaOn ? viaTunMtu(node) : 1380)
+                        + (viaOn ? viaTunMtu(node) : ViaGuard.TUN_MTU)
                         + "\n" : "")
                 + (viaOn && !forDisplay ? "via-password = \""
                         + tomlEscape(viaPw) + "\"\n" : "")
@@ -10586,12 +10919,11 @@ i.putExtra("integrated", tsu);
         return d;
     }
 
-    // Material 水波纹背景 (圆角裁切)。
-    private RippleDrawable rippleBg(int color, int radius) {
-        int ripple = Color.argb(darkTheme ? 70 : 50,
-                Color.red(ACCENT), Color.green(ACCENT), Color.blue(ACCENT));
-        return new RippleDrawable(ColorStateList.valueOf(ripple),
-                rounded(color, radius), rounded(Color.WHITE, radius));
+    // 静态圆角背景: 原 RippleDrawable 按下后持续动画约
+    // 300ms (120Hz 约 36 帧), 是突发帧来源; 颜色/圆角不变,
+    // 只去水波动画。方法名保留, 调用点零改动。
+    private GradientDrawable rippleBg(int color, int radius) {
+        return rounded(color, radius);
     }
 
     // 类型徽标 / 状态胶囊。
@@ -10822,9 +11154,35 @@ i.putExtra("integrated", tsu);
 
     // 日志 UI 上限与 LogBus 一致约 500 行。字符数超阈值才批量截断,
     // 按行边界删最早部分, 避免每条全量重排。
+    private final java.util.List<String> pendingLogLines =
+            new java.util.ArrayList<>();
+    private boolean logFlushPosted = false;
+
+    // 日志页可见时也攒批: 200ms 内多行合并一次 append+滚动,
+    // 不逐行触发 TextView 全量 relayout。日志本身在 LogBus 照常存。
+    private void queueLogLine(String line) {
+        synchronized (pendingLogLines) {
+            pendingLogLines.add(line);
+            if (logFlushPosted) return;
+            logFlushPosted = true;
+        }
+        statusHandler.postDelayed(() -> {
+            java.util.List<String> batch;
+            synchronized (pendingLogLines) {
+                batch = new java.util.ArrayList<>(pendingLogLines);
+                pendingLogLines.clear();
+                logFlushPosted = false;
+            }
+            if (!activityResumed || curTab != 2) return; // 回页 rebuild 全量补
+            StringBuilder sb = new StringBuilder();
+            for (String l : batch) sb.append(l).append('\n');
+            appendLog(sb.toString());
+        }, 200);
+    }
+
     private void appendLog(String line) {
         if (logView == null || curTab != 2) return;
-        logView.append(line + "\n");
+        logView.append(line.endsWith("\n") ? line : line + "\n");
         if (logView.length() > 120_000) {
             CharSequence text = logView.getText();
             int lines = 0;
@@ -10841,6 +11199,7 @@ i.putExtra("integrated", tsu);
     }
 
     private void rebuildLogView() {
+        synchronized (pendingLogLines) { pendingLogLines.clear(); }
         if (logView == null || curTab != 2) return;
         StringBuilder sb = new StringBuilder();
         for (String line : LogBus.snapshot()) sb.append(line).append('\n');

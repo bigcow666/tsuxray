@@ -568,7 +568,7 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 		return nil, ErrNotReady // nothing of the application's goes out under the first keys
 	}
 	if l.ps.watched() {
-		l.ps.lastData.Store(time.Now().UnixNano())
+		l.ps.noteData(time.Now())
 	}
 	l.pmu.RLock()
 	p := l.p
@@ -752,8 +752,11 @@ func (l *Link) AppendStream(dst []byte, token uint32, pkt []byte, filler bool, n
 	if err != nil {
 		return nil, err
 	}
-	if l.ps.watched() {
-		l.ps.lastData.Store(now.UnixNano())
+	if l.ps.watched() && !filler {
+		// A filler packet -- a report alone, a ping -- is not the
+		// application's traffic crossing; counting it kept the link
+		// busy on its own housekeeping.
+		l.ps.noteData(now)
 	}
 	return l.sealAs(dst, l.ps.pickSteady(), f[at:], 0, true, filler, now), nil
 }
@@ -1209,6 +1212,74 @@ func (l *Link) AnswerNack(entries []frame.NackEntry) [][]byte {
 	return out
 }
 
+// FECPending says whether a generation is open with sources in it, waiting
+// for Flush to close it and emit its repairs.
+func (l *Link) FECPending() bool {
+	l.pmu.RLock()
+	fecOn := l.fecOn
+	l.pmu.RUnlock()
+	if !fecOn {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.enc != nil && l.enc.Pending() > 0
+}
+
+// NextNack is when NackScan next has a generation to ask for, without
+// asking: now for one already eligible, the settle/copy/answer-wait time
+// for one not yet, and ok false when none is short or every short one has
+// spent its tries (a later generation arriving is activity, and the caller
+// wakes on that). The times are NackScan's own.
+func (l *Link) NextNack() (time.Time, bool) {
+	if !l.harqOn || !l.peerHARQ.Load() {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	wait := 2 * l.slowestRTT()
+	if wait < harqMinWait {
+		wait = harqMinWait
+	}
+	var next time.Time
+	consider := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	l.decodeMu.Lock()
+	short := l.dec.Shortfalls(nackScanMax)
+	newest, _ := l.dec.Newest()
+	for _, sf := range short {
+		// Beside the newest generation a shortfall -- unseen ones
+		// included, their Idle running from when the gap was
+		// revealed -- is asked for once it has been quiet for
+		// Settle: at a burst's tail no later generation is coming
+		// to reveal it further.
+		if newest-sf.Gen < 2 && sf.Idle < l.harq.Settle {
+			consider(now.Add(l.harq.Settle - sf.Idle))
+			continue
+		}
+		st := l.nacks[sf.Gen]
+		switch {
+		case st.sent == 1 && now.Sub(st.last) < harqCopyGap:
+			consider(st.last.Add(harqCopyGap))
+		case st.sent >= 2 && now.Sub(st.last) < wait:
+			consider(st.last.Add(wait))
+		case st.sent >= 2:
+			st.try, st.sent = st.try+1, 0
+			if st.try < l.harq.Tries {
+				consider(now)
+			}
+		default:
+			if st.try < l.harq.Tries {
+				consider(now)
+			}
+		}
+	}
+	l.decodeMu.Unlock()
+	return next, !next.IsZero()
+}
+
 // NackScan asks the peer for fresh repairs for the generations this end still
 // cannot decode, and returns the sealed NACK datagrams to send: none while HARQ is
 // off here or the peer has not said it answers. A generation is asked for once a
@@ -1232,7 +1303,7 @@ func (l *Link) NackScan() [][]byte {
 	live := make(map[uint32]struct{}, len(short))
 	for _, s := range short {
 		live[s.Gen] = struct{}{}
-		if newest-s.Gen < 2 && (s.Unseen || s.Idle < l.harq.Settle) {
+		if newest-s.Gen < 2 && s.Idle < l.harq.Settle {
 			continue // may still be arriving, or its repairs are still in flight
 		}
 		st := l.nacks[s.Gen]
@@ -1442,7 +1513,7 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 			// The peer's traffic makes this a link in use as much as this end's
 			// own does: what this end sends back for it -- repairs, requests for
 			// repairs, how much redundancy to add -- should go on good paths too.
-			l.ps.lastData.Store(now.UnixNano())
+			l.ps.noteData(now)
 		}
 	}
 	if perr != nil {

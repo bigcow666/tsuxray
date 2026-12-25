@@ -1227,7 +1227,7 @@ public class CoreService extends Service {
             if (wakeLock == null) {
                 PowerManager pm = getSystemService(PowerManager.class);
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                        "tsuxray:core");
+                        "tsuxray-aggressive:core");
                 wakeLock.setReferenceCounted(false);
             }
             if (manualReset) wakeLockWindowLastAt = 0;
@@ -2827,7 +2827,7 @@ public class CoreService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(new NotificationChannel(
-                    CHANNEL, "TsuXray", NotificationManager.IMPORTANCE_LOW));
+                    CHANNEL, "TsuXray 激进", NotificationManager.IMPORTANCE_LOW));
         }
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,

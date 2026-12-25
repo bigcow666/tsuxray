@@ -33,7 +33,13 @@ type Repair struct {
 // missing), by index, from repairs of it of e bytes, or nil while those do
 // not determine them. It keeps no reference to have or the repairs.
 func Rebuild(have [][]byte, repairs []Repair, e int) map[int][]byte {
-	rows := make([]repairRow, len(repairs))
+	sc := getRebuildScratch()
+	defer sc.release()
+	if cap(sc.rows) < len(repairs) {
+		sc.rows = make([]repairRow, len(repairs))
+	}
+	rows := sc.rows[:len(repairs)]
+	sc.rows = rows // release clears what this holds
 	for i, r := range repairs {
 		rows[i] = repairRow{seed: r.Seed, coded: r.Coded, mixed: true}
 	}

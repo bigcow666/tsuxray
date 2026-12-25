@@ -25,6 +25,37 @@ import (
 	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 )
 
+// TUN packet/byte counters for the shell's monitor, counted where the
+// packets actually cross the adapter (androidPacketIO). They used to be
+// read from the StartTunnel flowDevice, which the Android TUN path
+// never uses, so the monitor showed zero under full traffic.
+var tunCounters struct {
+	inPkts, inBytes atomic.Uint64
+	_               [48]byte // keep the read and write counters off one cache line
+	outPkts, outBytes atomic.Uint64
+}
+
+// The packet path accumulates locally and flushes in batches of
+// tunCountBatch: four atomic adds a packet, read and write goroutines
+// contending on one cache line, was hot-path work for a monitor read
+// on demand. The read side also flushes when a read times out, and
+// the write side is flushed by TunPacketStats under wmu, so a quiet
+// adapter's counts are exact, not a batch behind.
+const tunCountBatch = 64
+
+// TunPacketStats is the adapter counters: packets/bytes in from the
+// applications, packets/bytes back out to them.
+func TunPacketStats() (inPkts, inBytes, outPkts, outBytes uint64) {
+	if a := tunIO.Load(); a != nil {
+		a.flushOutCounts()
+	}
+	return tunCounters.inPkts.Load(), tunCounters.inBytes.Load(),
+		tunCounters.outPkts.Load(), tunCounters.outBytes.Load()
+}
+
+// tunIO is the running adapter, for flushing its write counts.
+var tunIO atomic.Pointer[androidPacketIO]
+
 // RunAndroidTun runs the client on an Android VpnService adapter: fd is
 // the established TUN descriptor, carrying raw IP packets both ways, and
 // protect is VpnService.protect, run on every socket the core opens —
@@ -136,9 +167,20 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		return fmt.Errorf("android TUN descriptor: %w", err)
 	}
 	file := os.NewFile(uintptr(dup), "android-tun")
-	io := &androidPacketIO{file: file, buf: make([]byte, 65536)}
-
 	mtu := uint32(tunMTU(doc))
+	// Owned reads share the tunMux pool (set below): a buffer read
+	// here is queued by the mux and returned to the same pool, so
+	// no per-packet copy and no pool migration. Sized for the TUN
+	// MTU (9000 direct) with headroom; a larger configured MTU
+	// gets its own size so packets are never truncated.
+	readBufSize := int(mtu) + 216
+	if readBufSize < muxBufSize {
+		readBufSize = muxBufSize
+	}
+	io := &androidPacketIO{file: file, buf: make([]byte, 65536),
+		readBufSize: readBufSize}
+	tunIO.Store(io)
+	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
 	// The adapter's own networks (tun-addr, either address whatever host
@@ -185,6 +227,16 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		streams.own = router.own4
 		streams.own6 = router.own6
 		router.streams = streams
+		// Aggressive: at TUN MTU 9000 without a via chain,
+		// eligible IPv4 TCP stream flows terminate in the
+		// lightweight synthesizer (8960-byte segments)
+		// instead of gVisor. Via, fallback MTU, IPv6, DNS,
+		// direct/smart and every refused shape keep gVisor.
+		if mtu == 9000 && streams.tcp && len(pre.via) == 0 &&
+			len(pre.activeNodeBuild.Via) == 0 {
+			streams.enableSynthV(io.writeBack, io.writeBackV)
+			log.Printf("yamabiko: TCP synthesizer 已启用 (IPv4 大MSS 流绕开 gVisor, 其余回退)")
+		}
 	}
 
 	ctx, stop := context.WithCancel(ctx)
@@ -198,6 +250,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	// first packet, before the tunnel is up, and the auto transport's
 	// fall back to TCP is a move to a fresh port, not a second reader.
 	mux := newTunMux(io)
+	io.readPool = &mux.pool
 	muxDone := make(chan error, 1)
 	go func() { muxDone <- mux.Run(ctx) }()
 
@@ -205,6 +258,9 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	if err != nil {
 		stop()
 		<-muxDone
+		if router.streams != nil {
+			router.streams.closeSynth()
+		}
 		directEngine.Close()
 		if streamEngine != nil {
 			streamEngine.Close()
@@ -239,6 +295,9 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 			w.Wait()
 		}
 		<-muxDone
+		if router.streams != nil {
+			router.streams.closeSynth()
+		}
 		directEngine.Close()
 		if streamEngine != nil {
 			streamEngine.Close()
@@ -561,8 +620,18 @@ type androidPacketIO struct {
 	router *androidRouter
 	buf    []byte
 	closed atomic.Bool
-	wmu    sync.Mutex
-	panics atomic.Uint64 // recovered packet-path panics, for log throttling
+
+	// readPool is the tunMux pool, shared so an owned buffer read
+	// here returns to the pool the mux recycles from. Nil until
+	// the mux exists (and in tests): owned reads then allocate.
+	readPool    *sync.Pool
+	readBufSize int
+	wmu         sync.Mutex
+	// Monitor counts not yet flushed (see tunCounters): in* is the
+	// reader's own, out* is under wmu.
+	inLocalPkts, inLocalBytes   uint64
+	outLocalPkts, outLocalBytes uint64
+	panics      atomic.Uint64 // recovered packet-path panics, for log throttling
 
 	// Deadlines are armed at most once a second, not once a packet:
 	// setting one is a clock read and a poller timer moved, and at
@@ -571,9 +640,51 @@ type androidPacketIO struct {
 	// most a second old, so it can only fire early, and the loop
 	// above treats that as its once-a-second check), and a write
 	// still gives up on a wedged adapter within about ten seconds.
-	rdMu       sync.Mutex
-	rdArmed    time.Time // when the read deadline was last set
-	wdArmed    time.Time // when the write deadline was last set (under wmu)
+	rdMu    sync.Mutex
+	rdArmed time.Time // when the read deadline was last set
+	wdArmed time.Time // when the write deadline was last set (under wmu)
+}
+
+// countIn records one packet read from the adapter (reader goroutine).
+func (a *androidPacketIO) countIn(n int) {
+	a.inLocalPkts++
+	a.inLocalBytes += uint64(n)
+	if a.inLocalPkts >= tunCountBatch {
+		a.flushInCounts()
+	}
+}
+
+func (a *androidPacketIO) flushInCounts() {
+	if a.inLocalPkts == 0 {
+		return
+	}
+	tunCounters.inPkts.Add(a.inLocalPkts)
+	tunCounters.inBytes.Add(a.inLocalBytes)
+	a.inLocalPkts, a.inLocalBytes = 0, 0
+}
+
+// countOut records one packet written to the adapter (under wmu).
+func (a *androidPacketIO) countOut(n int) {
+	a.outLocalPkts++
+	a.outLocalBytes += uint64(n)
+	if a.outLocalPkts >= tunCountBatch {
+		a.flushOutCountsLocked()
+	}
+}
+
+func (a *androidPacketIO) flushOutCountsLocked() {
+	if a.outLocalPkts == 0 {
+		return
+	}
+	tunCounters.outPkts.Add(a.outLocalPkts)
+	tunCounters.outBytes.Add(a.outLocalBytes)
+	a.outLocalPkts, a.outLocalBytes = 0, 0
+}
+
+func (a *androidPacketIO) flushOutCounts() {
+	a.wmu.Lock()
+	a.flushOutCountsLocked()
+	a.wmu.Unlock()
 }
 
 // guardPacketRecover logs a panic recovered in the packet path
@@ -619,6 +730,7 @@ func (a *androidPacketIO) ReadPacket() (pkt []byte, err error) {
 		n, err := a.file.Read(a.buf)
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
+				a.flushInCounts()
 				return nil, relay.ErrNoPacket
 			}
 			if !a.closed.Load() {
@@ -631,12 +743,89 @@ func (a *androidPacketIO) ReadPacket() (pkt []byte, err error) {
 			continue
 		}
 		pkt := a.buf[:n]
+		a.countIn(n)
 		if a.router.RouteOutbound(pkt) {
 			return pkt, nil
 		}
 		// Dealt with here (direct, refused, dropped): read the next,
 		// but hand the loop its context check once a second even under
 		// a flood of direct packets.
+		if time.Since(start) >= time.Second {
+			return nil, relay.ErrNoPacket
+		}
+	}
+}
+
+// getOwned takes a read buffer from the shared pool, sized to
+// readBufSize (pool buffers are muxBufSize; a larger MTU resizes).
+func (a *androidPacketIO) getOwned() *[]byte {
+	if a.readPool != nil {
+		bp := a.readPool.Get().(*[]byte)
+		if cap(*bp) < a.readBufSize {
+			b := make([]byte, a.readBufSize)
+			return &b
+		}
+		*bp = (*bp)[:cap(*bp)]
+		return bp
+	}
+	b := make([]byte, a.readBufSize)
+	return &b
+}
+
+func (a *androidPacketIO) putOwned(bp *[]byte) {
+	if a.readPool != nil && cap(*bp) == muxBufSize {
+		*bp = (*bp)[:cap(*bp)]
+		a.readPool.Put(bp)
+	}
+}
+
+// ReadPacketOwned is ReadPacket handing over the buffer: when the
+// router passes the packet to the tunnel, ownership moves to the
+// tunMux queue with no copy; packets dealt with here (direct,
+// refused, dropped) return the buffer at once. The router consumes
+// synchronously (engines copy on Inject), as the shared a.buf
+// reuse in ReadPacket already relied on.
+func (a *androidPacketIO) ReadPacketOwned() (owned *[]byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			a.guardPacketRecover("read-owned", r)
+			if owned != nil {
+				a.putOwned(owned)
+			}
+			owned, err = nil, relay.ErrNoPacket
+		}
+	}()
+	start := time.Now()
+	for {
+		if a.closed.Load() {
+			time.Sleep(100 * time.Millisecond)
+			return nil, relay.ErrNoPacket
+		}
+		a.armReadDeadline()
+		bp := a.getOwned()
+		n, rerr := a.file.Read(*bp)
+		if rerr != nil {
+			a.putOwned(bp)
+			if errors.Is(rerr, os.ErrDeadlineExceeded) {
+				a.flushInCounts()
+				return nil, relay.ErrNoPacket
+			}
+			if !a.closed.Load() {
+				log.Printf("yamabiko: android TUN read: %v", rerr)
+				time.Sleep(100 * time.Millisecond)
+			}
+			return nil, relay.ErrNoPacket
+		}
+		if n == 0 {
+			a.putOwned(bp)
+			continue
+		}
+		*bp = (*bp)[:n]
+		a.countIn(n)
+		if a.router.RouteOutbound(*bp) {
+			return bp, nil
+		}
+		a.putOwned(bp)
 		if time.Since(start) >= time.Second {
 			return nil, relay.ErrNoPacket
 		}
@@ -679,6 +868,34 @@ func (a *androidPacketIO) writeBack(pkt []byte) (err error) {
 		_ = a.file.SetWriteDeadline(now.Add(10 * time.Second))
 	}
 	_, err = a.file.Write(pkt)
+	if err == nil {
+		a.countOut(len(pkt))
+	}
+	return err
+}
+
+// writeBackV writes header+payload as one TUN packet via writev,
+// so the synthesizer's payload is not copied into a fresh packet.
+// Same locking and panic guard as writeBack. No write deadline:
+// writevFile is a raw nonblocking writev, which os.File deadlines do
+// not govern; a full TUN queue drops (EAGAIN) and retransmission
+// repairs it, so arming a deadline here was dead work per segment.
+func (a *androidPacketIO) writeBackV(hdr, payload []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			a.guardPacketRecover("writeBackV", r)
+			err = nil
+		}
+	}()
+	a.wmu.Lock()
+	defer a.wmu.Unlock()
+	if a.closed.Load() {
+		return os.ErrClosed
+	}
+	err = writevFile(a.file, hdr, payload)
+	if err == nil {
+		a.countOut(len(hdr) + len(payload))
+	}
 	return err
 }
 

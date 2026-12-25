@@ -51,6 +51,8 @@ type batchReadWire interface {
 type batchState struct {
 	mu      sync.Mutex
 	scratch mmsgScratch
+	recv    recvScratch // the reader goroutine's alone; sends never touch it
+	lens    [recvBatchMax]int
 	noGSO   bool
 	noBatch bool // sendmmsg refused outright: ordinary writes from now on
 	wires   [][]byte
@@ -131,17 +133,34 @@ func (bs *batchState) wrapBatch(udp *net.UDPConn, pkts [][]byte, segment bool, w
 	return err
 }
 
+// asUDP is the plain socket under a wire, unwrapping receive
+// coalescing (groConn) whose assertion failure used to disable
+// every batch path on Android.
+func asUDP(c wireConn) (*net.UDPConn, bool) {
+	if udp, ok := c.(*net.UDPConn); ok {
+		return udp, true
+	}
+	if g, ok := c.(interface{ udpConn() *net.UDPConn }); ok {
+		return g.udpConn(), true
+	}
+	return nil, false
+}
+
 // drainInto recvmmsg-drains what is waiting on udp into bufs[at:],
 // unwrapping each in place and compacting the ones that are ours into
 // out[from:] with their buffer indices in src[from:]. It returns how
 // many were added. Nothing waiting, or only strays, adds none and is
 // not an error.
-func drainInto(udp *net.UDPConn, bufs [][]byte, at int, out [][]byte, src []int, from int, unwrap func([]byte) ([]byte, error)) int {
+func (bs *batchState) drainInto(udp *net.UDPConn, bufs [][]byte, at int, out [][]byte, src []int, from int, unwrap func([]byte) ([]byte, error)) int {
 	if at >= len(bufs) {
 		return 0
 	}
-	lens := make([]int, len(bufs)-at)
-	n, err := recvBatchUDP(udp, bufs[at:], lens)
+	// The lens and the mmsghdr/iovec arrays are the wire's own
+	// scratch, kept across drains: making them a drain was over a
+	// kilobyte of allocation and clearing a batch, a quarter to a
+	// half of a download's whole allocation account.
+	lens := bs.lens[:len(bufs)-at]
+	n, err := bs.recv.recvBatchUDP(udp, bufs[at:], lens)
 	if err != nil || n == 0 {
 		return 0 // the next ordinary read surfaces a real error
 	}
@@ -160,8 +179,35 @@ func drainInto(udp *net.UDPConn, bufs [][]byte, at int, out [][]byte, src []int,
 
 // readBatchUDP is the shared shape of a shaped wire's batch read: one
 // ordinary read (strays passed over, deadline honoured), then a drain.
-func readBatchUDP(c wireConn, bufs [][]byte, out [][]byte, src []int, unwrap func([]byte) ([]byte, error)) (int, error) {
-	udp, ok := c.(*net.UDPConn)
+func (bs *batchState) readBatchUDP(c wireConn, bufs [][]byte, out [][]byte, src []int, unwrap func([]byte) ([]byte, error)) (int, error) {
+	if bs == nil {
+		bs = &batchState{} // a wire built without one: scratch for this read alone
+	}
+	// GRO-coalesced socket: take its segments as the batch (see
+	// groConn.readBatchRaw), unwrapping each in place.
+	if g, ok := c.(interface {
+		readBatchRaw([][]byte, [][]byte, []int) (int, error)
+	}); ok {
+		for {
+			n, err := g.readBatchRaw(bufs, out, src)
+			if err != nil {
+				return 0, err
+			}
+			added := 0
+			for i := 0; i < n; i++ {
+				inner, derr := unwrap(out[i])
+				if derr != nil {
+					continue // a stray, passed over as Read passes it
+				}
+				out[added], src[added] = inner, src[i]
+				added++
+			}
+			if added > 0 {
+				return added, nil
+			}
+		}
+	}
+	udp, ok := asUDP(c)
 	if !ok {
 		return 0, errNoBatchWire
 	}
@@ -175,7 +221,7 @@ func readBatchUDP(c wireConn, bufs [][]byte, out [][]byte, src []int, unwrap fun
 			continue
 		}
 		out[0], src[0] = inner, 0
-		return 1 + drainInto(udp, bufs, 1, out, src, 1, unwrap), nil
+		return 1 + bs.drainInto(udp, bufs, 1, out, src, 1, unwrap), nil
 	}
 }
 
@@ -188,7 +234,7 @@ func (e *batchWireError) Error() string { return e.s }
 // ---- plainWire ----
 
 func (w plainWire) writeBatch(pkts [][]byte, segment bool) error {
-	udp, ok := w.c.(*net.UDPConn)
+	udp, ok := asUDP(w.c)
 	if !ok || w.bs == nil {
 		for _, p := range pkts {
 			if _, err := w.Write(p); err != nil {
@@ -201,7 +247,7 @@ func (w plainWire) writeBatch(pkts [][]byte, segment bool) error {
 }
 
 func (w plainWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, error) {
-	udp, ok := w.c.(*net.UDPConn)
+	udp, ok := asUDP(w.c)
 	if !ok {
 		n, err := w.Read(bufs[0])
 		if err != nil {
@@ -211,13 +257,13 @@ func (w plainWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, error
 		return 1, nil
 	}
 	identity := func(b []byte) ([]byte, error) { return b, nil }
-	return readBatchUDP(udp, bufs, out, src, identity)
+	return w.bs.readBatchUDP(udp, bufs, out, src, identity)
 }
 
 // ---- shapedWire (QUIC look / record segments) ----
 
 func (w *shapedWire) writeBatch(pkts [][]byte, segment bool) error {
-	udp, ok := w.c.(*net.UDPConn)
+	udp, ok := asUDP(w.c)
 	if !ok || w.bs == nil {
 		for _, p := range pkts {
 			if _, err := w.Write(p); err != nil {
@@ -230,7 +276,7 @@ func (w *shapedWire) writeBatch(pkts [][]byte, segment bool) error {
 }
 
 func (w *shapedWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, error) {
-	n, err := readBatchUDP(w.c, bufs, out, src, w.s.UnwrapInPlace)
+	n, err := w.bs.readBatchUDP(w.c, bufs, out, src, w.s.UnwrapInPlace)
 	if err == errNoBatchWire {
 		m, rerr := w.Read(bufs[0])
 		if rerr != nil {
@@ -245,7 +291,7 @@ func (w *shapedWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, err
 // ---- obfsWire ----
 
 func (w *obfsWire) writeBatch(pkts [][]byte, segment bool) error {
-	udp, ok := w.c.(*net.UDPConn)
+	udp, ok := asUDP(w.c)
 	if !ok || w.bs == nil {
 		for _, p := range pkts {
 			if _, err := w.Write(p); err != nil {
@@ -258,7 +304,7 @@ func (w *obfsWire) writeBatch(pkts [][]byte, segment bool) error {
 }
 
 func (w *obfsWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, error) {
-	n, err := readBatchUDP(w.c, bufs, out, src, w.o.UnwrapInPlace)
+	n, err := w.bs.readBatchUDP(w.c, bufs, out, src, w.o.UnwrapInPlace)
 	if err == errNoBatchWire {
 		m, rerr := w.Read(bufs[0])
 		if rerr != nil {
@@ -277,7 +323,7 @@ func (w *obfsWire) readBatch(bufs [][]byte, out [][]byte, src []int) (int, error
 // kept. Paths are parallel flows and reorder against each other
 // already; grouping adds nothing the stream layer does not absorb.
 func (m *multiWire) writeBatch(pkts [][]byte, segment bool) error {
-	byPath := make(map[uint8][][]byte)
+	var byPath [16][][]byte // MaxPaths; a map per report batch was pure allocation
 	for _, p := range pkts {
 		q := uint8(0)
 		if len(p) >= 12 && p[0]|p[1]|p[2]|p[3] != 0 {
@@ -290,8 +336,8 @@ func (m *multiWire) writeBatch(pkts [][]byte, segment bool) error {
 	// Path order, not first-seen: deterministic, and path 0's reports
 	// and probes are not held behind a bulk path's group.
 	for q := uint8(0); int(q) < len(m.paths); q++ {
-		g, ok := byPath[q]
-		if !ok {
+		g := byPath[q]
+		if len(g) == 0 {
 			continue
 		}
 		pw := m.paths[q].Load()

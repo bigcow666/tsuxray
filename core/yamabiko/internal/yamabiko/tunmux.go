@@ -76,7 +76,7 @@ type muxEntry struct {
 
 const (
 	muxQueue       = 1024
-	muxBufSize     = 2048 // a TUN packet (its MTU is well under); larger ones get their own
+	muxBufSize     = 9216 // a TUN packet at MTU 9000; larger ones get their own
 	muxMaxFlows    = 1 << 16
 	muxIdleTCP     = 10 * time.Minute
 	muxIdleOther   = 2 * time.Minute
@@ -124,8 +124,19 @@ func (m *tunMux) Place(f tunPlacer) {
 
 // Run reads the device until ctx ends or the device fails.
 func (m *tunMux) Run(ctx context.Context) error {
+	ownedIO, _ := m.app.(interface{ ReadPacketOwned() (*[]byte, error) })
 	for ctx.Err() == nil {
-		pkt, err := m.app.ReadPacket()
+		var pkt []byte
+		var owned *[]byte
+		var err error
+		if ownedIO != nil {
+			owned, err = ownedIO.ReadPacketOwned()
+			if err == nil {
+				pkt = *owned
+			}
+		} else {
+			pkt, err = m.app.ReadPacket()
+		}
 		if err != nil {
 			if errors.Is(err, relay.ErrNoPacket) {
 				m.maybeSweep(time.Now())
@@ -135,10 +146,15 @@ func (m *tunMux) Run(ctx context.Context) error {
 		}
 		p := m.portFor(pkt, time.Now())
 		if p == nil {
+			if owned != nil {
+				m.put(owned)
+			}
 			continue // no client yet
 		}
 		var bp *[]byte
-		if len(pkt) <= muxBufSize {
+		if owned != nil {
+			bp = owned // ownership moved: no copy
+		} else if len(pkt) <= muxBufSize {
 			bp = m.pool.Get().(*[]byte)
 			*bp = append((*bp)[:0], pkt...)
 		} else {
@@ -307,7 +323,7 @@ func (p *tunPort) ReadPacket() ([]byte, error) {
 		return *bp, nil
 	default:
 	}
-	p.timer.Reset(muxReadTimeout)
+	p.timer.Reset(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
 	select {
 	case bp := <-p.in:
 		if !p.timer.Stop() {

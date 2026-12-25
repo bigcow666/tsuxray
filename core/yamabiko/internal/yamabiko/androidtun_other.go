@@ -11,3 +11,7 @@ import "errors"
 func dupFd(fd int) (int, error) {
 	return -1, errors.New("android TUN mode runs on Android (and Linux) only")
 }
+
+func writevFile(f interface{ Fd() uintptr }, hdr, payload []byte) error {
+	return errors.New("android TUN mode runs on Android (and Linux) only")
+}

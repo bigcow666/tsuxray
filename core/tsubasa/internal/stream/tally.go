@@ -258,7 +258,16 @@ func (a *arrivals) settleTo(w uint64) (lost bool) {
 // settleDue is when the settled mark next passes a number that has not
 // arrived, if it stands before one: the sender waits to hear of it.
 func (a *arrivals) settleDue() time.Time {
-	if a.open == 0 || a.past >= len(a.tops) {
+	if a.open == 0 {
+		return time.Time{}
+	}
+	// Tops the settled mark has already passed are not a deadline:
+	// their time is in the past and settle cannot advance past them
+	// again, so reporting one spun the loop on a stale wake.
+	for a.past < len(a.tops) && a.tops[a.past].n < a.settled {
+		a.past++
+	}
+	if a.past >= len(a.tops) {
 		return time.Time{}
 	}
 	return a.tops[a.past].at.Add(a.lateness())

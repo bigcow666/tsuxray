@@ -247,6 +247,12 @@ func (l *Link) Tell() [][]byte {
 	return out
 }
 
+// TellUrgent says whether Tell holds something that must not wait for
+// the next report round: a declaration or question due, as against a
+// path report owed, which the peer asked for every ReportsEvery and
+// which rides the next datagram out anyway.
+func (l *Link) TellUrgent() bool { return l.ctl.due.Load()&^dueDecl != 0 }
+
 // ReportsEvery is how often the peer has said it wants a report of a path
 // its packets arrive on; 0: it has not. What is owed it should wait no
 // longer than that for a datagram to ride.
@@ -254,6 +260,41 @@ func (l *Link) ReportsEvery() time.Duration { return time.Duration(l.ctl.every.L
 
 // Due says whether something waits for a datagram to ride.
 func (l *Link) Due() bool { return l.ctl.owed.Load() != 0 || l.ctl.due.Load() != 0 }
+
+// Owed says whether a path report is owed and has found nothing to
+// ride yet.
+func (l *Link) Owed() bool { return l.ctl.owed.Load() != 0 }
+
+// NextTell is when Tell next has something to send by itself, without
+// sending it: now for a report owed or a declaration not yet said, the
+// declaration's own again time for one said and not yet named, and ok
+// false when nothing waits. A caller parking on it wakes for the work
+// itself; what rides a datagram going anyway needs no waking.
+func (l *Link) NextTell() (time.Time, bool) {
+	c := &l.ctl
+	if c.owed.Load() != 0 || c.due.Load()&^dueDecl != 0 {
+		return time.Now(), true
+	}
+	if c.due.Load()&dueDecl == 0 {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	var next time.Time
+	c.mu.Lock()
+	for i := range c.mine {
+		if d := &c.mine[i]; d.said && !d.seen {
+			at := d.again
+			if at.IsZero() {
+				at = now
+			}
+			if next.IsZero() || at.Before(next) {
+				next = at
+			}
+		}
+	}
+	c.mu.Unlock()
+	return next, !next.IsZero()
+}
 
 // WantReports has the peer told that this end wants a report, at least every
 // d, of each path its packets arrive on: for an end that measures its
@@ -506,6 +547,30 @@ func (l *Link) ReportNow(again bool) {
 		news |= l.retold
 	} else {
 		l.retold = news
+	}
+	l.rmu.Unlock()
+	if news != 0 {
+		l.ctl.owed.Or(news)
+	}
+}
+
+// ReportSync owes a report on every path something has arrived on since
+// its last, for a caller about to Tell: the paths' reports then go in
+// the one round and fall due together next time, instead of each at its
+// own phase of the report interval, waking the caller once a path to
+// send one report. No report goes later than it would have -- some go a
+// little early -- and the layer above's retold set is untouched, these
+// not being its reports. Nothing is owed a peer that has not asked.
+func (l *Link) ReportSync() {
+	if l.ctl.every.Load() == 0 {
+		return
+	}
+	var news uint32
+	l.rmu.Lock()
+	for i, p := range l.paths {
+		if p.pkts != p.toldPkts {
+			news |= 1 << i
+		}
 	}
 	l.rmu.Unlock()
 	if news != 0 {

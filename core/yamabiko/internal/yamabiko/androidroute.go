@@ -458,6 +458,15 @@ type androidRouter struct {
 	refuseHeldOrphan int
 
 	nDirect, nTunnel, nDrop, nLearned    atomic.Uint64
+	// Single-flow fast path: the download's ACK stream is one tuple
+	// repeated; remembering its proxy verdict skips the orphan,
+	// DNS-steer and placement passes (3 parses, 2 map+lock, 3 clock
+	// reads) per ACK. Refreshed through the full path every 10s so
+	// flow last-seen/sweep semantics are unchanged. Guarded by mu;
+	// only plain ACK/data packets take it, never SYN/FIN/RST.
+	fastKey   flowKey
+	fastAt    time.Time
+	fastValid bool
 	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
 }
 
@@ -515,6 +524,14 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		return false
 	}
 	dst := netip.AddrFrom4([4]byte(pkt[16:20]))
+	if k, flags, ok := tcpFlow(pkt); ok && flags&(tcpSYN|tcpFIN|tcpRST) == 0 {
+		r.mu.Lock()
+		hit := r.fastValid && r.fastKey == k && time.Since(r.fastAt) < 10*time.Second
+		r.mu.Unlock()
+		if hit {
+			return r.toTunnel(pkt)
+		}
+	}
 	if dst.IsMulticast() || dst == netip.MustParseAddr("255.255.255.255") {
 		r.nDrop.Add(1) // neither the tunnel nor a dial can carry these
 		return false
@@ -1159,6 +1176,9 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 			if now.Sub(r.sweep) >= flowSweep {
 				r.sweepLocked(now)
 			}
+			if ok && !k.udp && f.verdict == names.Proxy {
+				r.fastKey, r.fastAt, r.fastValid = k, now, true
+			}
 			return f.verdict
 		}
 	}
@@ -1273,6 +1293,16 @@ func (r *androidRouter) RouteInbound(pkt []byte) bool {
 // steered answer's source is restored to the resolver the application
 // addressed.
 func (r *androidRouter) rewriteInbound(pkt []byte) {
+	// All four only act on a DNS answer (source port 53, UDP for
+	// learn/sniff, UDP or TCP for the steers); everything else was
+	// parsed four times to learn that. IPv6 keeps the old path.
+	if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+		ihl := int(pkt[0]&0x0f) * 4
+		if ihl < 20 || len(pkt) < ihl+2 || (pkt[9] != 17 && pkt[9] != 6) ||
+			pkt[ihl] != 0 || pkt[ihl+1] != 53 {
+			return
+		}
+	}
 	r.learnNames(pkt)
 	r.sniffResponse(pkt)
 	r.dnsDirect.Reply(pkt)

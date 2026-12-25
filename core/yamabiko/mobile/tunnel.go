@@ -4,10 +4,17 @@ package mobile
 
 import (
 	"context"
+	"os"
+	"sync/atomic"
+	"syscall"
+
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"golang.org/x/sys/unix"
+	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,40 +39,293 @@ type PacketFlow interface {
 	WritePacket(packet []byte)
 }
 
+// Limit Go parallelism: the data plane is a few hot goroutines;
+// more Ps only add scheduler contention on a phone (2130 measured
+// 49.2% at GOMAXPROCS=2 vs 75%+ unlimited in the full shell).
+func init() { runtime.GOMAXPROCS(2) }
+
 var tunnel struct {
 	sync.Mutex
 	cancel  context.CancelFunc
 	done    chan struct{}
 	in      chan []byte
 	run     *yamabiko.Tunnel
+	dev     *flowDevice
 	lastErr string
 }
 
 // flowDevice is the adapter as yamabiko.RunTunnel reads and writes it.
+// With a TUN fd attached (AttachTunFd) packets move straight between the
+// kernel and pooled buffers: no per-packet callback, copy or queue. Before
+// attachment, writes queue briefly and reads wait, as the adapter is
+// established from StartTunnel's settings.
 type flowDevice struct {
 	in   chan []byte
 	flow PacketFlow
 	wait *time.Timer
+
+	mu     sync.Mutex
+	file   *os.File
+	rawFd  int
+	queued [][]byte
+	closed bool
+	attach chan struct{}
+	pool   sync.Pool
+	// idle diagnostics: how the fd wait behaved
+	readEagain   atomic.Uint64
+	pollCalls    atomic.Uint64
+	pollTimeouts atomic.Uint64
+	pollErrs     atomic.Uint64
+	pollBadRev   atomic.Uint64
+	writeEagain  atomic.Uint64
+	inPkts       atomic.Uint64
+	inBytes      atomic.Uint64
+	outPkts      atomic.Uint64
+	outByts      atomic.Uint64
+	dropped      atomic.Uint64
+}
+
+const tunBufSize = 9216 // MTU 9000 plus headroom; matches the mux pool
+
+func (d *flowDevice) getBuf() *[]byte {
+	if bp, ok := d.pool.Get().(*[]byte); ok {
+		return bp
+	}
+	b := make([]byte, tunBufSize)
+	return &b
 }
 
 func (d *flowDevice) ReadPacket() ([]byte, error) {
-	select {
-	case p := <-d.in:
-		return p, nil
-	default:
+	bp, err := d.ReadPacketOwned()
+	if err != nil {
+		return nil, err
 	}
-	d.wait.Reset(time.Second)
-	select {
-	case p := <-d.in:
-		d.wait.Stop()
-		return p, nil
-	case <-d.wait.C:
-		return nil, relay.ErrNoPacket
+	pkt := append([]byte(nil), (*bp)...)
+	d.pool.Put(bp)
+	return pkt, nil
+}
+
+// ReadPacketOwned hands the caller a pooled buffer holding one packet;
+// ownership moves with it (the mux returns it to its own same-size pool).
+func (d *flowDevice) ReadPacketOwned() (*[]byte, error) {
+	for {
+		d.mu.Lock()
+		f, rawFd, closed := d.file, d.rawFd, d.closed
+		d.mu.Unlock()
+		if closed {
+			return nil, relay.ErrNoPacket
+		}
+		if f != nil {
+			bp := d.getBuf()
+			var n int
+			for {
+				var err error
+				n, err = f.Read((*bp)[:cap(*bp)])
+				if err == nil {
+					break
+				}
+				if errors.Is(err, syscall.EAGAIN) {
+					// Poller not engaged for this fd kind: wait in
+					// poll, waking on the shared second phase to
+					// notice Close.
+					d.readEagain.Add(1)
+					d.mu.Lock()
+					closed = d.closed
+					d.mu.Unlock()
+					if closed {
+						d.pool.Put(bp)
+						return nil, relay.ErrNoPacket
+					}
+					ms := int(time.Until(time.Now().Truncate(time.Second).Add(time.Second)) / time.Millisecond)
+					if ms < 1 {
+						ms = 1
+					}
+					d.pollCalls.Add(1)
+					fds := []unix.PollFd{{Fd: int32(rawFd), Events: unix.POLLIN}}
+					nr, perr := unix.Poll(fds, ms)
+					switch {
+					case perr != nil:
+						// Poll itself failed: retrying at once
+						// would spin a core. Back off; a packet
+						// waits at most this long, and only
+						// while the fd is broken this way.
+						d.pollErrs.Add(1)
+						time.Sleep(20 * time.Millisecond)
+					case nr == 0:
+						d.pollTimeouts.Add(1)
+					case fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 && fds[0].Revents&unix.POLLIN == 0:
+						// Ready only with an error: read would
+						// EAGAIN and poll return at once, for
+						// ever. Back off the same way.
+						d.pollBadRev.Add(1)
+						time.Sleep(20 * time.Millisecond)
+					}
+					continue
+				}
+				d.pool.Put(bp)
+				d.mu.Lock()
+				closed = d.closed
+				d.mu.Unlock()
+				if closed {
+					return nil, relay.ErrNoPacket
+				}
+				return nil, err
+			}
+			if n == 0 {
+				// A zero read retried at once spins; wait as for
+				// EAGAIN instead.
+				d.readEagain.Add(1)
+				d.pollCalls.Add(1)
+				fds := []unix.PollFd{{Fd: int32(rawFd), Events: unix.POLLIN}}
+				if nr, perr := unix.Poll(fds, 1000); perr != nil {
+					d.pollErrs.Add(1)
+					time.Sleep(20 * time.Millisecond)
+				} else if nr == 0 {
+					d.pollTimeouts.Add(1)
+				}
+				d.pool.Put(bp)
+				continue
+			}
+			*bp = (*bp)[:n]
+			d.inPkts.Add(1)
+			d.inBytes.Add(uint64(n))
+			return bp, nil
+		}
+		// No fd yet: wait for attachment or an InputPacket, waking on the
+		// shared whole-second phase like the other one-second loops.
+		select {
+		case p := <-d.in:
+			bp := d.getBuf()
+			*bp = append((*bp)[:0], p...)
+			d.inPkts.Add(1)
+			d.inBytes.Add(uint64(len(p)))
+			return bp, nil
+		default:
+		}
+		d.wait.Reset(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+		select {
+		case p := <-d.in:
+			d.wait.Stop()
+			bp := d.getBuf()
+			*bp = append((*bp)[:0], p...)
+			d.inPkts.Add(1)
+			d.inBytes.Add(uint64(len(p)))
+			return bp, nil
+		case <-d.attach:
+			d.wait.Stop()
+		case <-d.wait.C:
+			return nil, relay.ErrNoPacket
+		}
 	}
 }
 
-func (d *flowDevice) WritePacket(pkt []byte) error { d.flow.WritePacket(pkt); return nil }
-func (d *flowDevice) Close() error                 { return nil }
+func (d *flowDevice) WritePacket(pkt []byte) error {
+	d.mu.Lock()
+	f, rawFd, closed := d.file, d.rawFd, d.closed
+	if f == nil && !closed {
+		if d.flow != nil {
+			d.mu.Unlock()
+			d.flow.WritePacket(pkt)
+			d.outPkts.Add(1)
+			d.outByts.Add(uint64(len(pkt)))
+			return nil
+		}
+		if len(d.queued) < 512 {
+			d.queued = append(d.queued, append([]byte(nil), pkt...))
+		} else {
+			d.dropped.Add(1)
+		}
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Unlock()
+	if closed || f == nil {
+		d.dropped.Add(1)
+		return nil
+	}
+	for {
+		_, err := f.Write(pkt)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EAGAIN) {
+			d.writeEagain.Add(1)
+			d.pollCalls.Add(1)
+			fds := []unix.PollFd{{Fd: int32(rawFd), Events: unix.POLLOUT}}
+			if nr, perr := unix.Poll(fds, 1000); perr != nil {
+				d.pollErrs.Add(1)
+				time.Sleep(20 * time.Millisecond)
+			} else if nr == 0 {
+				d.pollTimeouts.Add(1)
+			} else if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 && fds[0].Revents&unix.POLLOUT == 0 {
+				d.pollBadRev.Add(1)
+				time.Sleep(20 * time.Millisecond)
+			}
+			d.mu.Lock()
+			closed = d.closed
+			d.mu.Unlock()
+			if closed {
+				d.dropped.Add(1)
+				return nil
+			}
+			continue
+		}
+		return err
+	}
+	d.outPkts.Add(1)
+	d.outByts.Add(uint64(len(pkt)))
+	return nil
+}
+
+func (d *flowDevice) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	f := d.file
+	d.file = nil
+	d.mu.Unlock()
+	if f != nil {
+		return f.Close()
+	}
+	return nil
+}
+
+// attachFd takes ownership of fd (the caller must not close it), flushes
+// anything queued before the adapter existed, and wakes the reader.
+func (d *flowDevice) attachFd(fd int) error {
+	// Nonblocking so Go's poller owns the wait: Close then unblocks a
+	// parked read, and a full TUN queue parks the writer instead of
+	// spinning or dropping.
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), "tun")
+	if f == nil {
+		return errors.New("bad tun fd")
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = f.Close()
+		return errors.New("tunnel is stopping")
+	}
+	old := d.file
+	d.file = f
+	d.rawFd = fd
+	queued := d.queued
+	d.queued = nil
+	d.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	for _, pkt := range queued {
+		_ = d.WritePacket(pkt)
+	}
+	select {
+	case d.attach <- struct{}{}:
+	default:
+	}
+	return nil
+}
 
 // StartTunnel runs the tunnel a configuration describes (yamabiko's own TOML
 // for the adapter mode: tun-addr and no socks-listen) over flow, and returns
@@ -81,9 +341,7 @@ func (d *flowDevice) Close() error                 { return nil }
 // wrong, if a tunnel is running already, or if the tunnel has not come up
 // within twenty seconds.
 func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
-	if flow == nil {
-		return "", errors.New("no adapter was given")
-	}
+	// flow may be nil when the caller attaches a TUN fd instead.
 	tunnel.Lock()
 	if tunnel.cancel != nil {
 		tunnel.Unlock()
@@ -97,7 +355,12 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 
 	wait := time.NewTimer(time.Hour)
 	wait.Stop()
-	dev := &flowDevice{in: in, flow: flow, wait: wait}
+	dev := &flowDevice{in: in, flow: flow, wait: wait, attach: make(chan struct{}, 1)}
+	tunnel.Lock()
+	if tunnel.done == done {
+		tunnel.dev = dev
+	}
+	tunnel.Unlock()
 	type up struct {
 		settings yamabiko.TunnelSettings
 		run      *yamabiko.Tunnel
@@ -109,7 +372,7 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 			func(s yamabiko.TunnelSettings, t *yamabiko.Tunnel) { ready <- up{s, t} })
 		tunnel.Lock()
 		if tunnel.done == done { // not stopped and started again meanwhile
-			tunnel.cancel, tunnel.in, tunnel.run = nil, nil, nil
+			tunnel.cancel, tunnel.in, tunnel.run, tunnel.dev = nil, nil, nil, nil
 			if err != nil {
 				tunnel.lastErr = err.Error()
 			}
@@ -167,13 +430,75 @@ func InputPacket(packet []byte) {
 // when none is running.
 func StopTunnel() {
 	tunnel.Lock()
-	cancel, done := tunnel.cancel, tunnel.done
+	cancel, done, dev := tunnel.cancel, tunnel.done, tunnel.dev
 	tunnel.Unlock()
 	if cancel == nil {
 		return
 	}
 	cancel()
+	if dev != nil {
+		_ = dev.Close() // unblocks a read parked on the TUN fd
+	}
 	<-done
+}
+
+// StartTunnelFd is StartTunnel for a caller that will attach the TUN fd
+// with AttachTunFd once the adapter is established from the settings.
+func StartTunnelFd(config, stateDir string) (string, error) {
+	return StartTunnel(config, stateDir, nil)
+}
+
+// AttachTunFd hands the established TUN fd to the running tunnel. Ownership
+// moves: the caller must not close it. Packets then move directly between
+// the kernel and the core, with no per-packet callback or copy.
+func AttachTunFd(fd int) error {
+	tunnel.Lock()
+	dev := tunnel.dev
+	tunnel.Unlock()
+	if dev == nil {
+		return errors.New("no tunnel running")
+	}
+	return dev.attachFd(fd)
+}
+
+// PacketStats reports TUN packet/byte counters as JSON, for the shell's
+// monitor: {"in_packets","in_bytes","out_packets","out_bytes","dropped"}.
+func PacketStats() string {
+	tunnel.Lock()
+	dev := tunnel.dev
+	tunnel.Unlock()
+	var inP, inB, outP, outB, drop uint64
+	if dev != nil {
+		inP, inB = dev.inPkts.Load(), dev.inBytes.Load()
+		outP, outB, drop = dev.outPkts.Load(), dev.outByts.Load(), dev.dropped.Load()
+	}
+	// The Android TUN path (StartTun) crosses androidPacketIO, not the
+	// flowDevice above: its counters are the ones that move there.
+	aInP, aInB, aOutP, aOutB := yamabiko.TunPacketStats()
+	inP, inB, outP, outB = inP+aInP, inB+aInB, outP+aOutP, outB+aOutB
+	out := map[string]uint64{
+		"in_packets": inP, "in_bytes": inB,
+		"out_packets": outP, "out_bytes": outB, "dropped": drop,
+	}
+	if dev != nil {
+		out["fd_read_eagain"] = dev.readEagain.Load()
+		out["fd_poll_calls"] = dev.pollCalls.Load()
+		out["fd_poll_timeouts"] = dev.pollTimeouts.Load()
+		out["fd_poll_errs"] = dev.pollErrs.Load()
+		out["fd_poll_badrevents"] = dev.pollBadRev.Load()
+		out["fd_write_eagain"] = dev.writeEagain.Load()
+	}
+	for k, v := range relay.IdleCounters() {
+		out[k] = v
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	out["goroutines"] = uint64(runtime.NumGoroutine())
+	out["gc_cycles"] = uint64(ms.NumGC)
+	out["heap_alloc"] = ms.HeapAlloc
+	out["total_alloc"] = ms.TotalAlloc
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 // TunnelRunning reports whether a tunnel is running.
@@ -256,4 +581,53 @@ func SetMemoryLimit(megabytes int) {
 		return
 	}
 	debug.SetMemoryLimit(int64(megabytes) << 20)
+}
+
+// StackSummary samples every goroutine's stack once and counts, per
+// goroutine, its state and first non-runtime frame. On-demand idle
+// diagnostics for the shell monitor: a spinning loop shows up runnable
+// in the same frame sample after sample. Wakes nothing by itself.
+func StackSummary() string {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	frames := map[string]uint64{}
+	states := map[string]uint64{}
+	var goroutines uint64
+	for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+		lines := strings.Split(block, "\n")
+		if len(lines) == 0 || !strings.HasPrefix(lines[0], "goroutine ") {
+			continue
+		}
+		goroutines++
+		state := ""
+		if i := strings.Index(lines[0], "["); i >= 0 {
+			if j := strings.Index(lines[0][i:], "]"); j > 0 {
+				state = lines[0][i+1 : i+j]
+			}
+		}
+		if comma := strings.Index(state, ","); comma >= 0 {
+			state = state[:comma]
+		}
+		states[state]++
+		frame := "?"
+		for _, line := range lines[1:] {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "created by ") {
+				continue
+			}
+			if strings.Contains(line, "(") && !strings.HasPrefix(line, "/") {
+				fn := line[:strings.Index(line, "(")]
+				if strings.HasPrefix(fn, "runtime.") || strings.HasPrefix(fn, "internal/") {
+					continue
+				}
+				frame = fn
+				break
+			}
+		}
+		frames[state+" "+frame]++
+	}
+	b, _ := json.Marshal(map[string]any{
+		"goroutines": goroutines, "states": states, "frames": frames,
+	})
+	return string(b)
 }

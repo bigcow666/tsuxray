@@ -43,6 +43,7 @@ public class TunService extends VpnService {
     // TUN/hev 跑在独立子进程 (:tun): LogBus 静态变量跨进程不共享,
     // 日志与启停确认一律广播回主进程 CoreService, 不能假报。
     public static final String ACTION_EVENT = "cc.bgb.tsuxray.TUN_EVENT";
+    public static final String ACTION_MONITOR = "cc.bgb.tsuxray.TUN_MONITOR";
     public static volatile boolean running = false;
     private static volatile TunService instance;
 
@@ -122,6 +123,7 @@ public class TunService extends VpnService {
     // 已绑物理网; wifiYielding 记录正为未验证 WiFi 让路,
     // 防日志刷屏。
     private volatile boolean dualBindMode = false;
+    private volatile boolean dualRebuildDone = false;
     // 双开内部分开: 绑定侧实际 TUN 内层地址 (与只读侧错开,
     // 同节点同默认 10.9.0.2 时服务端 hub 按内层地址分发回包,
     // 同址会互抢路由)。establish 时定, 配置 tun-addr 同步改。
@@ -381,6 +383,13 @@ public class TunService extends VpnService {
         if (best.equals(boundNetwork)) return;
         try {
             boolean ok = cm.bindProcessToNetwork(best);
+            // 3300-dual 验证: bind 返回 true 不等于进程真绑上,
+            // 读回 boundNetwork 核对, 不符重试一次。双开无效
+            // 时日志能定性是没绑/绑错/绑上仍丢。
+            if (ok && !best.equals(cm.getBoundNetworkForProcess())) {
+                ok = cm.bindProcessToNetwork(best)
+                        && best.equals(cm.getBoundNetworkForProcess());
+            }
             try {
                 // 绑蜂窝只绑进程不声明 underlying=蜂窝: 声明
                 // 底层蜂窝会压 WiFi 自动连 (审查3); WiFi 才声明。
@@ -391,7 +400,7 @@ public class TunService extends VpnService {
             boundToken = ok ? sessionToken : 0;
             log("双开后启动绑定: " + dualBindReason + ", 已绑"
                     + "物理网 " + describeNetwork(cm, best)
-                    + (ok ? "" : " (bindProcess 返回 false)"),
+                    + (ok ? " (已验证 boundNetwork)" : " (bindProcess 未生效)"),
                     sessionToken);
         } catch (Exception e) {
             boundNetwork = null;
@@ -567,6 +576,7 @@ public class TunService extends VpnService {
         wifiYieldingSinceMs = 0;
         wifiYieldTimedOut = false;
         dualBindMode = false;
+        dualRebuildDone = false;
         dualBindReason = "";
     }
 
@@ -614,7 +624,7 @@ public class TunService extends VpnService {
                 if (pm == null) return;
                 if (tunWakeLock == null) {
                     tunWakeLock = pm.newWakeLock(
-                            PowerManager.PARTIAL_WAKE_LOCK, "tsuxray:tun");
+                            PowerManager.PARTIAL_WAKE_LOCK, "tsuxray-aggressive:tun");
                     tunWakeLock.setReferenceCounted(false);
                 }
                 if (!tunWakeLock.isHeld()) {
@@ -638,7 +648,7 @@ public class TunService extends VpnService {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null && nm.getNotificationChannel("core") == null) {
                 nm.createNotificationChannel(new NotificationChannel(
-                        "core", "TsuXray", NotificationManager.IMPORTANCE_LOW));
+                        "core", "TsuXray 激进", NotificationManager.IMPORTANCE_LOW));
             }
             Notification n = new Notification.Builder(this, "core")
                     .setContentTitle("TsuXray 运行中")
@@ -722,6 +732,31 @@ public class TunService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         instance = this;
+        if (intent != null && ACTION_MONITOR.equals(intent.getAction())) {
+            final long sessionToken = token;
+            final int sid = startId;
+            Thread t = new Thread(() -> {
+                if (sessionToken == 0) {
+                    log("[监控] :tun核心进程: 未运行", sessionToken);
+                } else {
+                    String stats0 = null;
+                    try { stats0 = Mobile.packetStats(); } catch (Throwable ignored) {}
+                    for (String line : Diagnostics.sampleProcess(
+                            ":tun核心进程", Process.myPid(), 10)) {
+                        log(line, sessionToken);
+                    }
+                    try {
+                        String stats1 = Mobile.packetStats();
+                        log("[监控] 唤醒差值/10秒: " + Diagnostics.statsDiff(stats0, stats1),
+                                sessionToken);
+                    } catch (Throwable ignored) {}
+                }
+                if (token == 0) stopSelf(sid);
+            }, "tsu-monitor");
+            t.setDaemon(true);
+            t.start();
+            return START_NOT_STICKY;
+        }
         if (intent != null && ACTION_WAKELOCK.equals(intent.getAction())) {
             // 运行中切换开关: 只持/放锁, 不动 token/心跳/会话。
             // TUN 未起 (token=0) 时不持有, 免没人释放。
@@ -805,8 +840,9 @@ public class TunService extends VpnService {
     }
 
     // 两模式共用 VPN 接口参数 (地址/公网路由/DNS/分应用同现有),
-    // 只有 MTU 不同: hev 1500, 集成核心 1380 与配置 tun-mtu=1380
-    // 对齐 (隧道封装开销后不分片, 核心 netstack 按 1380 建栈)。
+    // 只有 MTU 不同: hev 1500 (普通 Xray 不变), 集成核心直连
+    // 9000 与配置 tun-mtu=9000 对齐 (手机内部大包聚合, 线上
+    // UDP 仍约 1400, 核心 netstack 按 9000 建栈); via 按 mtu。
     private ParcelFileDescriptor establishTun(int mtu, String bypass,
                                           int appMode, boolean integrated,
                                           String tunAddr,
@@ -814,7 +850,7 @@ public class TunService extends VpnService {
                                           long sessionToken)
             throws Exception {
         Builder builder = new Builder();
-        builder.setSession("TsuXray");
+        builder.setSession("TsuXray 激进");
         builder.setMtu(mtu);
         // establish 前判定双开后启动: 已有另一层 VPN 才绑
         // 物理网绕开; 先启动/单开不声明 underlying, 底层
@@ -827,6 +863,13 @@ public class TunService extends VpnService {
             // 不等于实际解绑, 残钉会让只读侧继续钉旧网。
             if (cm != null) unbindDual(cm);
             dualBindMode = scanOtherVpn(cm);
+            if (!dualBindMode && cm != null) {
+                // 3300-dual starter 竞态: 对方正在 establish
+                // 还没进 VPN 列表时首扫为空。短等复扫一次,
+                // 仍空才按先启动/单开只读。只等 150ms。
+                try { Thread.sleep(150); } catch (Exception ignored) {}
+                dualBindMode = scanOtherVpn(cm);
+            }
             boundNetwork = null;
             wifiYielding = false;
             wifiYieldingSinceMs = 0;
@@ -973,6 +1016,19 @@ public class TunService extends VpnService {
                         + " VPN (同时启动定序本侧绑), 转双开"
                         + "后启动绑定: " + dualBindReason,
                         sessionToken);
+                // 3300-dual: 迟判定转绑定时 TUN 内层地址已定
+                // .2, 只绑物理不改址会与另一侧同址互抢回包
+                // (双开无效)。核心未启动, 关 TUN 重建一次:
+                // 重建走 establish 前判定, 内层错开 .3、配置
+                // tun-addr 同步、绑定在核心 socket 前生效。
+                // 只重建一次防循环 (dualRebuildDone 闩锁)。
+                if (integrated && !dualRebuildDone) {
+                    dualRebuildDone = true;
+                    try { fd.close(); } catch (Exception ignored) {}
+                    return establishTun(mtu, bypass, appMode,
+                            integrated, tunAddr, ipv6Tunnel,
+                            sessionToken);
+                }
             }
         }
         if (fd != null && !dualBindMode) {
@@ -1126,9 +1182,9 @@ public class TunService extends VpnService {
                         StandardCharsets.UTF_8);
                 // 落盘配置守卫: 开机自启/被杀恢复直接复用旧
                 // config.toml, 不经 MainActivity 写配置校验。
-                // via+非 UDP (含大小写/转义写法) 拒绝启动,
-                // via 时 tun-mtu 按 mtu 改写 (旧 1380 纠正为
-                // 1343/跟自定义 mtu), establish 与核心同值。
+                // via+非 UDP (含大小写/转义写法) 拒绝启动;
+                // 直连 tun-mtu 强制 9000, via 按 mtu 改写,
+                // establish 与核心同值。
                 ViaGuard.GuardResult guard =
                         ViaGuard.guardConfig(config);
                 if (guard.error != null) {
@@ -1142,8 +1198,30 @@ public class TunService extends VpnService {
                 }
                 config = guard.config;
                 int tunMtu = guard.tunMtu;
-                tunFd = establishTun(tunMtu, bypass, appMode, true, tunAddr,
-                        ipv6Tunnel, sessionToken);
+                if (!String.valueOf(tunMtu).equals(guard.origTunMtu)) {
+                    log("节能守卫: 落盘配置 tun-mtu=" + guard.origTunMtu
+                            + "->" + tunMtu + " (直连 9000/via 按 mtu)",
+                            sessionToken);
+                }
+                try {
+                    tunFd = establishTun(tunMtu, bypass, appMode, true,
+                            tunAddr, ipv6Tunnel, sessionToken);
+                } catch (RuntimeException e) {
+                    // OEM 拒 MTU 9000: 只回退一次 1380, 且核心
+                    // tun-mtu 同步改 1380 (否则 gVisor 9000 写
+                    // TUN 1380 黑洞)。establish 返回 null 不回退
+                    // (权限/另一层 VPN 证据, 与 MTU 无关)。
+                    if (tunMtu != ViaGuard.TUN_MTU) throw e;
+                    tunMtu = ViaGuard.FALLBACK_TUN_MTU;
+                    config = ViaGuard.forceTopKey(config, "tun-mtu",
+                            tunMtu);
+                    log("TUN MTU " + ViaGuard.TUN_MTU
+                            + " 建立被拒 (" + e + "), 回退 " + tunMtu
+                            + " 重试一次, 核心 tun-mtu 同步改 "
+                            + tunMtu, sessionToken);
+                    tunFd = establishTun(tunMtu, bypass, appMode, true,
+                            tunAddr, ipv6Tunnel, sessionToken);
+                }
                 if (tunFd == null) {
                     log("TUN 建立失败: establish 返回 null (集成模式)", sessionToken);
                     unregisterNetworkObserver();
