@@ -543,7 +543,7 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.0 (3340正式包)");
+        LogBus.add("[版本] TsuXray 0.2.0.2 (3340正式包)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
