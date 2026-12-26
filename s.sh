@@ -8,7 +8,7 @@ BIN_MIDDLE=/usr/local/bin/tsubasa-middle
 CONF_DIR=/etc/tsubasa
 CONF=$CONF_DIR/config
 CONF_301=$CONF_DIR/config-301.01
-CONF_310=$CONF_DIR/config-310.34
+CONF_310=$CONF_DIR/config-312.25
 CONF_310_OLD=$CONF_DIR/config-310.30
 CONF_310_OLD2=$CONF_DIR/config-310.29
 RELAY_CONF=$CONF_DIR/relay-config
@@ -47,7 +47,7 @@ RELAY_UP_TRANSPORT=follow
 CARRY_ON=""
 RELAY_DROPPED=0
 RELAY_LEGACY_FORWARD=0
-MIDDLE_PROFILE=310.34
+MIDDLE_PROFILE=312.25
 RELAY_FEC=""
 RELAY_CC=""
 RELAY_MIGRATED=0
@@ -60,8 +60,8 @@ SAVE_CREATE_RELAY=0
 FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
-PROFILE=310.34
-SCRIPT_VERSION=9.7.31
+PROFILE=312.25
+SCRIPT_VERSION=9.7.32
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -156,10 +156,10 @@ valid_nexts() { # 出口组: 逗号分隔 host:port, 至少一个
     IFS="$oldifs"
     return 0
 }
-# 中转程序版本策略 (统一): 中转程序版本独立记录 MIDDLE_PROFILE, 默认 310.34,
-# 菜单13可改 301.01/310.34 (须与下一跳同代); 装/更新/切服务端档不擅自覆盖
+# 中转程序版本策略 (统一): 中转程序版本独立记录 MIDDLE_PROFILE, 默认 312.25,
+# 菜单13可改 301.01/312.25 (须与下一跳同代); 装/更新/切服务端档不擅自覆盖
 # 已装中转程序的版本, 状态页显示实际版本。链入口代次随服务端档, 切档须警告。
-middle_profile_eff() { case "${MIDDLE_PROFILE:-}" in 301.01|310.34) echo "$MIDDLE_PROFILE";; *) echo 310.34;; esac; }
+middle_profile_eff() { case "${MIDDLE_PROFILE:-}" in 301.01|312.25) echo "$MIDDLE_PROFILE";; *) echo 312.25;; esac; }
 middle_bin_version() {
     [ -x "$BIN_MIDDLE" ] || { echo "未装"; return; }
     local v; v=$("$BIN_MIDDLE" -version 2>/dev/null | head -n1)
@@ -167,7 +167,7 @@ middle_bin_version() {
 }
 middle_profile_detected() {
     local v; v=$(middle_bin_version)
-    case "$v" in *301.01*) echo 301.01;; *310.34*|*310.30*|*310.29*) echo 310.34;; *) middle_profile_eff;; esac
+    case "$v" in *301.01*) echo 301.01;; *312.25*|*310.30*|*310.29*) echo 312.25;; *) middle_profile_eff;; esac
 }
 relay_fec_eff() { case "${RELAY_FEC:-}" in 0|1) echo "$RELAY_FEC";; *) echo "${FEC:-1}";; esac; }
 relay_cc_eff() { case "${RELAY_CC:-}" in 0|1) echo "$RELAY_CC";; *) echo "${CC:-0}";; esac; }
@@ -182,7 +182,7 @@ update_relay_conf_key() { # key value
 }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=310.34; RELAY_FEC=""; RELAY_CC=""; RELAY_MIGRATED=0; PROFILE=310.34
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=312.25; RELAY_FEC=""; RELAY_CC=""; RELAY_MIGRATED=0; PROFILE=312.25
     CONF_CORRUPT=0; RELAY_CONF_CORRUPT=0; PORT_RAW=""; PORT_INVALID=0; PORTS_RAW=""; PORTS_INVALID=0
     local conf_ok=0
     if [ -f "$CONF" ]; then
@@ -197,8 +197,11 @@ load_conf() {
     fi
     if [ "$conf_ok" = "1" ]; then
         [ -z "$HOP" ] && HOP=10m
+        # 永不裸连: 手改/旧配置 LOOK 空且 OBFS=0 时归一开 obfs
+        # (312.25 服务端自动识别伪装, 裸连会静默成功)。
+        if [ -z "$LOOK" ] && [ "$OBFS" != "1" ]; then OBFS=1; fi
         FAKETCP=0
-        case "$PROFILE" in 301.01|310.34) ;; 310.29|310.30) PROFILE=310.34;; *) PROFILE=301.01;; esac
+        case "$PROFILE" in 301.01|312.25) ;; 310.29|310.30) PROFILE=312.25;; *) PROFILE=301.01;; esac
         if [ ! -f "$CONF_310" ]; then
             if [ -f "$CONF_310_OLD" ]; then cp "$CONF_310_OLD" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
             elif [ -f "$CONF_310_OLD2" ]; then cp "$CONF_310_OLD2" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310"; fi
@@ -244,7 +247,7 @@ load_conf() {
     is_num "$RELAY_CARRY_PORT" && RELAY_CARRY_PORT=$(norm_num "$RELAY_CARRY_PORT")
     case "$RELAY_TRANSPORT" in udp|faketcp|auto) ;; *) RELAY_TRANSPORT=udp;; esac
     case "${RELAY_UP_TRANSPORT:-follow}" in follow|udp|faketcp|auto) ;; *) RELAY_UP_TRANSPORT=follow;; esac
-    case "${MIDDLE_PROFILE:-}" in 301.01|310.34) ;; *) MIDDLE_PROFILE=310.34;; esac
+    case "${MIDDLE_PROFILE:-}" in 301.01|312.25) ;; *) MIDDLE_PROFILE=312.25;; esac
     case "${RELAY_FEC:-}" in ''|0|1) ;; *) RELAY_FEC="";; esac
     case "${RELAY_CC:-}" in ''|0|1) ;; *) RELAY_CC="";; esac
     case "${RELAY_MIGRATED:-}" in 1) RELAY_MIGRATED=1;; *) RELAY_MIGRATED=0;; esac
@@ -274,7 +277,7 @@ save_server_conf() {
     } | atomic_write "$CONF" 600 || { die "主配置保存失败"; return 1; }
     case "$PROFILE" in
         301.01) cp "$CONF" "$CONF_301" && chmod 600 "$CONF_301";;
-        310.34) cp "$CONF" "$CONF_310" && chmod 600 "$CONF_310";;
+        312.25) cp "$CONF" "$CONF_310" && chmod 600 "$CONF_310";;
     esac
     return 0
 }
@@ -317,7 +320,7 @@ tx_begin() {
     middle_running && TX_WAS_MIDDLE_RUNNING=1 || TX_WAS_MIDDLE_RUNNING=0
     TX_DIR=$(mktemp -d) || { TX_DIR=""; return 1; }
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-310.34" "$RELAY_CONF relay-config" \
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$RELAY_CONF relay-config" \
                 "$SYSTEMD_DIR/tsubasa.service unit-server-systemd" "$SYSTEMD_DIR/tsubasa-middle.service unit-middle-systemd" \
                 "$INITD_DIR/tsubasa unit-server-initd" "$INITD_DIR/tsubasa-middle unit-middle-initd" \
                 "$BIN bin-server" "$BIN_MIDDLE bin-middle"; do
@@ -332,7 +335,7 @@ tx_rollback() {
     [ -n "$TX_DIR" ] || return 0
     echo "操作失败, 回滚到操作前状态 (配置/档位/单元/二进制都恢复)..."
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-310.34" "$RELAY_CONF relay-config" \
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$RELAY_CONF relay-config" \
                 "$SYSTEMD_DIR/tsubasa.service unit-server-systemd" "$SYSTEMD_DIR/tsubasa-middle.service unit-middle-systemd" \
                 "$INITD_DIR/tsubasa unit-server-initd" "$INITD_DIR/tsubasa-middle unit-middle-initd" \
                 "$BIN bin-server" "$BIN_MIDDLE bin-middle"; do
@@ -352,11 +355,11 @@ tx_rollback() {
     echo "已回滚: 档位/配置与二进制一致, 没留半新半旧"
 }
 
-switch_profile() { # switch_profile 301.01|310.34
+switch_profile() { # switch_profile 301.01|312.25
     local target="$1" snap tport tports
     load_conf
     [ "$PROFILE" = "$target" ] && { echo "已是 $target"; return 0; }
-    case "$target" in 301.01) snap="$CONF_301";; 310.34) snap="$CONF_310";; *) die "未知内核 $target"; return 1;; esac
+    case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; *) die "未知内核 $target"; return 1;; esac
     if relay_has_exit; then
         echo "警告: 链入口开着, 切到 $target 后链入口代次随服务端变; 上一级中转机须同为 $target 代才能连上, 异代连不上"
     fi
@@ -409,14 +412,14 @@ do_switch_profile() {
     installed || { echo "未安装, 先选 [1]"; return; }
     load_conf
     echo "----- 切换内核 -----"
-    echo " 1. 310.34 (新空口, 须 v0.2.0.0 及以后客户端; 与 310.29/310.30 互通) $([ "$PROFILE" = 310.34 ] && echo '[当前]')"
+    echo " 1. 312.25 (新空口, 须 v0.2.0.0 及以后客户端; 与 310.29/310.30 互通) $([ "$PROFILE" = 312.25 ] && echo '[当前]')"
     echo "    注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须"
     echo " 2. 301.01 (旧空口, 须 App .16 及以前) $([ "$PROFILE" = 301.01 ] && echo '[当前]')"
     echo " 0. 返回"
     ask "选择" "0"
     case "$REPLY" in
         1|2)
-           local _t=310.34; [ "$REPLY" = "2" ] && _t=301.01
+           local _t=312.25; [ "$REPLY" = "2" ] && _t=301.01
            if [ "$_t" != "$PROFILE" ] && { relay_has_middle || relay_has_exit; }; then
                echo "警告: 中转/链入口开着。链入口代次随服务端档变, 上一级中转须同代; 本机中转程序版本保持 $(middle_profile_detected) 不变, 须与下一跳同代。异代连不上。"
                ask "确认切到 $_t? (y/N)" "N"
@@ -511,27 +514,25 @@ show_link() {
     add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
     if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
         echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
-        add_q "x-transport=auto"
-        add_q "look=quic"
+                add_q "look=quic"
         add_q "sni=$(urlencode "${LOOKSITE%:*}")"
     else
         echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
-        add_q "x-transport=auto"
-        if [ "$OBFS" = "1" ]; then
+                if [ "$OBFS" = "1" ]; then
             add_q "obfs=tls"
         fi
     fi
     add_q "fec=$FEC"
     add_q "cc=$CC"
     add_q "streams=$STREAMS"
-    [ -n "$HOP" ] && [ "$HOP" != "off" ] && add_q "hop=$(urlencode "$HOP")"
+    if [ "$HOP" = "off" ]; then add_q "hop=0"; elif [ -n "$HOP" ]; then add_q "hop=$(urlencode "$HOP")"; fi
     [ -n "$MAXRATE" ] && add_q "max-rate=$(urlencode "$MAXRATE")"
     link="tsubasa://$(urlencode "$PASSWORD")@$ip:$PORT?$q"
     echo "$link#tsubasa"
     if [ "$PORTS" -gt 1 ] 2>/dev/null; then
-        echo "安全组只放行 UDP $PORT-$(seg_end "$PORT" "$PORTS") + TCP $PORT (多端口 $PORTS 个, 客户端自动试流; 不要整段全放行其它端口)"
+        echo "安全组只放行 UDP $PORT-$(seg_end "$PORT" "$PORTS") (312.25 无 TCP 通道; 不要整段全放行其它端口)"
     else
-        echo "安全组放行 UDP + TCP $PORT"
+        echo "安全组放行 UDP $PORT (312.25 无 TCP 通道)"
     fi
     # 直连链接照常输出; 链密码单独提示 (中转机/App填法), 关时明说关+菜单13开
     SHOW_LINK_IP="$ip"; relay_status_line; SHOW_LINK_IP=""
@@ -588,10 +589,10 @@ download_bin() { # download_bin [middle] [档位]  middle=只装中转程序; �
                 amd64) sha=56313080c510659da7604eac8027a27171dadcd7a2dc9b107da2b96a8f2aa6d5;;
                 arm64) sha=67b82bb9e0af72118098cd2b3365ed3d33e6afbca19d6fdd33287406d8142c80;;
             esac;;
-        310.34) repo=AFK-in-RL/tsubasa; tag=v310.34; ver=310.34
+        312.25) repo=AFK-in-RL/tsubasa; tag=v312.25; ver=312.25
             case "$arch" in
-                amd64) sha=87b4f806264790dadaeedad9dcbf9487d030bc99ab29b43a58f0e0d73bc1889b;;
-                arm64) sha=ce67d244425cf653247c830b78444020f6c2f546644ac5fa487f9588080dbb2a;;
+                amd64) sha=8d092ed65d06c7b0ef5d9749bd3439c754ae856cfbf5171e6910690465b9977f;;
+                arm64) sha=42a0d4b6fc53862b5e122a4dc17b67c4bcbc466d3f49aacefb504b6519dba672;;
             esac;;
         *) die "未知档位 $want_profile, 没下载 (档位输错不默认 310)"; return 1;;
     esac
@@ -717,7 +718,7 @@ write_service() { # write_service [strict]
     if ip link show warp >/dev/null 2>&1; then
         args="$args -tun-mtu 1280"
     fi
-    args="$args -tcp-listen :$PORT -multi"
+    args="$args -multi"
     [ "$FEC" = "1" ] && args="$args -fec"
     if [ -n "$LOOK" ]; then
         args="$args -look $LOOK"
@@ -848,15 +849,15 @@ bin_version() { [ -x "$BIN" ] && "$BIN" -version 2>/dev/null | head -n1 || echo 
 # 旧版迁移提示: 默认新功能全开 (多端口8等)
 do_migrate_prompt() {
     local ver; ver=$(bin_version)
-    case "$ver" in *310.34*|*310.30*|*310.29*) return 0;; esac
+    case "$ver" in *312.25*|*310.30*|*310.29*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
-    echo "最新版 310.34: stream 处理提速/忙时不丢数据、streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair、隧道内 IPv6、客户端互通"
+    echo "最新版 312.25: stream 处理提速/忙时不丢数据、streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair、隧道内 IPv6、客户端互通"
     echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须; 菜单 [12] 可切回 301.01。"
-    echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) + TCP $PORT, 不放行则只有首端口可用。"
-    ask "是否更新至最新版 310.34 并启用新功能? (Y/n)" "Y"
+    echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) , 不放行则只有首端口可用。"
+    ask "是否更新至最新版 312.25 并启用新功能? (Y/n)" "Y"
     case "$REPLY" in n|N) echo "已取消更新, 保持旧版"; return 1;; esac
     PORTS=8
-    echo "更新至 310.34, 新功能默认启用 (菜单 [4] 可改)"
+    echo "更新至 312.25, 新功能默认启用 (菜单 [4] 可改)"
     return 0
 }
 
@@ -864,7 +865,7 @@ choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
     local def=1
     [ "$PROFILE" = "301.01" ] && def=2
     echo "请选择内核版本 (两档配置分开存, 菜单 [12] 可切换):"
-    echo " 1. 310.34 (新空口, 须 v0.2.0.0 及以后客户端; look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 1. 312.25 (新空口, 须 v0.2.0.0 及以后客户端; look QUIC伪装+多端口8+端口跳跃10m+FEC+Streams)"
     echo "    注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须"
     echo " 2. 301.01 (旧空口, 须 App .16 及以前)"
     echo " 0. 返回"
@@ -872,7 +873,7 @@ choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
         ask "选择" "$def"
         case "$REPLY" in
             0) return 1;;
-            1) PROFILE=310.34;;
+            1) PROFILE=312.25;;
             2) PROFILE=301.01;;
             *) echo "无效选择: 填 1 / 2 / 0, 输错不会默认选 310"; continue;;
         esac
@@ -886,7 +887,7 @@ choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
 
 choose_port_mode() {
     echo "请选择端口模式 (端口可改, 例如多端口可改 30000-30007, 单端口可改 30000):"
-    echo " 1. 多端口 (默认8个可改, UDP $PORT-$((PORT+7)) + TCP $PORT, 端口跳跃10m, 装完功能设置可改任意范围)"
+    echo " 1. 多端口 (默认8个可改, UDP $PORT-$((PORT+7)) , 端口跳跃10m, 装完功能设置可改任意范围)"
     echo " 2. 单端口 (只用 UDP+TCP $PORT, 端口跳跃10m保留, 装完可改任意端口)"
     while true; do
         ask "选择" "1"
@@ -900,16 +901,16 @@ choose_port_mode() {
                    fi
                    PORTS="$REPLY"; LAST_PORTS="$PORTS"; break
                done
-               HOP=10m; echo "已选 多端口$PORTS 个 (UDP $PORT-$(seg_end "$PORT" "$PORTS") + TCP $PORT)"; return 0;;
+               HOP=10m; echo "已选 多端口$PORTS 个 (UDP $PORT-$(seg_end "$PORT" "$PORTS") )"; return 0;;
             2) PORTS=1; HOP=10m; echo "已选 单端口, 端口跳跃10m保留"; return 0;;
             *) echo "请输入 1 或 2";;
         esac
     done
 }
 
-# 只下中转程序: 按 310.34 包下载, 但不改本机内核档位、不写任何配置快照。
+# 只下中转程序: 按 312.25 包下载, 但不改本机内核档位、不写任何配置快照。
 # (旧做法临时切档+save_conf, 下载后档位/快照被改不恢复; 现在档位只作下载参数。)
-# 只下中转程序: 按记录的中转程序版本下载 (默认 310.34, 菜单13可改),
+# 只下中转程序: 按记录的中转程序版本下载 (默认 312.25, 菜单13可改),
 # 不改本机服务端档位、不写服务端快照、不建假主配置。
 download_middle_keep_profile() {
     local keep_profile="$PROFILE" rc=0
@@ -986,11 +987,11 @@ do_update_latest() {
     fi
     load_conf
     if [ "$migrating" = "1" ]; then PORT="$LEGACY_PORT"; PASSWORD="$LEGACY_PASSWORD"; MIGRATED=1; fi
-    if [ "$PROFILE" != "310.34" ] || [ "$migrating" = "1" ]; then
+    if [ "$PROFILE" != "312.25" ] || [ "$migrating" = "1" ]; then
         echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须。"
-        [ "${CARRY_ON:-}" = "1" ] && echo "警告: 链入口开着, 更新到 310.34 后链入口代次变 310, 上一级中转须同为 310 代, 异代连不上"
+        [ "${CARRY_ON:-}" = "1" ] && echo "警告: 链入口开着, 更新到 312.25 后链入口代次变 310, 上一级中转须同为 310 代, 异代连不上"
         relay_has_middle && echo "警告: 本机中转程序版本保持 $(middle_profile_detected) 不被更新覆盖, 须与下一跳同代"
-        ask "确认已准备 v0.2.0.0 及以后客户端并更新到 310.34? (y/N)" "N"
+        ask "确认已准备 v0.2.0.0 及以后客户端并更新到 312.25? (y/N)" "N"
         case "$REPLY" in y|Y) ;; *) echo "已取消更新, 保持当前版本"; return;; esac
     fi
     if [ -f "$CONF_310" ] && conf_syntax_ok "$CONF_310" && { relay_has_middle || relay_has_exit; }; then
@@ -1003,18 +1004,18 @@ do_update_latest() {
     fi
     tx_begin || { die "事务快照失败, 没更新"; return; }
     # 先存当前档到自己快照, 再载 310 档快照; 下载/写单元失败整体回滚,
-    # 菜单不会显示 310.34 却跑旧二进制。
+    # 菜单不会显示 312.25 却跑旧二进制。
     SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     if [ -f "$CONF_310" ] && conf_syntax_ok "$CONF_310" && [ "$migrating" != "1" ]; then
         cp "$CONF_310" "$CONF" && chmod 600 "$CONF" || { tx_rollback; return; }
         load_conf
     fi
-    PROFILE=310.34; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
-    echo "一键更新到最新版 310.34，沿用该档端口 $PORT 和密码 (301.01 配置单独保留, 菜单 [12] 可切回; 中转/链入口独立保留, 中转程序版本不覆盖)"
+    PROFILE=312.25; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
+    echo "一键更新到最新版 312.25，沿用该档端口 $PORT 和密码 (301.01 配置单独保留, 菜单 [12] 可切回; 中转/链入口独立保留, 中转程序版本不覆盖)"
     relay_conflict_check || { echo "没更新: 端口重叠, 先改端口 (菜单13/7)"; tx_rollback; return; }
     install_deps || { die "依赖安装失败"; tx_rollback; return; }
     download_bin || { tx_rollback; return; }
-    load_conf; PROFILE=310.34; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
+    load_conf; PROFILE=312.25; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     write_service || { tx_rollback; return; }
     if ! svc restart; then die "服务端重启失败"; tx_rollback; return; fi
     sleep 2
@@ -1022,7 +1023,7 @@ do_update_latest() {
     restart_relay_if_on || relay_rc=1
     tx_clear
     if svc_running; then
-        [ "$relay_rc" = "0" ] && echo "已更新到 310.34，服务运行中" || echo "服务端已更新到 310.34 并运行中, 但中转单元/重启失败 (看上面), 菜单 [13] 选 4 修中转"
+        [ "$relay_rc" = "0" ] && echo "已更新到 312.25，服务运行中" || echo "服务端已更新到 312.25 并运行中, 但中转单元/重启失败 (看上面), 菜单 [13] 选 4 修中转"
     else
         echo "服务未起来，看日志菜单 [9]"
     fi
@@ -1062,7 +1063,7 @@ do_install_server() {
         if [ "$PROFILE" != "$old_profile" ]; then
             # 改档: 先存旧档到旧档快照, 再载目标档快照; 不覆盖目标档快照
             local target="$PROFILE" snap=""
-            case "$target" in 301.01) snap="$CONF_301";; 310.34) snap="$CONF_310";; esac
+            case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; esac
             PROFILE="$old_profile"; save_conf || { tx_rollback; return; }
             if [ -n "$snap" ] && [ -f "$snap" ] && conf_syntax_ok "$snap"; then
                 cp "$snap" "$CONF" && chmod 600 "$CONF" || { tx_rollback; return; }
@@ -1130,13 +1131,13 @@ do_install_server() {
 
 
 # 只装/更新中转端: 只下中转程序, 不写服务端服务、不启服务端。
-# 中转程序按记录版本下载 (默认 310.34, 菜单13可改), 不改本机服务端档位/快照, 不覆盖已有不同版本中转。
+# 中转程序按记录版本下载 (默认 312.25, 菜单13可改), 不改本机服务端档位/快照, 不覆盖已有不同版本中转。
 # 旧手动安装机先选这里: 不建假配置, 旧密码端口迁移入口保留 (选 [1] 再选 1 迁移)。
 do_install_middle() {
     load_conf
     local legacy=0
     if [ ! -f "$CONF" ] && extract_legacy; then legacy=1; fi
-    echo "中转程序版本: $(middle_profile_eff) (统一策略: 独立记录, 默认 310.34, 须与下一跳同代; 菜单 [13] 可改版本)"
+    echo "中转程序版本: $(middle_profile_eff) (统一策略: 独立记录, 默认 312.25, 须与下一跳同代; 菜单 [13] 可改版本)"
     tx_begin || { die "事务快照失败, 没装中转端"; return 1; }
     install_deps || { die "依赖安装失败"; tx_rollback; return 1; }
     if ! download_middle_keep_profile; then
@@ -1265,7 +1266,7 @@ do_change_port() {
     relay_conflict_check "$REPLY" "$PORTS" || { echo "没改端口: 先改中转监听/链入口端口, 或换个服务端端口"; return; }
     PORT="$REPLY"; PORT_INVALID=0; PORT_RAW="$PORT"
     save_conf || return
-    if write_service && svc restart; then sleep 1; echo "端口已更换 (服务端重启会断一下)，多端口范围随之变为 $PORT-$(seg_end "$PORT" "$PORTS")，安全组只放行 UDP 范围 + TCP $PORT"
+    if write_service && svc restart; then sleep 1; echo "端口已更换 (服务端重启会断一下)，多端口范围随之变为 $PORT-$(seg_end "$PORT" "$PORTS")，安全组只放行 UDP 范围 "
     else echo "端口已保存但单元/重启失败; 看日志 [9], 修好后菜单 [8] 重启"; return; fi
     show_link
 }
@@ -1328,12 +1329,12 @@ do_toggle_port_mode() {
             fi
             PORTS="$REPLY"; LAST_PORTS="$PORTS"; break
         done
-        echo "已切多端口$PORTS 个: 内核 $PROFILE, UDP $PORT-$(seg_end "$PORT" "$PORTS") + TCP $PORT, 端口跳跃保持 $(hop_disp)"
-        echo "安全组放行 UDP $PORT-$(seg_end "$PORT" "$PORTS") + TCP $PORT"
+        echo "已切多端口$PORTS 个: 内核 $PROFILE, UDP $PORT-$(seg_end "$PORT" "$PORTS") , 端口跳跃保持 $(hop_disp)"
+        echo "安全组放行 UDP $PORT-$(seg_end "$PORT" "$PORTS") "
     else
         LAST_PORTS="$PORTS"
         PORTS=1
-        echo "已切单端口: 内核 $PROFILE, 只用端口 $PORT (UDP+TCP), 端口跳跃保持 $(hop_disp), 上次多端口 $LAST_PORTS 个已记住"
+        echo "已切单端口: 内核 $PROFILE, 只用端口 $PORT (UDP), 端口跳跃保持 $(hop_disp), 上次多端口 $LAST_PORTS 个已记住"
         echo "安全组只放行 UDP+TCP $PORT"
     fi
     apply_settings
@@ -1689,7 +1690,7 @@ relay_tx_begin() {
     PREV_RELAY_TRANSPORT="$RELAY_TRANSPORT"; PREV_RELAY_UP_TRANSPORT="$RELAY_UP_TRANSPORT"; PREV_RELAY_FEC="${RELAY_FEC:-}"; PREV_RELAY_CC="${RELAY_CC:-}"
     RELAY_TX_DIR=$(mktemp -d) || { RELAY_TX_DIR=""; return 1; }
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-310.34" "$RELAY_CONF relay-config"; do
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$RELAY_CONF relay-config"; do
         src=${pair% *}; dst=${pair##* }
         if [ -f "$src" ]; then cp "$src" "$RELAY_TX_DIR/$dst" || { rm -rf "$RELAY_TX_DIR"; RELAY_TX_DIR=""; return 1; }
         else : > "$RELAY_TX_DIR/$dst.absent"; fi
@@ -1740,7 +1741,7 @@ relay_tx_rollback() { # relay_tx_rollback [middle|carry|both]
             ;;
         *)
             local pair src dst
-            for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-310.34" "$RELAY_CONF relay-config"; do
+            for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$RELAY_CONF relay-config"; do
                 src=${pair% *}; dst=${pair##* }
                 if [ -f "$RELAY_TX_DIR/$dst.absent" ]; then rm -f "$src"
                 elif [ -f "$RELAY_TX_DIR/$dst" ]; then mkdir -p "$CONF_DIR"; cp "$RELAY_TX_DIR/$dst" "$src"; chmod 600 "$src"; fi
@@ -2454,13 +2455,13 @@ change_middle_profile() {
     load_conf
     echo "----- 中转程序版本 -----"
     echo "当前记录 $(middle_profile_eff), 实际 $(middle_bin_version); 中转程序须与下一跳同代 (310 与 301 空口不互通)"
-    echo " 1. 310.34 (默认, 配 310 落地/下一跳)"
+    echo " 1. 312.25 (默认, 配 310 落地/下一跳)"
     echo " 2. 301.01 (配 301 落地/下一跳)"
     echo " 0. 返回"
     ask "选择" "0"
     local target=""
     case "$REPLY" in
-        1) target=310.34;; 2) target=301.01;; 0) return 0;;
+        1) target=312.25;; 2) target=301.01;; 0) return 0;;
         *) echo "无效选择: 填 1 / 2 / 0, 输错不默认 310"; return 1;;
     esac
     [ "$target" = "$(middle_profile_detected)" ] && [ -x "$BIN_MIDDLE" ] && { echo "已是 $target"; return 0; }
@@ -2534,7 +2535,7 @@ do_relay_menu() {
         fi
         echo " 4. 应用/重启中转 (中转机和链入口各自独立应用, 一边失败不连坐另一边)"
         echo " 5. 改链密码 (链入口/中转开着也能改, 改完同步本机单元; 其它机器/App 须同步改)"
-        echo " 6. 中转程序版本 (当前 $(middle_profile_eff); 310.34/301.01, 须与下一跳同代)"
+        echo " 6. 中转程序版本 (当前 $(middle_profile_eff); 312.25/301.01, 须与下一跳同代)"
         echo " 7. 中转 FEC (当前 $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
         echo " 8. 中转 CC (当前 $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
         echo " 0. 返回"
@@ -2754,7 +2755,7 @@ menu() {
         if relay_only; then
             echo " 2. 一键更新中转程序 ($(middle_profile_eff); 本机是中转机, 只更新中转并重写单元, 不装服务端)"
         else
-            echo " 2. 一键更新到最新版 (310.34; 服务端+中转一起更新, 只装中转时只更新中转)"
+            echo " 2. 一键更新到最新版 (312.25; 服务端+中转一起更新, 只装中转时只更新中转)"
         fi
         echo " 3. 查看状态与导入链接"
         echo " 4. 功能设置 (多端口/max-rate/look/端口跳跃时间 等)"
@@ -2766,7 +2767,7 @@ menu() {
         echo " 9. 日志 (服务端/中转可选)"
         echo " 10. 卸载"
         if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
-        echo " 12. 切换内核 310.34/301.01 (当前 $PROFILE, 服务端两档分开存, 中转/链入口不丢)"
+        echo " 12. 切换内核 312.25/301.01 (当前 $PROFILE, 服务端两档分开存, 中转/链入口不丢)"
         echo " 13. 中转设置 (中转机/链入口/链密码/中转版本, 当前 $(relay_disp), 中转程序 $(middle_profile_eff))"
         echo " 0. 退出"
         ask "选择" "0"
