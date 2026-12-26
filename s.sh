@@ -11,6 +11,7 @@ CONF_301=$CONF_DIR/config-301.01
 CONF_310=$CONF_DIR/config-312.25
 CONF_310_OLD=$CONF_DIR/config-310.30
 CONF_310_OLD2=$CONF_DIR/config-310.29
+CONF_310_OLD3=$CONF_DIR/config-310.34
 RELAY_CONF=$CONF_DIR/relay-config
 SYSTEMD_DIR=${TSU_SYSTEMD_DIR:-/etc/systemd/system}
 INITD_DIR=${TSU_INITD_DIR:-/etc/init.d}
@@ -61,7 +62,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=312.25
-SCRIPT_VERSION=9.7.32
+SCRIPT_VERSION=9.7.33
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -167,7 +168,7 @@ middle_bin_version() {
 }
 middle_profile_detected() {
     local v; v=$(middle_bin_version)
-    case "$v" in *301.01*) echo 301.01;; *312.25*|*310.30*|*310.29*) echo 312.25;; *) middle_profile_eff;; esac
+    case "$v" in *301.01*) echo 301.01;; *312.25*|*310.34*|*310.30*|*310.29*) echo 312.25;; *) middle_profile_eff;; esac
 }
 relay_fec_eff() { case "${RELAY_FEC:-}" in 0|1) echo "$RELAY_FEC";; *) echo "${FEC:-1}";; esac; }
 relay_cc_eff() { case "${RELAY_CC:-}" in 0|1) echo "$RELAY_CC";; *) echo "${CC:-0}";; esac; }
@@ -201,9 +202,10 @@ load_conf() {
         # (312.25 服务端自动识别伪装, 裸连会静默成功)。
         if [ -z "$LOOK" ] && [ "$OBFS" != "1" ]; then OBFS=1; fi
         FAKETCP=0
-        case "$PROFILE" in 301.01|312.25) ;; 310.29|310.30) PROFILE=312.25;; *) PROFILE=301.01;; esac
+        case "$PROFILE" in 301.01|312.25) ;; 310.29|310.30|310.34) PROFILE=312.25;; *) PROFILE=301.01;; esac
         if [ ! -f "$CONF_310" ]; then
-            if [ -f "$CONF_310_OLD" ]; then cp "$CONF_310_OLD" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
+            if [ -f "$CONF_310_OLD3" ]; then cp "$CONF_310_OLD3" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
+            elif [ -f "$CONF_310_OLD" ]; then cp "$CONF_310_OLD" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
             elif [ -f "$CONF_310_OLD2" ]; then cp "$CONF_310_OLD2" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310"; fi
         fi
     fi
@@ -849,7 +851,7 @@ bin_version() { [ -x "$BIN" ] && "$BIN" -version 2>/dev/null | head -n1 || echo 
 # 旧版迁移提示: 默认新功能全开 (多端口8等)
 do_migrate_prompt() {
     local ver; ver=$(bin_version)
-    case "$ver" in *312.25*|*310.30*|*310.29*) return 0;; esac
+    case "$ver" in *312.25*|*310.34*|*310.30*|*310.29*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
     echo "最新版 312.25: stream 处理提速/忙时不丢数据、streams 条带修复、多端口(默认8)、max-rate、look QUIC伪装、端口跳跃时间(默认10m)、tail-repair、隧道内 IPv6、客户端互通"
     echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须; 菜单 [12] 可切回 301.01。"
