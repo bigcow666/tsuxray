@@ -36,6 +36,7 @@ type RepairMeta struct {
 	K    uint16 // number of source symbols in the generation
 	E    uint16 // coded symbol size (bytes)
 	Seed uint32 // coefficient seed
+	R    int    // which repair of the generation it is, that the seed is made from (RepairSeed); the encoder's to say
 	// Mixed says the coefficients come from genCoeffsMixed, not genCoeffs:
 	// not carried on the wire, so both ends must have agreed on it.
 	Mixed bool
@@ -97,8 +98,15 @@ func (e *Encoder) SetRetention(gens, maxBytes int, maxAge time.Duration) {
 }
 
 // Expire lets go of the kept generations past the age limit, even while nothing is
-// sealed to prompt it.
-func (e *Encoder) Expire() { e.trimKept() }
+// sealed to prompt it, and says when all of those left will be past it: zero when
+// none is left, or there is no limit.
+func (e *Encoder) Expire() time.Time {
+	e.trimKept()
+	if e.keepAge <= 0 || len(e.kept) == e.keptHead {
+		return time.Time{}
+	}
+	return e.kept[len(e.kept)-1].at.Add(e.keepAge + time.Millisecond)
+}
 
 // KeptBytes reports the source payload bytes held for kept generations.
 func (e *Encoder) KeptBytes() int { return e.keptBytes }
@@ -156,21 +164,14 @@ func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
 	return metas, coded
 }
 
-// MoreRepairs returns up to n fresh repair symbols for a sealed generation that is
-// still kept, continuing the repair index after those already produced so that no
-// seed repeats one the receiver may hold. It produces at most k+8 repairs in all
-// for a generation -- the most a decoder will take -- and nothing for a generation
-// no longer kept.
+// MoreRepairs returns n fresh repair symbols for a sealed generation that is still
+// kept, and nothing for one that is not. The repair index goes on from those already
+// produced, so that no seed repeats one the receiver may hold; how many there have been
+// says nothing of how many came.
 func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]byte) {
 	e.trimKept()
 	sg := e.keptGen(gen)
 	if sg == nil {
-		return nil, nil
-	}
-	if room := len(sg.src) + 8 - sg.nextR; n > room {
-		n = room
-	}
-	if n <= 0 {
 		return nil, nil
 	}
 	metas, coded = encodeRepairs(sg.gen, sg.nextR, n, sg.src, sg.e, e.Mixed)
@@ -236,12 +237,12 @@ func symbolSize(src [][]byte) int {
 	return E
 }
 
-// repairSeed is the coefficient seed of repair r of a generation: a hash of
+// RepairSeed is the coefficient seed of repair r of a generation (a Block's is 0): a hash of
 // the two, distinct for distinct r within a generation but in no arithmetic
 // progression, whose members are far from independent over GF(2) -- what
-// genCoeffs needs of its seeds (see there). Seeds travel with the repairs, so
-// a decoder takes whatever seeds an encoder chose.
-func repairSeed(gen uint32, r int) uint32 {
+// genCoeffs needs of its seeds (see there). The seed travels with the repair, or r does: a
+// decoder is given the seed, and takes whatever an encoder chose.
+func RepairSeed(gen uint32, r int) uint32 {
 	z := uint64(gen)<<32 | uint64(uint32(r))
 	z = (z ^ z>>33) * 0xff51afd7ed558ccd
 	z = (z ^ z>>33) * 0xc4ceb9fe1a85ec53
@@ -276,7 +277,7 @@ func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) (
 		coeffs = make([]byte, k)
 	}
 	for i := 0; i < n; i++ {
-		seed := repairSeed(gen, startR+i)
+		seed := RepairSeed(gen, startR+i)
 		fillCoeffs(coeffs, seed, mixed)
 		c := buf[i*E : (i+1)*E : (i+1)*E]
 		for j, s := range src {
@@ -286,7 +287,7 @@ func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) (
 			c[1] ^= row[byte(len(s))]
 			addMul(c[symLenHdr:symLenHdr+len(s)], s, f)
 		}
-		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, R: startR + i, Mixed: mixed}
 		coded[i] = c
 	}
 	return metas, coded
@@ -303,10 +304,10 @@ func encodeTogether(gen uint32, startR, n int, src [][]byte, E int, mixed bool) 
 	coded, coeffs := rows[:n:n], rows[n:]
 	buf := wideBuf(n * (stride + k)) // the symbols, then their coefficients
 	for i := range metas {
-		seed := repairSeed(gen, startR+i)
+		seed := RepairSeed(gen, startR+i)
 		coded[i], coeffs[i] = buf[i*stride:i*stride+E:(i+1)*stride], buf[n*stride+i*k:][:k]
 		fillCoeffs(coeffs[i], seed, mixed)
-		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, R: startR + i, Mixed: mixed}
 	}
 	sumBy(coded, src, coeffs, stride, E-symLenHdr)
 	for j, s := range src {
@@ -418,8 +419,11 @@ type Decoder struct {
 
 	lmu              sync.Mutex // guards the loss counters and generation-size means (read on other goroutines)
 	lossExp, lossRcv int
-	dlMissing        uint64  // sources charged missing at finalize, less late arrivals that handed the charge back (Missing)
-	avgK, avgK2      float64 // running means of the peer's generation size and of its square, learned from repairs
+	// Downlink account (display only, formal dl graft), folded in at
+	// finalize and never decayed: expected == direct + recovered +
+	// missing for every generation counted.
+	dlExp, dlDirect, dlRecovered, dlMissing uint64
+	avgK, avgK2                             float64 // running means of the peer's generation size and of its square, learned from repairs
 
 	rebuilt []*genState // rebuilt from repairs and not yet counted, oldest first
 }
@@ -431,8 +435,6 @@ type genState struct {
 	repairs   []repairRow         // received repair equations
 	repairIDs map[uint32]struct{} // seeds already accepted (deduplicates equations)
 	delivered map[int]bool        // indices already emitted (dedup across recv/recover)
-	handed    int                 // distinct indices emitted that count toward k (all of them, while k is unknown)
-	missing   int                 // charged to the decoder's missing account at finalize
 	solved    bool
 	recovered bool // solving it needed a repair, i.e. the wire lost something
 	counted   bool // already folded into loss stats
@@ -495,13 +497,16 @@ func (d *Decoder) finalize(gs *genState) {
 		// lost is invisible to any shortfall statistic, and on a bursty path
 		// that is precisely the generation that failed.
 		gs.counted = true
-		// It is not charged to the missing account: without k there is no
-		// count of sources to be short of, and a guessed charge could
-		// never be handed back exactly by a late arrival.
 		// Charge it to the loss estimate at the recent generation size. Leaving it
 		// out biased the estimate low on exactly the generations that fared worst
 		// -- when loss comes in bursts, the repair goes down with the sources --
 		// and the redundancy the peer is asked for is sized from that estimate.
+		// The downlink account (display only) does not guess with it: an
+		// unknown-k generation is not counted there at all, neither its
+		// arrived sources as direct nor the guessed shortfall as missing
+		// (3340口径) -- a small flush remnant charged at the mean size
+		// invented missing packets that never went, and counting only
+		// its direct side would dilute the loss the account shows.
 		d.lmu.Lock()
 		if k := int(d.avgK + 0.5); k > 0 {
 			charge := k
@@ -516,13 +521,17 @@ func (d *Decoder) finalize(gs *genState) {
 		return
 	}
 	gs.counted = true
-	if gs.handed < gs.k {
-		gs.missing = gs.k - gs.handed
-	}
 	d.lmu.Lock()
-	d.dlMissing += uint64(gs.missing)
 	d.lossExp += gs.k
 	d.lossRcv += min(gs.arrived, gs.k)
+	direct := min(gs.arrived, gs.k)
+	d.dlExp += uint64(gs.k)
+	d.dlDirect += uint64(direct)
+	if gs.solved {
+		d.dlRecovered += uint64(gs.k - direct)
+	} else {
+		d.dlMissing += uint64(gs.k - direct)
+	}
 	d.decayLocked()
 	d.lmu.Unlock()
 }
@@ -542,6 +551,14 @@ func (d *Decoder) Loss() float64 {
 	return l
 }
 
+// Account is the downlink source account over finalized generations:
+// expected, direct, recovered, missing. Display only.
+func (d *Decoder) Account() (expected, direct, recovered, missing uint64) {
+	d.lmu.Lock()
+	defer d.lmu.Unlock()
+	return d.dlExp, d.dlDirect, d.dlRecovered, d.dlMissing
+}
+
 // LossSample is Loss together with how many source symbols the estimate rests on,
 // so protection can be sized from a confidence bound instead of a thin sample.
 func (d *Decoder) LossSample() (loss float64, symbols int) {
@@ -555,21 +572,6 @@ func (d *Decoder) LossSample() (loss float64, symbols int) {
 		l = 0
 	}
 	return l, d.lossExp
-}
-
-// Missing is the cumulative count of source datagrams charged missing:
-// for each generation whose size a repair revealed, k less the sources
-// handed up when the generation was finalized (rebuilt, all-direct, or
-// retired short), less any of those sources that arrived late after the
-// charge and were handed up then. A generation no repair ever revealed
-// the size of charges nothing. Together with the caller's delivered and
-// reconstructed counts this is the FEC share of the downlink account:
-// direct = delivered - reconstructed, recovered = reconstructed,
-// missing = Missing, and a late source moves one from missing to direct.
-func (d *Decoder) Missing() uint64 {
-	d.lmu.Lock()
-	defer d.lmu.Unlock()
-	return d.dlMissing
 }
 
 // AvgK is the recent mean size of the generations the peer sends, learned from
@@ -650,11 +652,41 @@ func (d *Decoder) SetRetention(maxGens int, maxAge time.Duration) {
 }
 
 // Expire retires the generations past the age limit even while no new symbol
-// arrives to prompt it.
-func (d *Decoder) Expire() {
+// arrives to prompt it, and says when all of those left will be: zero when
+// none is left, or there is no limit.
+func (d *Decoder) Expire() time.Time {
 	now := d.now()
 	d.sweep(now)
 	d.retireOld(now)
+	if d.maxAge <= 0 || len(d.order) == 0 {
+		return time.Time{}
+	}
+	at := now
+	if gs := d.gens[d.order[len(d.order)-1]]; gs != nil {
+		at = gs.opened
+	}
+	return at.Add(d.maxAge + time.Millisecond)
+}
+
+// Begun is when the first symbol came of generation g, or, of g none having come,
+// of the next that has one.
+func (d *Decoder) Begun(g uint32) (time.Time, bool) {
+	for n := 0; d.seen && g <= d.newest && n < 4*d.maxGens; g, n = g+1, n+1 {
+		if gs := d.gens[g]; gs != nil {
+			return gs.opened, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Short reports whether generation g cannot be decoded yet, no symbol of it
+// having come included.
+func (d *Decoder) Short(g uint32) bool {
+	if gs := d.gens[g]; gs != nil {
+		return !gs.solved
+	}
+	_, gone := d.retired[g]
+	return !gone
 }
 
 // Newest reports the highest generation id seen, and whether any has been.
@@ -715,12 +747,7 @@ type Shortfall struct {
 	Age  time.Duration // since the generation's first symbol
 	Idle time.Duration // since its latest symbol
 	// Unseen marks a generation no symbol of which has arrived, known only from the
-	// ids on either side of it; Have and K are then zero, and Age and
-	// Idle run from when the next generation's first symbol arrived --
-	// when the gap became known. Without that clock an unseen
-	// generation beside the newest (the tail of a burst, nothing
-	// after it) was never quiet long enough to ask for: the gate
-	// that waits for a later generation or a settle had neither.
+	// ids on either side of it; Have, K, Age and Idle are then zero.
 	Unseen bool
 }
 
@@ -741,35 +768,15 @@ func (d *Decoder) Shortfalls(max int) []Shortfall {
 	if span := uint32(4 * d.maxGens); d.newest-low > span {
 		low = d.newest - span // a wild id must not make the walk unbounded
 	}
-	// The generations that exist in the span, in order, so an unseen
-	// one's successor -- whose first symbol revealed the gap -- is at
-	// hand while walking.
-	var exist []uint32
-	for _, g := range d.order {
-		if g >= low && g <= d.newest && d.gens[g] != nil {
-			exist = append(exist, g)
-		}
-	}
-	slices.Sort(exist)
 	var out []Shortfall
-	ei := 0
 	for g := low; len(out) < max; g++ {
-		for ei < len(exist) && exist[ei] < g {
-			ei++
-		}
 		if gs := d.gens[g]; gs != nil {
 			if !gs.solved {
 				out = append(out, Shortfall{Gen: g, Have: len(gs.have) + len(gs.repairs), K: gs.k,
 					Age: now.Sub(gs.opened), Idle: now.Sub(gs.last)})
 			}
 		} else if _, gone := d.retired[g]; !gone {
-			sf := Shortfall{Gen: g, Unseen: true}
-			if ei < len(exist) {
-				if succ := d.gens[exist[ei]]; succ != nil {
-					sf.Age, sf.Idle = now.Sub(succ.opened), now.Sub(succ.opened)
-				}
-			}
-			out = append(out, sf)
+			out = append(out, Shortfall{Gen: g, Unseen: true})
 		}
 		if g == d.newest {
 			break
@@ -793,17 +800,6 @@ func (d *Decoder) AddSource(gen uint32, idx int, payload []byte) []Recovered {
 		// generation that a stalled receiver finds waiting in its socket after the age
 		// limit retired it -- is delivered unless it already was.
 		if rg := d.retired[gen]; rg != nil && rg.take(idx) {
-			if rg.missing > 0 {
-				// Charged missing when its generation was retired, and
-				// here it is: hand the charge back. The caller counts
-				// the delivery direct, so expected does not move.
-				rg.missing--
-				d.lmu.Lock()
-				if d.dlMissing > 0 {
-					d.dlMissing--
-				}
-				d.lmu.Unlock()
-			}
 			return []Recovered{{Gen: gen, Idx: idx, Payload: append([]byte(nil), payload...)}}
 		}
 		return nil
@@ -819,7 +815,6 @@ func (d *Decoder) AddSource(gen uint32, idx int, payload []byte) []Recovered {
 	var out []Recovered
 	if !gs.delivered[idx] {
 		gs.arrive(idx)
-		gs.handed++
 		gs.have[idx] = append([]byte(nil), payload...)
 		gs.delivered[idx] = true
 		out = append(out, Recovered{Gen: gen, Idx: idx, Payload: append([]byte(nil), payload...)})
@@ -853,11 +848,6 @@ func (d *Decoder) AddRepair(m RepairMeta, coded []byte) []Recovered {
 	}
 	if !gs.known {
 		d.observeK(k)
-		for i := range gs.delivered { // sources tagged beyond k do not count toward it handed up
-			if i >= k {
-				gs.handed--
-			}
-		}
 	}
 	gs.known, gs.k, gs.e = true, k, e
 	for i := range gs.have { // drop any earlier sources tagged beyond the now-known k
@@ -885,29 +875,35 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 		return nil // not enough symbols to solve yet
 	}
 
-	have := make([][]byte, gs.k)
+	var haveBuf [64][]byte
+	var have [][]byte
+	if gs.k <= len(haveBuf) {
+		have = haveBuf[:gs.k]
+	} else {
+		have = make([][]byte, gs.k)
+	}
 	for idx, payload := range gs.have {
 		if idx < gs.k {
 			have[idx] = payload
 		}
 	}
-	sol := rebuild(have, gs.repairs, gs.e)
-	if sol == nil {
+	var out []Recovered
+	ok := rebuild(have, len(gs.repairs), func(i int) (uint32, []byte, bool) {
+		r := gs.repairs[i]
+		return r.seed, r.coded, r.mixed
+	}, gs.e, func(idx int, p []byte) {
+		if gs.delivered[idx] {
+			return
+		}
+		gs.delivered[idx] = true
+		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true, Payload: append([]byte(nil), p...)})
+	})
+	if !ok {
 		return nil // not full rank yet
 	}
 	gs.solved, gs.recovered = true, true
 	gs.solvedAt = d.now()
 	d.rebuilt = append(d.rebuilt, gs) // counted after lateGrace: its other sources may yet arrive
-	var out []Recovered
-	for idx := 0; idx < gs.k; idx++ {
-		p, ok := sol[idx]
-		if !ok || gs.delivered[idx] {
-			continue
-		}
-		gs.delivered[idx] = true
-		gs.handed++
-		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true, Payload: append([]byte(nil), p...)})
-	}
 	gs.release()
 	return out
 }
@@ -924,7 +920,6 @@ type retiredGen struct {
 	k         int      // source count, if a repair showed it (0: unknown)
 	all       bool     // every source was handed up: the generation was solved
 	delivered []uint64 // otherwise, a bitset of the indices handed up
-	missing   int      // charged missing at finalize, handed back as late sources arrive
 }
 
 // retiredSolved stands for every solved generation; take never writes to it.
@@ -938,7 +933,7 @@ func retire(gs *genState) *retiredGen {
 	if gs.solved {
 		return retiredSolved
 	}
-	rg := &retiredGen{missing: gs.missing}
+	rg := &retiredGen{}
 	if gs.known {
 		rg.k = gs.k
 	}
@@ -967,127 +962,80 @@ func (rg *retiredGen) take(idx int) bool {
 	return true
 }
 
-// invert returns the inverse of the square matrix a over GF(256), or nil
-// where it has none. a is left as it was.
-func invert(a [][]byte) [][]byte {
-	m := len(a)
-	w := make([][]byte, m) // a, and the identity beside it
-	for i := range w {
-		w[i] = make([]byte, 2*m)
-		copy(w[i], a[i])
-		w[i][m+i] = 1
-	}
-	for col := 0; col < m; col++ {
-		sel := col
-		for sel < m && w[sel][col] == 0 {
-			sel++
-		}
-		if sel == m {
-			return nil
-		}
-		w[col], w[sel] = w[sel], w[col]
-		scale(w[col], ginv(w[col][col]))
-		for i := range w {
-			if f := w[i][col]; i != col && f != 0 {
-				addMul(w[i], w[col], f)
+// inverse finishes the row operations started when the independent repairs
+// were picked, and puts the result in inv in missing-column order. basis has unit
+// pivots at lead; ops is the same operations applied to the identity so far.
+func inverse(inv, basis, ops [][]byte, lead []int) {
+	for i := len(lead) - 1; i >= 0; i-- {
+		for j := i + 1; j < len(lead); j++ {
+			if v := basis[i][lead[j]]; v != 0 {
+				addMul(ops[i], ops[j], v)
 			}
 		}
+		inv[lead[i]] = ops[i]
 	}
-	for i := range w {
-		w[i] = w[i][m:]
-	}
-	return w
 }
 
-// rebuild returns the sources missing from have (nil where missing), by
-// index, or nil while the repairs do not determine them. It picks as many
-// independent repairs as sources are missing, takes the sources that arrived
-// out of those, and solves for the missing ones alone.
-// rebuildScratch is rebuild's working room, pooled: a stripe tried
-// on a download allocated its coefficient rows, basis and index
-// lists afresh every time, for room nothing keeps once the missing
-// sources are out (the result is in buffers of its own). Rows that
-// reference the caller's repairs are cleared before pooling, so a
-// pooled scratch holds no packet bytes.
-type rebuildScratch struct {
-	rows    []repairRow // Rebuild's conversion of its repairs
-	picked  []repairRow
-	each    [][]byte
-	missing []int
-	lead    []int
-	room    []byte
-}
-
-var rebuildPool sync.Pool
-
-func getRebuildScratch() *rebuildScratch {
-	if sc, ok := rebuildPool.Get().(*rebuildScratch); ok {
-		return sc
-	}
-	return &rebuildScratch{}
-}
-
-func (sc *rebuildScratch) release() {
-	clear(sc.rows)
-	clear(sc.picked)
-	clear(sc.each)
-	sc.rows, sc.picked, sc.each = sc.rows[:0], sc.picked[:0], sc.each[:0]
-	sc.missing, sc.lead = sc.missing[:0], sc.lead[:0]
-	rebuildPool.Put(sc)
-}
-
-func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
-	sc := getRebuildScratch()
-	defer sc.release()
-	if cap(sc.missing) < len(have) {
-		sc.missing = make([]int, 0, len(have))
-	}
-	missing := sc.missing[:0]
+// rebuild reconstructs the sources missing from have (nil where missing) from
+// nReps repairs provided by repAt, calling emit(idx, sym) in ascending index
+// order once all missing sources are recovered and returning true. If the
+// repairs do not determine the missing sources, emit is not called and rebuild
+// returns false. sym aliases pooled scratch memory valid only during emit.
+func rebuild(have [][]byte, nReps int, repAt func(int) (seed uint32, coded []byte, mixed bool), e int, emit func(idx int, sym []byte)) bool {
+	var missBuf [512]int
+	missing := missBuf[:0]
 	for i, p := range have {
 		if p == nil {
 			missing = append(missing, i)
 		}
 	}
-	sc.missing = missing
 	m := len(missing)
-	if m == 0 || len(reps) < m {
-		return nil
+	if m == 0 || nReps < m {
+		return false
 	}
-	if cap(sc.picked) < m {
-		sc.picked = make([]repairRow, 0, m)
+	var eachBuf [7 * 32][]byte
+	var each [][]byte
+	if 7*m <= len(eachBuf) {
+		each = eachBuf[:7*m]
+	} else {
+		each = make([][]byte, 7*m)
 	}
-	if cap(sc.each) < 3*m {
-		sc.each = make([][]byte, 3*m)
-	}
-	if cap(sc.lead) < m {
-		sc.lead = make([]int, 0, m)
+	rows := each[0:0:m]            // their coefficients
+	a := each[m : m : 2*m]         // row operations
+	basis := each[2*m : 2*m : 3*m] // missing columns in echelon form
+	picked := each[3*m : 3*m : 4*m]
+	rhs := each[4*m : 5*m : 5*m]
+	b := each[5*m : 6*m : 6*m]
+	inv := each[6*m : 7*m : 7*m]
+	var leadBuf [256]int
+	var lead []int
+	if m <= len(leadBuf) {
+		lead = leadBuf[:0]
+	} else {
+		lead = make([]int, 0, m)
 	}
 	k := len(have)
-	if cap(sc.room) < m*(k+2*m) {
-		sc.room = make([]byte, m*(k+2*m))
-	}
-	picked := sc.picked[:0]
-	each := sc.each[:3*m]
-	sc.each = each                 // release clears what this holds
-	rows := each[:0:m]             // their coefficients
-	a := each[m : m : 2*m]         // the same at the missing columns
-	basis := each[2*m : 2*m : 3*m] // the same, reduced to echelon form, to tell the independent ones
-	lead := sc.lead[:0]
-	room := sc.room[:m*(k+2*m)]
-	defer func() { sc.picked, sc.lead = picked, lead }()
-	for _, rp := range reps {
-		if len(rp.coded) != e {
+	work := scratch(m * (k + 2*m))
+	defer work.release()
+	room := work.b
+	for i := range nReps {
+		seed, coded, mixed := repAt(i)
+		if len(coded) != e {
 			continue
 		}
 		c, row, red := room[:k:k], room[k:k+m:k+m], room[k+m:k+2*m:k+2*m] // the next repair's, if this one is not picked
-		fillCoeffs(c, rp.seed, rp.mixed)
-		for t, i := range missing {
-			row[t] = c[i]
+		fillCoeffs(c, seed, mixed)
+		for t, idx := range missing {
+			red[t] = c[idx]
 		}
-		copy(red, row)
+		// Start with a row of the identity. A rejected repair reuses this slot.
+		clear(row)
+		row[len(basis)] = 1
 		for j, br := range basis {
 			if f := red[lead[j]]; f != 0 {
 				addMul(red, br, f)
+				// Row j has no terms beyond its own repair.
+				addMul(row[:j+1], a[j][:j+1], f)
 			}
 		}
 		col := -1
@@ -1100,94 +1048,91 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		if col < 0 {
 			continue // dependent on those picked
 		}
-		scale(red, ginv(red[col]))
+		unit := ginv(red[col])
+		scale(red, unit)
+		scale(row[:len(basis)+1], unit)
 		basis, lead = append(basis, red), append(lead, col)
-		picked, rows, a = append(picked, rp), append(rows, c), append(a, row)
+		picked, rows, a = append(picked, coded), append(rows, c), append(a, row)
 		room = room[k+2*m:]
 		if len(picked) == m {
 			break
 		}
 	}
 	if len(picked) < m {
-		return nil
+		return false
 	}
-	var b [][]byte
-	if k := best; k != nil && k.group > 0 {
-		b = solveWide(have, picked, rows, a, e)
+	inverse(inv, basis, a, lead)
+	out := scratch(m * wide(e))
+	defer out.release()
+	if best != nil && best.group > 0 {
+		solveWide(have, picked, rows, inv, e, rhs, out.b, b)
 	} else {
-		b = solveEach(have, picked, rows, a, e)
+		solveEach(have, picked, rows, inv, e, rhs, out.b, b)
 	}
-	if b == nil {
-		return nil
-	}
-	out := make(map[int][]byte, m)
-	for t, i := range missing {
+	for t := range missing {
+		if len(b[t]) < symLenHdr {
+			return false
+		}
 		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
 		if symLenHdr+n > len(b[t]) {
-			return nil // corrupt (cannot happen with consistent peers)
+			return false // corrupt (cannot happen with consistent peers)
 		}
-		out[i] = b[t][symLenHdr : symLenHdr+n]
 	}
-	return out
+	for t, idx := range missing {
+		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
+		emit(idx, b[t][symLenHdr:symLenHdr+n])
+	}
+	return true
 }
 
 // solveWide solves for the missing sources with a kernel that adds many
 // sources at once (rebuild): the arrived sources taken out of every picked
-// repair at once, and the inverse of the missing sources' coefficients a
-// applied to what is left. rows are the repairs' coefficients. It returns the
-// missing symbols in the order of a's columns, or nil.
+// repair at once, and inv applied to what is left, writing the missing symbols
+// into out/b in missing-column order. rows are the repairs' coefficients.
 //
-// The sources of the lengths the kernel is given (lengths) are taken out
+// The sources of the lengths the kernel is given (lengths4) are taken out
 // where they are, a length at a time; any others are laid out first.
-func solveWide(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
+func solveWide(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
 	m := len(picked)
-	rhs := make([][]byte, m)
-	left := scratch(m * wide(e))
+	stride := wide(e)
+	left := scratch(m * stride)
 	defer left.release()
-	for j, rp := range picked {
-		rhs[j] = left.b[j*wide(e):][:e:wide(e)]
-		copy(rhs[j], rp.coded)
+	for j, coded := range picked {
+		rhs[j] = left.b[j*stride:][:e:stride]
+		copy(rhs[j], coded)
 	}
-	lens, rest := lengths(have, e)
+	seen, nLens, rest := lengths4(have, e)
+	lens := seen[:nLens]
 	for _, l := range lens {
 		sumBy(rhs, have, rows, wide(l+symLenHdr), l)
 	}
 	if rest {
 		var arrived [][]byte
-		cs := make([][]byte, m)
 		for i, p := range have {
 			if l := len(p); l == 0 || l <= e-symLenHdr && slices.Contains(lens, l) {
 				continue
 			}
-			arrived = append(arrived, p)
-			for j := range cs {
-				cs[j] = append(cs[j], rows[j][i])
+			// sumBy is done with the full rows. Compact them in place:
+			// len(arrived) never exceeds i, so no unread entry is overwritten.
+			for _, row := range rows {
+				row[len(arrived)] = row[i]
 			}
+			arrived = append(arrived, p)
 		}
-		pad := scratch(len(arrived) * wide(e))
+		pad := scratch(len(arrived) * stride)
 		defer pad.release()
-		addSum(rhs, layOut(pad.b, arrived, e), cs)
+		addSum(rhs, layOut(pad.b, arrived, e), rows)
 	}
-	inv := invert(a)
-	if inv == nil {
-		return nil // cannot happen: the rows were picked independent
-	}
-	b := make([][]byte, m)
-	out := wideBuf(m * wide(e))
+	clear(out[:m*stride])
 	for t := range b {
-		b[t] = out[t*wide(e):][:e:wide(e)]
+		b[t] = out[t*stride:][:e:stride]
 	}
 	addSum(b, rhs, inv)
-	return b
 }
 
-// lengths is the first four lengths of the sources, of symbols of e bytes,
-// for the kernel to add a length at a time where they are (sumBy), and
-// whether any source is of none of them. Empty sources add nothing and count
-// for neither.
-func lengths(src [][]byte, e int) (lens []int, rest bool) {
-	var seen [4]int
-	n := 0
+// lengths4 returns the first four distinct source lengths (<= e-symLenHdr) on
+// the stack, plus whether any non-empty source falls outside them.
+func lengths4(src [][]byte, e int) (seen [4]int, n int, rest bool) {
 	for _, p := range src {
 		l := len(p)
 		if l == 0 || l > e-symLenHdr {
@@ -1207,59 +1152,48 @@ func lengths(src [][]byte, e int) (lens []int, rest bool) {
 			n++
 		}
 	}
+	return seen, n, rest
+}
+
+// lengths is the first four lengths of the sources, of symbols of e bytes,
+// for the kernel to add a length at a time where they are (sumBy), and
+// whether any source is of none of them. Empty sources add nothing and count
+// for neither.
+func lengths(src [][]byte, e int) (lens []int, rest bool) {
+	seen, n, rest := lengths4(src, e)
 	return append([]int(nil), seen[:n]...), rest
 }
 
 // solveEach is solveWide a source at a time, with the arrived sources where
-// they are: each repair with each of them taken out, then elimination.
-func solveEach(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
-	m := len(picked)
-	b := make([][]byte, m)
-	for j, rp := range picked {
-		b[j] = append([]byte(nil), rp.coded...)
-	}
-	// Take the arrived sources out of the repairs a group of repairs
-	// at a time: a source read once serves the whole group from cache,
-	// instead of the sources being streamed past once per repair.
-	// GF addition commutes, so the result is byte-identical.
+// they are: each repair with each of them taken out, then inv applied to what is
+// left.
+func solveEach(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
+	left := scratch(len(picked) * e)
+	defer left.release()
 	var hdr [symLenHdr]byte
-	const group = 8
-	for j0 := 0; j0 < m; j0 += group {
-		j1 := min(j0+group, m)
+	for j, coded := range picked {
+		c, r := rows[j], left.b[j*e:][:e:e]
+		copy(r, coded)
 		for i, p := range have {
-			if p == nil {
+			f := c[i]
+			if p == nil || f == 0 {
 				continue
 			}
 			binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
-			n := min(len(p), e-symLenHdr)
-			for j := j0; j < j1; j++ {
-				f := rows[j][i]
-				if f == 0 {
-					continue
-				}
-				rhs := b[j]
-				addMul(rhs[:symLenHdr], hdr[:], f)
-				if n > 0 {
-					addMul(rhs[symLenHdr:symLenHdr+n], p[:n], f)
-				}
+			addMul(r[:symLenHdr], hdr[:], f)
+			if n := min(len(p), e-symLenHdr); n > 0 {
+				addMul(r[symLenHdr:symLenHdr+n], p[:n], f)
+			}
+		}
+		rhs[j] = r
+	}
+	clear(out)
+	for t := range b {
+		b[t] = out[t*wide(e):][:e:wide(e)]
+		for j, f := range inv[t] {
+			if f != 0 {
+				addMul(b[t], rhs[j], f)
 			}
 		}
 	}
-	for col := 0; col < m; col++ {
-		sel := col
-		for a[sel][col] == 0 {
-			sel++
-		}
-		a[col], a[sel], b[col], b[sel] = a[sel], a[col], b[sel], b[col]
-		inv := ginv(a[col][col])
-		scale(a[col], inv)
-		scale(b[col], inv)
-		for i := range a {
-			if f := a[i][col]; i != col && f != 0 {
-				addMul(a[i], a[col], f)
-				addMul(b[i], b[col], f)
-			}
-		}
-	}
-	return b
 }
