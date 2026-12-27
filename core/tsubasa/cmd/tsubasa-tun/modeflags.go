@@ -13,14 +13,12 @@ import (
 // nothing on the other mode's path consults it. Flags whose help names a mode
 // but which the other mode also reads (-reorder: both ends resequence what they
 // receive; -report and -autotune: they also turn on the delivery reports the
-// peer measures by; -tail-repair and -max-rate: a client's stream connection
-// sends as a server's does) are not here, so they draw no warning.
+// peer measures by) are not here, so they draw no warning.
 var (
-	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password", "block-ipv6"}
-	serverOnlyFlags = []string{"listen", "streams", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "client-to-client", "link"}
+	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
+	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}
 
-	// Flags that work and are left out of the help and the documentation: the
-	// TCP stream transport, which is retired.
+	// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.
 	retiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}
 )
 
@@ -45,6 +43,9 @@ func wrongModeFlags(fs *flag.FlagSet, mode string) []string {
 	}
 	var out []string
 	fs.Visit(func(f *flag.Flag) {
+		if slices.Contains(retiredFlags, f.Name) {
+			out = append(out, fmt.Sprintf("warning: -%s is passed over: the TCP channel is gone. Where UDP does not get through, -transport auto on the server and faketcp-auto in yamabiko do", f.Name))
+		}
 		if unread[f.Name] {
 			out = append(out, fmt.Sprintf("warning: -%s is read only with -mode %s; with -mode %s it does nothing", f.Name, other, mode))
 		}
