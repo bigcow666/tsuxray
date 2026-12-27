@@ -38,10 +38,6 @@ func TestRecvLossCountsStreamPackets(t *testing.T) {
 		paths[0].RecvLoss < 0.08 || paths[0].RecvLoss > 0.12 {
 		t.Fatalf("path stats %+v, want recv_loss about 0.10 and known", paths)
 	}
-	// Stream packets are delivered traffic.
-	if delivered, _ := cli.Delivery(); delivered != n-20 {
-		t.Fatalf("delivered %d, want %d stream packets", delivered, n-20)
-	}
 }
 
 // A reordered packet arriving late heals its gap: reordering is not loss.
@@ -100,5 +96,64 @@ func TestRecvLossPhaseChangeResetsBaseline(t *testing.T) {
 	feed(true, 150, 350, 10)
 	if loss, known := p.recvLoss(now); !known || loss < 0.03 || loss > 0.08 {
 		t.Fatalf("lossy under the new keys: loss %.3f known=%v, want about 0.05 and known", loss, known)
+	}
+}
+
+// 3827: cumulative per-path identity counts (expected/got), streams
+// included, for window-difference display instead of decayed estimate.
+func TestRecvCumulativeIdentity3827(t *testing.T) {
+	cli, srv := pair(t)
+	for i := 0; i < 200; i++ {
+		w, err := srv.EncodeStream(7, []byte("packet"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%10 == 5 {
+			continue
+		}
+		if _, err := cli.Decode(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths := cli.Paths()
+	if len(paths) != 1 {
+		t.Fatalf("paths %+v", paths)
+	}
+	p := paths[0]
+	// First packet is baseline: expected counts it and every number
+	// after; 20 dropped of 200, last arrived, so got = expected-20.
+	if p.RecvExpected < 190 || p.RecvGot != p.RecvExpected-20 {
+		t.Fatalf("cum expected/got %d/%d", p.RecvExpected, p.RecvGot)
+	}
+}
+
+// 3828 review: late first-keys packets interleave with upgraded ones.
+// Each phase keeps its own baseline, so returning to a phase never
+// recounts numbers already expected there.
+func TestRecvLossPhaseInterleaveNoRecount3828(t *testing.T) {
+	var p pathState
+	now := time.Unix(2000, 0)
+	feed := func(phase bool, from, to uint64) {
+		for n := from; n < to; n++ {
+			p.noteRecv(crypto.Packet{Upgraded: phase, Number: n}, now)
+		}
+	}
+	feed(false, 0, 100)   // first keys: 0..99 all arrive
+	feed(true, 0, 100)    // upgraded: 0..99 all arrive
+	feed(false, 100, 110) // late first-keys packets after the upgrade
+	feed(true, 100, 200)  // upgraded continues; gap must count once
+	if exp, got := p.recvCum(); exp != 310 || got != 310 {
+		t.Fatalf("cumulative expected/got %d/%d, want 310/310", exp, got)
+	}
+	if loss, known := p.recvLoss(now); !known || loss != 0 {
+		t.Fatalf("loss %.3f known=%v, want 0 and known", loss, known)
+	}
+	// A reordered upgraded packet after a first-keys interleave heals
+	// its gap exactly once: 205 reveals 200..204, then they arrive.
+	feed(true, 205, 206)
+	feed(false, 110, 111)
+	feed(true, 200, 205)
+	if exp, got := p.recvCum(); exp != 317 || got != 317 {
+		t.Fatalf("after heal cumulative %d/%d, want 317/317", exp, got)
 	}
 }

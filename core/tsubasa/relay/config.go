@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
@@ -28,14 +29,8 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("relay config: invalid transport %q", c.Transport)
 	}
-	if c.Idle < 0 || c.Report < 0 || c.Autotune < 0 || c.ReorderHold < 0 || c.Hop < 0 {
+	if c.Idle < 0 || c.Report < 0 || c.Autotune < 0 || c.ReorderHold < 0 {
 		return fmt.Errorf("relay config: durations must not be negative")
-	}
-	if c.MaxRate < 0 {
-		return fmt.Errorf("relay config: max rate %d must not be negative", c.MaxRate)
-	}
-	if c.StreamSendBuffer < 0 {
-		return fmt.Errorf("relay config: stream send buffer %d must not be negative", c.StreamSendBuffer)
 	}
 	if c.Workers < 0 || c.Workers > 1024 {
 		return fmt.Errorf("relay config: workers %d out of range 0..1024", c.Workers)
@@ -46,16 +41,13 @@ func (c Config) Validate() error {
 	if c.Paths < 0 || c.Paths > crypto.MaxPaths {
 		return fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)
 	}
-	if c.Paths > 1 && c.Transport != "" && c.Transport != "udp" {
-		return fmt.Errorf("relay config: several paths need the UDP transport, not %q", c.Transport)
-	}
 	if c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" {
 		return fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)
 	}
 	switch c.Look {
 	case "":
-		if c.LookName != "" || c.LookTarget != "" {
-			return fmt.Errorf("relay config: a look's name or target without the look")
+		if c.LookName != "" {
+			return fmt.Errorf("relay config: a look's name without the look")
 		}
 	case "quic":
 		if c.Obfs {
@@ -64,8 +56,9 @@ func (c Config) Validate() error {
 		// Under TCP headers (faketcp, or auto when it has changed to them) the
 		// look takes the form a TCP flow opens with, a TLS handshake.
 	case "tls":
-		// Over a stream (TCP) either look is the TLS one. Named alone it is for an
-		// end that runs streams only: a datagram end refuses it when it starts.
+		if c.Transport != "faketcp" {
+			return errors.New(`relay config: look "tls" is for fake-TCP; over UDP the look is "quic"`)
+		}
 		if c.Obfs {
 			return fmt.Errorf("relay config: the TLS look takes the obfuscation's place; set one of them")
 		}
@@ -122,7 +115,7 @@ func (c Config) validateLinkBudget() error {
 		overhead += frame.FecDataHdr
 		maxWire -= (frame.FecRepairHdr - frame.FecDataHdr) + fec.SymOverhead
 	}
-	overhead += cfg.obfsOverhead()
+	overhead += cfg.shaper(nil, false).Overhead() // as much as any other takes, or more
 	p := sizing.Params{
 		Overhead: overhead,
 		DataHdr:  frame.DataHdr,
