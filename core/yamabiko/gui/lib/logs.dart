@@ -3,8 +3,6 @@
 // What yamabiko logged, read from its control plane (GET /logs) a second at a
 // time while this page is open.
 
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -12,6 +10,7 @@ import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
+import 'follow.dart';
 
 /// One line of the log, with the number yamabiko gave it.
 class LogLine {
@@ -49,7 +48,7 @@ class LogPage {
 
 class LogsView extends StatefulWidget {
   /// Reads the lines after a number.
-  final Future<LogPage> Function(int after) read;
+  final Future<LogPage> Function(int after, {bool wait}) read;
 
   /// How many lines the page keeps.
   final int keep;
@@ -63,7 +62,7 @@ class LogsView extends StatefulWidget {
   State<LogsView> createState() => _LogsViewState();
 }
 
-class _LogsViewState extends State<LogsView> {
+class _LogsViewState extends State<LogsView> with Follow {
   final List<LogLine> _lines = [];
   final ScrollController _scroll = ScrollController();
   final TextEditingController _filter = TextEditingController();
@@ -71,32 +70,20 @@ class _LogsViewState extends State<LogsView> {
   int _after = 0;
   String? _error;
   bool _follow = true;
-  bool _reading = false;
   bool _fromDisk = false; // the lines are the file's
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _read();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _read());
-  }
-
   @override
   void dispose() {
-    _timer?.cancel();
     _scroll.dispose();
     _filter.dispose();
     _filterFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _read() async {
-    if (_reading) return;
-    _reading = true;
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final page = await widget.read(_after);
-      if (!mounted) return;
+      final page = await widget.read(_after, wait: since != null);
+      if (!mounted) return null;
       setState(() {
         // A newest line numbered below what was asked after: yamabiko was
         // started again and counts from one. What it sent is its whole log.
@@ -110,6 +97,7 @@ class _LogsViewState extends State<LogsView> {
         _error = null;
       });
       if (_follow && page.lines.isNotEmpty) _toEnd();
+      return '$_after';
     } catch (e) {
       var kept = const <String>[];
       if (_lines.isEmpty || _fromDisk) {
@@ -117,7 +105,7 @@ class _LogsViewState extends State<LogsView> {
           kept = await widget.onDisk?.call() ?? kept;
         } catch (_) {/* none is kept, or it is not ours to read */}
       }
-      if (!mounted) return;
+      if (!mounted) return null;
       setState(() {
         _error = '$e';
         if (kept.isEmpty) return;
@@ -127,8 +115,7 @@ class _LogsViewState extends State<LogsView> {
           ..addAll([for (final (n, l) in kept.indexed) LogLine(n + 1, l)]);
       });
       if (_follow && kept.isNotEmpty) _toEnd();
-    } finally {
-      _reading = false;
+      return null;
     }
   }
 

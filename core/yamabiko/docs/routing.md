@@ -202,6 +202,10 @@ rest goes by `active`. Lanes need `nodes` (not `exits`) and the adapter. A
 lane whose server does not answer is closed: its connections fail, and do not
 leave by another server.
 
+In a network of your own machines a lane may be set to one of those that take the
+others' traffic out: `video = "attic.internal"`, or `"home>attic.internal"`, by way of
+another.
+
 ## By application
 
 ```toml

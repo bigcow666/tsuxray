@@ -4,8 +4,6 @@
 // way and how fast (GET /flows), the busiest first; and the way a site goes,
 // changed where it is seen.
 
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 
 import 'editing.dart';
@@ -13,6 +11,7 @@ import 'l10n.dart';
 import 'namespage.dart';
 import 'rail.dart';
 import 'theme.dart';
+import 'follow.dart';
 
 /// One connection, as yamabiko has it.
 class Flow {
@@ -74,11 +73,13 @@ class Flow {
 class FlowPage {
   final int at; // the core's clock, in milliseconds
   final List<Flow> flows;
-  const FlowPage(this.at, this.flows);
+  final String? since; // its mark
+  const FlowPage(this.at, this.flows, [this.since]);
 
   factory FlowPage.fromJson(Map<String, dynamic> j) => FlowPage(
       (j['at_ms'] as num?)?.toInt() ?? 0,
-      [for (final f in (j['flows'] as List?) ?? const []) Flow.fromJson(f)]);
+      [for (final f in (j['flows'] as List?) ?? const []) Flow.fromJson(f)],
+      j['since'] as String?);
 }
 
 /// The connections of one program, or of one program to one site by one way.
@@ -107,7 +108,7 @@ class _Group {
 enum _Which { all, tunnel, direct, failed }
 
 class FlowsView extends StatefulWidget {
-  final Future<FlowPage> Function() read;
+  final Future<FlowPage> Function([String? since]) read;
 
   /// Closes the connections to a name and to what is under it.
   final Future<void> Function(String name) cut;
@@ -117,6 +118,9 @@ class FlowsView extends StatefulWidget {
   final Future<(String verdict, String by)> Function(String name) tryName;
   final Future<Map<String, dynamic>> Function() getFields;
   final Future<String> Function(Map<String, dynamic>) saveFields;
+
+  /// What whose connections these are is called, where it is no program.
+  final String? whose;
   const FlowsView(
       {super.key,
       required this.read,
@@ -124,17 +128,31 @@ class FlowsView extends StatefulWidget {
       required this.sorted,
       required this.tryName,
       required this.getFields,
-      required this.saveFields});
+      required this.saveFields})
+      : whose = null;
+
+  /// The connections of others, which are looked at and not changed.
+  const FlowsView.of(
+      {super.key, required String this.whose, required this.read})
+      : cut = _none1,
+        sorted = _never,
+        tryName = _none2,
+        getFields = _none3,
+        saveFields = _none4;
+
+  static Future<bool> _never() async => false;
+  static Future<void> _none1(String _) async {}
+  static Future<(String, String)> _none2(String _) async => ('', '');
+  static Future<Map<String, dynamic>> _none3() async => const {};
+  static Future<String> _none4(Map<String, dynamic> _) async => '';
 
   @override
   State<FlowsView> createState() => _FlowsViewState();
 }
 
-class _FlowsViewState extends State<FlowsView> {
+class _FlowsViewState extends State<FlowsView> with Follow {
   FlowPage? _page;
   String? _error;
-  Timer? _timer;
-  bool _reading = false;
 
   final _find = TextEditingController();
   final _findFocus = FocusNode();
@@ -159,17 +177,11 @@ class _FlowsViewState extends State<FlowsView> {
   @override
   void initState() {
     super.initState();
-    _read();
     _waysToo();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      // Not behind another page.
-      if (TickerMode.valuesOf(context).enabled) _read();
-    });
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
     _find.dispose();
     _findFocus.dispose();
     super.dispose();
@@ -187,12 +199,11 @@ class _FlowsViewState extends State<FlowsView> {
     } catch (_) {/* the ways are shown, and not changed */}
   }
 
-  Future<void> _read() async {
-    if (_reading) return;
-    _reading = true;
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final page = await widget.read();
-      if (!mounted) return;
+      final page = await widget.read(since);
+      if (!mounted) return null;
       final was = _page;
       final secs = was == null ? 0.0 : (page.at - was.at) / 1000;
       final before = {for (final f in was?.flows ?? const <Flow>[]) f.id: f};
@@ -210,11 +221,22 @@ class _FlowsViewState extends State<FlowsView> {
         _error = null;
         _warm();
       });
+      return page.since ?? '';
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
-    } finally {
-      _reading = false;
+      return null;
     }
+  }
+
+  /// Nothing has carried anything since: the speeds are none, and what was
+  /// busy cools.
+  @override
+  bool still() {
+    setState(() {
+      _rates = const {};
+      _warm();
+    });
+    return _heat.values.any((h) => h >= 1);
   }
 
   void _warm() {
@@ -295,7 +317,7 @@ class _FlowsViewState extends State<FlowsView> {
       await widget.saveFields(fields);
       await widget.cut(rule.value);
       said = '${rule.value} → ${wayWord(way)}';
-      await _read();
+      await ask(null);
     } catch (e) {
       said = '$e';
     }
@@ -411,31 +433,35 @@ class _FlowsViewState extends State<FlowsView> {
                         prefixIcon: const Icon(Icons.search, size: 16),
                         prefixIconConstraints:
                             const BoxConstraints(minWidth: 32, minHeight: 0),
-                        hintText: tr('Program or address'),
+                        hintText: widget.whose == null
+                            ? tr('Program or address')
+                            : tr('Find'),
                         contentPadding: const EdgeInsets.symmetric(
                             horizontal: 8, vertical: 8)),
                   ),
                 ),
               ])),
-          Wrap(spacing: 8, children: [
-            for (final w in _Which.values)
-              if (w != _Which.failed || count(w) > 0)
-                ChoiceChip(
-                    key: ValueKey('which:${w.name}'),
-                    label: Text(
-                        '${switch (w) {
-                          _Which.all => tr('All'),
-                          _Which.tunnel => tr('Tunnel'),
-                          _Which.direct => tr('Direct'),
-                          _Which.failed => tr('Not reached')
-                        }} ${count(w)}',
-                        style: w == _Which.failed
-                            ? TextStyle(color: context.stopped)
-                            : null),
-                    selected: which == w,
-                    onSelected: (_) => setState(() => _which = w)),
-          ]),
-          const SizedBox(height: 12),
+          if (widget.whose == null) ...[
+            Wrap(spacing: 8, children: [
+              for (final w in _Which.values)
+                if (w != _Which.failed || count(w) > 0)
+                  ChoiceChip(
+                      key: ValueKey('which:${w.name}'),
+                      label: Text(
+                          '${switch (w) {
+                            _Which.all => tr('All'),
+                            _Which.tunnel => tr('Tunnel'),
+                            _Which.direct => tr('Direct'),
+                            _Which.failed => tr('Not reached')
+                          }} ${count(w)}',
+                          style: w == _Which.failed
+                              ? TextStyle(color: context.stopped)
+                              : null),
+                      selected: which == w,
+                      onSelected: (_) => setState(() => _which = w)),
+            ]),
+            const SizedBox(height: 12),
+          ],
           Expanded(
             child: MouseRegion(
               onEnter: (_) => _pointed = true,
@@ -446,7 +472,7 @@ class _FlowsViewState extends State<FlowsView> {
                     color: context.board,
                     border: Border.all(color: context.rule)),
                 child: Column(children: [
-                  const _Heads(),
+                  _Heads(widget.whose ?? tr('Program')),
                   Expanded(
                     child: rows.isEmpty
                         ? Center(
@@ -648,7 +674,8 @@ class _More extends StatelessWidget {
 
 /// What each column is, once at the top.
 class _Heads extends StatelessWidget {
-  const _Heads();
+  final String whose;
+  const _Heads(this.whose);
 
   @override
   Widget build(BuildContext context) {
@@ -667,7 +694,7 @@ class _Heads extends StatelessWidget {
       child: LayoutBuilder(
         builder: (context, box) => Row(children: [
           const SizedBox(width: 20),
-          Expanded(child: head(tr('Program'))),
+          Expanded(child: head(whose)),
           const SizedBox(width: 10),
           SizedBox(width: _Row.ways, child: head(tr('Goes by'))),
           right(tr('Down'), _Row.rate),

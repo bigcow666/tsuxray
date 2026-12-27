@@ -100,8 +100,8 @@ connections under way finish on the one they began on.
 
 The panel speaks English, Chinese and Japanese: English until another is
 chosen with the language button in the bar, beside the one for the line
-colour. On Windows and Linux its window has no title bar of the system's:
-the bar across the top moves the window and carries its three buttons.
+colour. Its window has no title bar of the system's: the bar across the top
+moves the window and carries its three buttons, on a Mac at the left.
 
 The panel and yamabiko are two programs: yamabiko owns the adapter and the
 routes and needs administrator rights for them; the panel only talks to it.
@@ -121,12 +121,41 @@ starts yamabiko directly when the configuration only listens as a proxy
 (UAC on Windows, an administrator's password on a Mac, `pkexec` on Linux)
 when it creates an adapter.
 
+On Windows and on a Mac it can start with the system: **Start with Windows** or
+**Start with macOS**, beside the start button and in the menu of the pill at the
+top right, makes yamabiko a service, which asks for an administrator's rights
+once and not again. (On a Mac it is one from the first start in any case; see
+below.) It has a configuration of its own from then, in
+`C:\ProgramData\yamabiko` or `/Library/Application Support/yamabiko`, which the
+panel changes as before. A newer yamabiko beside the panel is offered to it,
+and the same menu takes it out of the services again. What goes where is in
+[deploy/yamabiko-windows.md](../deploy/yamabiko-windows.md) and
+[deploy/yamabiko-macos.md](../deploy/yamabiko-macos.md).
+
 Closing the panel leaves the tunnel up. To stop yamabiko, or to start it
 again, open the menu on the **In service** pill at the top right; yamabiko
 puts the routes and DNS back as it does on an interrupt. It reads its
 settings when it starts, so after a save the panel shows a strip offering the
 restart. With nothing beside the panel to start, the menu offers only the
 stop.
+
+When there is a newer release a strip says so, with those machines of your
+network that run an older one. **Update** has each of them become it, one after
+another, then yamabiko here, and then the panel, which opens again by itself.
+Where one could not, the strip says why, and the next click goes on without it.
+The panel asks for the newest release, by way of yamabiko, when it opens and
+after that once a day at most, when its window is looked at.
+
+The **Machines** page has your own machines as a line has its stations: this one,
+and the others by how far they are, those that are had by way of another on a branch.
+Each has what there is on it to open, at a tap: a page, shared folders, a remote desktop,
+`ssh`. **Add a machine** gives the line, or the code to scan, that brings another in, and
+one thing of a machine can be shared with somebody else the same way. The exit of a
+machine is chosen as a journey is: where to, straight or by way of which other, and how
+long each takes. A machine opens at its row: another yamabiko on these same pages, and a
+server on its clients, settings, connections, log and commands.
+
+![The machines page](docs/machines.png)
 
 The **Log** page shows what yamabiko has logged since it started, a thousand
 lines back at most, and follows it. The panel starts yamabiko with
@@ -166,11 +195,19 @@ effect within seconds, without a restart.
 ## On a Mac
 
 The panel is `Yamabiko.app`, with yamabiko inside it
-(`Contents/Helpers/yamabiko`). An application is not a place to keep what
-changes, so the configuration is in the user's Library,
-`~/Library/Application Support/yamabiko/yamabiko.toml`, and the socket and
-the log with it. The first start writes it; to write one by hand, begin with
-`Contents/Resources/yamabiko.example.toml`. `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
+(`Contents/Helpers/yamabiko`). The first **Start service** makes yamabiko a
+service of the Mac, and the system asks for an administrator's password: then,
+and when the panel brings a newer yamabiko to it, but not at any other start.
+macOS may also say that an item was added that can run in the background, which
+is this. The service has its configuration and its log in
+`/Library/Application Support/yamabiko`.
+
+To begin with a configuration of your own in place of a link, put it at
+`~/Library/Application Support/yamabiko/yamabiko.toml` before the first start;
+`Contents/Resources/yamabiko.example.toml` is one to start from. The service
+takes a copy, and a link to that takes the place of yours. One that only
+listens as a proxy needs no rights and no service, and stays there.
+`YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
 
 The application is signed to run locally and no more: there is no developer
 identity behind it and Apple has not seen it. A Mac that downloaded it does
@@ -183,12 +220,8 @@ xattr -dr com.apple.quarantine /Applications/Yamabiko.app
 or open it, dismiss what the system says, and allow it under System Settings,
 Privacy & Security, **Open Anyway**.
 
-**Start service** asks for an administrator's password where the
-configuration makes an adapter: the system's own prompt, shown by
-`osascript`. yamabiko then runs as root; the configuration it writes back
-and the socket stay the user's. The window keeps the system's title bar. The
-menu-bar icon has Show and Quit; starting with the system is set under
-System Settings, General, Login Items.
+The menu-bar icon has Show and Quit. Whether the panel itself opens with the
+system is set under System Settings, General, Login Items.
 
 To build it, on a Mac with Xcode, Flutter and Go:
 
@@ -196,8 +229,8 @@ To build it, on a Mac with Xcode, Flutter and Go:
 sh tools/macos/panel.sh OUT VERSION   # OUT/Yamabiko.app, OUT/yamabiko-VERSION-macos-panel.zip
 ```
 
-It is built on GitHub's Macs, where its tests run and it is started once to
-see that it stays up. Nobody has used it on a Mac by hand yet.
+It is built on GitHub's Macs, where its tests run, and where its window, the service
+and an update have been tried.
 
 ## Verification
 
@@ -219,6 +252,6 @@ a real proxy-mode yamabiko started, its log read, stopped through the control
 address, and started again. The prompt itself has to be tried by hand. The
 API contract is defined by `internal/yamabiko/control.go`.
 
-The Windows runner is built and used. The macOS one is built and started on
-GitHub's Macs (see "On a Mac"), and has not been used by hand. There is no
-Linux runner; its packaging and tray need their own validation.
+The Windows runner is built and used. The macOS one is built and tried on
+GitHub's Macs (see "On a Mac"). There is no Linux runner; its packaging and tray
+need their own validation.

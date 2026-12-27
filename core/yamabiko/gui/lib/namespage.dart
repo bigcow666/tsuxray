@@ -5,14 +5,13 @@
 // says, and a name no rule names is sorted by asking what a domestic client
 // would be told (GET /names, GET /names/try, the rules in route.rules).
 
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 
 import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
+import 'follow.dart';
 
 /// What became of one name.
 class NameDecision {
@@ -56,7 +55,8 @@ class NamesReport {
   final bool enabled;
   final Map<String, dynamic> stats;
   final List<NameDecision> recent;
-  const NamesReport(this.enabled, this.stats, this.recent);
+  final String? since; // its mark
+  const NamesReport(this.enabled, this.stats, this.recent, [this.since]);
 
   factory NamesReport.fromJson(Map<String, dynamic> j) => NamesReport(
         j['enabled'] == true,
@@ -65,6 +65,7 @@ class NamesReport {
             .map((e) =>
                 NameDecision.fromJson((e as Map).cast<String, dynamic>()))
             .toList(),
+        j['since'] as String?,
       );
 
   int stat(String k) => (stats[k] as num?)?.toInt() ?? 0;
@@ -191,7 +192,7 @@ List<String> mergeRules(List<String> existing, List<NameRule> rules) => [
     ];
 
 class NamesView extends StatefulWidget {
-  final Future<NamesReport> Function() report;
+  final Future<NamesReport> Function([String? since]) report;
   final Future<(String verdict, String by)> Function(String name) tryName;
   final Future<Map<String, dynamic>> Function() getFields;
   final Future<String> Function(Map<String, dynamic>) saveFields;
@@ -210,11 +211,9 @@ class NamesView extends StatefulWidget {
   State<NamesView> createState() => _NamesViewState();
 }
 
-class _NamesViewState extends State<NamesView> with Editing {
+class _NamesViewState extends State<NamesView> with Editing, Follow {
   NamesReport? _report;
   String? _error;
-  Timer? _timer;
-  bool _polling = false;
 
   final _find = TextEditingController();
   final _findFocus = FocusNode();
@@ -231,12 +230,7 @@ class _NamesViewState extends State<NamesView> with Editing {
   @override
   void initState() {
     super.initState();
-    _poll();
     _loadRules();
-    _timer = Timer.periodic(const Duration(seconds: 2), (_) {
-      // Not behind another page.
-      if (TickerMode.valuesOf(context).enabled) _poll();
-    });
   }
 
   @override
@@ -253,27 +247,25 @@ class _NamesViewState extends State<NamesView> with Editing {
 
   @override
   void dispose() {
-    _timer?.cancel();
     _find.dispose();
     _findFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _poll() async {
-    if (_polling) return;
-    _polling = true;
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final r = await widget.report();
+      final r = await widget.report(since);
       if (mounted) {
         setState(() {
           _report = r;
           _error = null;
         });
       }
+      return r.since ?? '';
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
-    } finally {
-      _polling = false;
+      return null;
     }
   }
 

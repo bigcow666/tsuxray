@@ -5,7 +5,6 @@
 // is made and revoked here without a restart (GET, POST and DELETE
 // /socks/keys, GET /socks/qr).
 
-import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -14,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
+import 'follow.dart';
 
 /// One device's key: its name, and the links that carry the key, one for each
 /// address of this machine and each of the two protocols.
@@ -28,7 +28,8 @@ class DeviceKeys {
   /// Where the SOCKS5 entry listens; empty when there is none.
   final String listen;
   final List<DeviceKey> keys;
-  const DeviceKeys(this.listen, this.keys);
+  final String? since; // the answer's mark
+  const DeviceKeys(this.listen, this.keys, [this.since]);
 
   factory DeviceKeys.fromJson(Map<String, dynamic> j) => DeviceKeys(
         '${j['listen'] ?? ''}'.trim(),
@@ -37,6 +38,7 @@ class DeviceKeys {
             DeviceKey('${(k as Map)['name'] ?? ''}',
                 ((k['links'] as List?) ?? const []).map((e) => '$e').toList())
         ],
+        j['since'] as String?,
       );
 
   bool get hasEntry => listen.isNotEmpty;
@@ -85,7 +87,7 @@ String coverKey(String key) =>
 final _nameOk = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
 
 class DevicesView extends StatefulWidget {
-  final Future<DeviceKeys> Function() load;
+  final Future<DeviceKeys> Function([String? since]) load;
   final Future<DeviceKeys> Function(String name) add;
   final Future<DeviceKeys> Function(String name) revoke;
 
@@ -102,11 +104,10 @@ class DevicesView extends StatefulWidget {
   State<DevicesView> createState() => _DevicesViewState();
 }
 
-class _DevicesViewState extends State<DevicesView> {
+class _DevicesViewState extends State<DevicesView> with Follow {
   DeviceKeys? _keys;
   String? _error;
-  Timer? _timer;
-  bool _polling = false, _busy = false;
+  bool _busy = false;
 
   final _name = TextEditingController();
   String? _note;
@@ -123,16 +124,7 @@ class _DevicesViewState extends State<DevicesView> {
   final _codes = <String, Future<Uint8List>>{};
 
   @override
-  void initState() {
-    super.initState();
-    _poll();
-    // Keys are also made on the command line, and addresses change.
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _poll());
-  }
-
-  @override
   void dispose() {
-    _timer?.cancel();
     _name.dispose();
     super.dispose();
   }
@@ -145,16 +137,17 @@ class _DevicesViewState extends State<DevicesView> {
     if (open != null && _link >= open.links.length) _link = 0;
   }
 
-  Future<void> _poll() async {
-    if (_polling || _busy) return;
-    _polling = true;
+  // Keys are also made on the command line, and addresses change.
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final k = await widget.load();
-      if (mounted && !_busy) setState(() => _take(k));
+      final k = await widget.load(since);
+      if (!mounted || _busy) return null;
+      setState(() => _take(k));
+      return k.since ?? '';
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
-    } finally {
-      _polling = false;
+      return null;
     }
   }
 

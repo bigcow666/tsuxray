@@ -25,17 +25,25 @@ import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'afar.dart';
 import 'core.dart';
 import 'devicespage.dart';
 import 'editing.dart';
 import 'firststart.dart';
 import 'flowspage.dart';
+import 'follow.dart';
+import 'joining.dart' show isInvitation;
+import 'journeys.dart';
 import 'l10n.dart';
 import 'logs.dart';
+import 'machines.dart';
+import 'machinespage.dart';
 import 'namespage.dart';
 import 'rail.dart';
+import 'serverpage.dart';
 import 'settingspage.dart';
 import 'theme.dart';
+import 'updating.dart';
 import 'windowbar.dart';
 
 export 'settingspage.dart' show SettingsView;
@@ -56,6 +64,7 @@ bool _desktopReady = false;
 /// panel's top bar is then the title bar. Null where the system keeps its own.
 WindowControls? appWindow;
 final ValueNotifier<bool> _windowMaximized = ValueNotifier<bool>(false);
+final ValueNotifier<bool> _lights = ValueNotifier<bool>(true);
 
 WindowControls _realWindow() => WindowControls(
       minimize: () => windowManager.minimize().ignore(),
@@ -69,6 +78,7 @@ WindowControls _realWindow() => WindowControls(
       close: () => windowManager.close().ignore(),
       startDrag: () => windowManager.startDragging().ignore(),
       maximized: _windowMaximized,
+      lights: Platform.isMacOS ? _lights : null,
     );
 
 Future<void> main() async {
@@ -81,13 +91,15 @@ Future<void> main() async {
       await windowManager.ensureInitialized();
       try {
         // No title bar of the system's: the bar across the top of the panel
-        // moves the window and has its buttons. Windows and Linux; macOS
-        // keeps its own, whose buttons sit on the other side.
-        if (!Platform.isMacOS) {
+        // moves the window and has its buttons (windowbar.dart). A Mac's
+        // window is made so.
+        if (Platform.isMacOS) {
+          _lights.value = !await windowManager.isFullScreen();
+        } else {
           await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
-          _windowMaximized.value = await windowManager.isMaximized();
-          appWindow = _realWindow();
         }
+        _windowMaximized.value = await windowManager.isMaximized();
+        appWindow = _realWindow();
       } catch (_) {/* the system's title bar stays */}
       try {
         launchAtStartup.setup(
@@ -157,7 +169,7 @@ class YamabikoApp extends StatelessWidget {
           title: 'yamabiko',
           debugShowCheckedModeBanner: false,
           theme: buildTheme(l),
-          home: home ?? HomeShell(window: appWindow),
+          home: OnScreen(child: home ?? HomeShell(window: appWindow)),
         ),
       ),
     );
@@ -173,8 +185,12 @@ class Api {
 
   /// Where it is asked, as a person would say it.
   final String address;
+
+  /// Another machine's: what its yamabiko reads when it starts it begins again
+  /// with at once, and goes back from if it cannot be reached then.
+  final bool afar;
   final http.Client _client;
-  Api(this.base, {http.Client? client, String? address})
+  Api(this.base, {http.Client? client, String? address, this.afar = false})
       : _client = client ?? http.Client(),
         address = address ?? base.replaceFirst(RegExp(r'^https?://'), '');
 
@@ -192,20 +208,69 @@ class Api {
 
   void close() => _client.close();
 
-  Future<Status> status() async {
-    final r = await _client
-        .get(Uri.parse('$base/status'))
-        .timeout(const Duration(seconds: 3));
-    if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
-    return Status.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
+  /// The same of another machine of the network, asked by way of this one. It
+  /// is over with this one, and not closed itself.
+  Api of(String machine) =>
+      Api('$base/at/$machine', client: _client, address: machine, afar: true);
+
+  /// Asks [path], and gives the answer as it comes.
+  Future<http.StreamedResponse> stream(String method, String path,
+      {Object? body}) {
+    final r = http.Request(method, Uri.parse('$base$path'));
+    if (body != null) {
+      r.headers['Content-Type'] = 'application/json';
+      r.body = jsonEncode(body);
+    }
+    return _client.send(r).within();
   }
 
+  /// The same, whole: the status, and what was said.
+  Future<(int, String)> send(String method, String path,
+          {Object? body, Duration wait = const Duration(seconds: 12)}) =>
+      Future(() async {
+        final r = await stream(method, path, body: body);
+        return (r.statusCode, await r.stream.bytesToString());
+      }).within(wait);
+
+  /// The machines of this one's network (GET /mesh).
+  Future<Machines> machines([String? since]) async =>
+      Machines.fromJson(await _news('/mesh', since));
+
+  /// What yamabiko has at [path], or, to a question that is to [wait], once it
+  /// has something else, however long that takes.
+  Future<Map<String, dynamic>> _see(String path, bool wait) async {
+    final asked = _client.get(Uri.parse('$base$path'));
+    final r = await asked.within(wait ? null : const Duration(seconds: 5));
+    if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}'.trim();
+    return jsonDecode(r.body) as Map<String, dynamic>;
+  }
+
+  /// The same, of what gives its answers a mark: [since] is that of the last.
+  Future<Map<String, dynamic>> _news(String path, String? since) =>
+      _see(since == null ? path : '$path?since=$since', since != null);
+
+  Future<Status> status([String? since]) async =>
+      Status.fromJson(await _news('/status', since));
+
   /// Moves to [name], an exit or a node, without a restart: the core reaches
-  /// it beside the one in use and moves only once it answers (up to 20 s).
+  /// it beside the one in use and moves only once it answers (up to 20 s). For
+  /// '', no exit, it begins anew, and is waited for.
   Future<Status> switchExit(String name) async {
     final r = await _client
         .post(Uri.parse('$base/switch?exit=${Uri.encodeQueryComponent(name)}'))
-        .timeout(const Duration(seconds: 35));
+        .within(const Duration(seconds: 35));
+    if (r.statusCode == 202 && name.isEmpty) {
+      for (var tries = 0;; tries++) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        try {
+          final s = await status();
+          if (s.active.isEmpty) return s;
+          if (tries > 60) throw r.body.trim();
+        } catch (_) {
+          if (tries > 60) rethrow;
+        }
+      }
+    }
     if (r.statusCode == 202) throw RestartNeeded(r.body.trim());
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
@@ -219,7 +284,7 @@ class Api {
     final r = await _client
         .post(Uri.parse('$base/switch?exit=${Uri.encodeQueryComponent(exit)}'
             '&lane=${Uri.encodeQueryComponent(lane)}'))
-        .timeout(const Duration(seconds: 35));
+        .within(const Duration(seconds: 35));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -231,7 +296,7 @@ class Api {
   Future<String> startOn(String name) async {
     final r = await _client
         .post(Uri.parse('$base/switch?exit=${Uri.encodeQueryComponent(name)}'))
-        .timeout(const Duration(seconds: 10));
+        .within(const Duration(seconds: 10));
     if (r.statusCode != 202) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -241,16 +306,24 @@ class Api {
   Future<Map<String, dynamic>> getFields() async {
     final r = await _client
         .get(Uri.parse('$base/config/fields'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}';
     return jsonDecode(r.body) as Map<String, dynamic>;
   }
 
-  Future<String> saveFields(Map<String, dynamic> f) async {
+  /// Writes the configuration. [anew]: what is changed is read when yamabiko
+  /// starts.
+  Future<String> saveFields(Map<String, dynamic> f, {bool anew = false}) async {
+    if (anew && afar) {
+      final (code, said) = await send('POST', '/set',
+          body: f, wait: const Duration(seconds: 100));
+      if (code != 200) throw said.trim().isEmpty ? 'HTTP $code' : said.trim();
+      return tr('Saved and in effect.');
+    }
     final r = await _client
         .post(Uri.parse('$base/config/fields'),
             headers: {'Content-Type': 'application/json'}, body: jsonEncode(f))
-        .timeout(const Duration(seconds: 8));
+        .within(const Duration(seconds: 8));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -260,7 +333,7 @@ class Api {
   Future<String> getRaw() async {
     final r = await _client
         .get(Uri.parse('$base/config'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
     return r.body;
   }
@@ -269,7 +342,7 @@ class Api {
     final r = await _client
         .post(Uri.parse('$base/config'),
             headers: {'Content-Type': 'text/plain'}, body: toml)
-        .timeout(const Duration(seconds: 8));
+        .within(const Duration(seconds: 8));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -280,7 +353,7 @@ class Api {
     final r = await _client
         .post(Uri.parse(
             '$base/subscription?url=${Uri.encodeQueryComponent(url)}'))
-        .timeout(const Duration(seconds: 20));
+        .within(const Duration(seconds: 20));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -288,13 +361,8 @@ class Api {
   }
 
   /// What is under way (GET /flows).
-  Future<FlowPage> flows() async {
-    final r = await _client
-        .get(Uri.parse('$base/flows'))
-        .timeout(const Duration(seconds: 5));
-    if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
-    return FlowPage.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
-  }
+  Future<FlowPage> flows([String? since]) async =>
+      FlowPage.fromJson(await _news('/flows', since));
 
   /// Closes the connections to [name] and to what is under it, so that who had
   /// them opens others.
@@ -302,14 +370,14 @@ class Api {
     final r = await _client
         .post(
             Uri.parse('$base/flows/cut?name=${Uri.encodeQueryComponent(name)}'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}';
   }
 
   Future<List<dynamic>> connections() async {
     final r = await _client
         .get(Uri.parse('$base/connections'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
     return (jsonDecode(r.body) as List?) ?? const [];
   }
@@ -319,37 +387,32 @@ class Api {
   Future<void> quit() async {
     final r = await _client
         .post(Uri.parse('$base/quit'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
   }
 
-  /// Whether yamabiko, a service of Windows, starts with it.
+  /// Whether yamabiko, a service of the system, starts with it.
   Future<void> startWithSystem(bool yes) async {
     final r = await _client
         .post(Uri.parse('$base/service?auto=${yes ? 1 : 0}'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
   }
 
   /// Which way names have been going, and why (GET /names).
-  Future<NamesReport> names() async {
-    final r = await _client
-        .get(Uri.parse('$base/names'))
-        .timeout(const Duration(seconds: 5));
-    if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
-    return NamesReport.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
-  }
+  Future<NamesReport> names([String? since]) async =>
+      NamesReport.fromJson(await _news('/names', since));
 
   /// Which way a name would go, asking nobody (GET /names/try).
   Future<(String, String)> tryName(String name) async {
     final r = await _client
         .get(
             Uri.parse('$base/names/try?name=${Uri.encodeQueryComponent(name)}'))
-        .timeout(const Duration(seconds: 5));
+        .within(const Duration(seconds: 5));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -357,31 +420,35 @@ class Api {
     return ('${j['verdict'] ?? ''}', '${j['by'] ?? ''}');
   }
 
-  /// The lines yamabiko logged after the one numbered [after].
-  Future<LogPage> logs(int after) async {
-    final r = await _client
-        .get(Uri.parse('$base/logs?after=$after'))
-        .timeout(const Duration(seconds: 5));
-    if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
-    return LogPage.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
-  }
+  /// The lines yamabiko logged after the one numbered [after],
+  /// [wait]ing for the first where there is none yet.
+  Future<LogPage> logs(int after, {bool wait = false}) async =>
+      LogPage.fromJson(await _see(
+          wait ? '/logs?wait&after=$after' : '/logs?after=$after', wait));
 
-  /// The keys devices give at the SOCKS5 entry (GET /socks/keys); with a
-  /// [method] of POST or DELETE, after making or revoking the key [name].
-  Future<DeviceKeys> socksKeys([String method = 'GET', String? name]) async {
-    final uri = Uri.parse(name == null
-        ? '$base/socks/keys'
-        : '$base/socks/keys?name=${Uri.encodeQueryComponent(name)}');
-    final r = await (switch (method) {
-      'POST' => _client.post(uri),
-      'DELETE' => _client.delete(uri),
-      _ => _client.get(uri),
-    })
-        .timeout(const Duration(seconds: 8));
+  /// The keys devices give at the SOCKS5 entry (GET /socks/keys).
+  Future<DeviceKeys> socksKeys([String? since]) async =>
+      DeviceKeys.fromJson(await _news('/socks/keys', since));
+
+  /// Makes a key [name], or revokes it, and gives the keys there are then.
+  Future<DeviceKeys> setKey(String name, {required bool revoke}) async {
+    final uri =
+        Uri.parse('$base/socks/keys?name=${Uri.encodeQueryComponent(name)}');
+    final r = await (revoke ? _client.delete(uri) : _client.post(uri))
+        .within(const Duration(seconds: 8));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
     return DeviceKeys.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
+  }
+
+  /// [text] as a QR code, a PNG (POST /qr).
+  Future<Uint8List> qr(String text) async {
+    final r = await _client
+        .post(Uri.parse('$base/qr'), body: text)
+        .within(const Duration(seconds: 8));
+    if (r.statusCode != 200) throw r.body.trim();
+    return r.bodyBytes;
   }
 
   /// The [link]-th link of the key [name] as a QR code, a PNG (GET /socks/qr).
@@ -389,7 +456,7 @@ class Api {
     final r = await _client
         .get(Uri.parse(
             '$base/socks/qr?name=${Uri.encodeQueryComponent(name)}&i=$link'))
-        .timeout(const Duration(seconds: 8));
+        .within(const Duration(seconds: 8));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -399,9 +466,39 @@ class Api {
   Future<List<dynamic>> testNodes() async {
     final r = await _client
         .get(Uri.parse('$base/nodes'))
-        .timeout(const Duration(seconds: 10));
+        .within(const Duration(seconds: 10));
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}';
     return (jsonDecode(r.body) as List?) ?? const [];
+  }
+}
+
+/// A question had no answer in the time it was given.
+class NoAnswer implements Exception {
+  const NoAnswer();
+  @override
+  String toString() => tr('no answer');
+}
+
+/// There was no yamabiko to ask, or it went away before it had answered.
+class NoContact implements Exception {
+  /// What the system says of it.
+  final String why;
+  const NoContact(this.why);
+  @override
+  String toString() => tr('yamabiko does not answer');
+}
+
+extension _Within<T> on Future<T> {
+  /// What is answered, within [time] if that is given; what else becomes of a
+  /// question is for a person to read.
+  Future<T> within([Duration? time]) async {
+    try {
+      return await (time == null ? this : timeout(time));
+    } on TimeoutException {
+      throw const NoAnswer();
+    } on http.ClientException catch (e) {
+      throw NoContact(e.message);
+    }
   }
 }
 
@@ -429,7 +526,7 @@ class Status {
 
   /// The version of the yamabiko that answered.
   final String version;
-  final List<String> exits;
+  final Exits exits;
   final Map<String, dynamic> stats;
   final List<dynamic> hops;
   final List<Track> tracks; // the session's paths, when it has more than one
@@ -444,8 +541,11 @@ class Status {
   /// and what came of the last try; null once one has.
   final (String name, String problem)? waiting;
 
-  /// Whether yamabiko starts with Windows, where it is a service of it.
+  /// Whether yamabiko starts with the system, where it is a service of it.
   final bool? withSystem;
+
+  /// The mark of this answer: a question with it is answered with the next.
+  final String? since;
 
   /// The lanes of the configuration, each set to a node of its own.
   final List<Lane> lanes;
@@ -463,7 +563,8 @@ class Status {
       this.version = '',
       this.waiting,
       this.withSystem,
-      int? score])
+      int? score,
+      this.since])
       : servers = servers ??
             [
               if (tracks.isNotEmpty)
@@ -492,7 +593,10 @@ class Status {
     final stats = (j['stats'] as Map<String, dynamic>?) ?? <String, dynamic>{};
     return Status(
       (j['active'] as String?) ?? '',
-      ((j['exits'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      Exits(((j['exits'] as List?) ?? const []).map((e) => '$e').toList(), {
+        for (final e in ((j['machines'] as Map?) ?? const {}).entries)
+          '${e.key}': '${e.value}'
+      }),
       stats,
       (stats['hops'] as List?) ?? const [],
       ((j['paths'] as List?) ?? const [])
@@ -523,6 +627,7 @@ class Status {
       },
       switch (j['service']) { {'auto': final bool auto} => auto, _ => null },
       (j['score'] as num?)?.toInt(),
+      j['since'] as String?,
     );
   }
 }
@@ -558,39 +663,52 @@ class HomeShell extends StatefulWidget {
   /// The window's controls when the panel's top bar is its title bar; null
   /// when the system draws one.
   final WindowControls? window;
+
+  /// Of another machine's yamabiko: which it is, and the way back from it.
+  final Machine? afar;
+  final VoidCallback? onBack;
   const HomeShell(
       {super.key,
       this.api,
       this.now = DateTime.now,
       this.launcher,
       this.findLauncher = true,
-      this.window});
+      this.window,
+      this.afar,
+      this.onBack});
   @override
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell>
-    with TrayListener, WindowListener {
-  late Api _api = widget.api ?? Api.at(controlAddress(_launcher));
-  int _index = 0;
+/// The pages, in the order of their tabs.
+enum _Tab { service, machines, apps, names, flows, logs, devices, settings }
 
-  /// The pages whose changes wait for a save, by their place among the tabs.
+class _HomeShellState extends State<HomeShell>
+    with TrayListener, WindowListener, Follow {
+  late Api _api = widget.api ?? Api.at(controlAddress(_launcher));
+  _Tab _at = _Tab.service;
+  String? _line; // of an invitation, pasted at the first start
+
+  /// The pages whose changes wait for a save.
   final _editing = {
-    for (final i in [1, 2, 6]) i: GlobalKey<Editing>()
+    for (final t in [_Tab.apps, _Tab.names, _Tab.settings])
+      t: GlobalKey<Editing>()
   };
+  // The machines' page has been opened: it stays, with the machine it shows.
+  bool _machinesToo = false;
   Status? _status;
   String? _error;
   bool _switching = false;
   String? _pending; // exit we are switching TO (drives the chip spinner)
   String? _laneBusy; // the lane being set to another node
-  Timer? _timer;
-  bool _polling = false;
   // What the last check of every exit found, by exit as the core names it.
   Map<String, NodeCheck> _checks = const {};
   // The names it checked, in the configuration's order: with nodes, more of
   // them than the one exit yamabiko is running on.
   List<String> _checked = const [];
+  Set<String> _checkedOf = const {}; // the exits there were then
   bool _checking = false;
+  Future<void>? _check; // while they are
   DateTime? _checkedAt;
   // The rates between the last two polls, in bytes a second.
   double? _rateUp, _rateDown;
@@ -604,7 +722,7 @@ class _HomeShellState extends State<HomeShell>
       widget.launcher ?? (widget.findLauncher ? CoreLauncher.find() : null);
   // The version of the yamabiko beside the panel, where a service runs.
   String _beside = '';
-  // Start it with Windows, says the board that offers to start it.
+  // Start it with the system, says the board that offers to start it.
   bool _withSystem = false;
   bool _starting = false;
   bool _stopping = false;
@@ -612,6 +730,7 @@ class _HomeShellState extends State<HomeShell>
   bool _stoppedHere = false;
   // Settings were saved that yamabiko reads only when it starts.
   bool _restartDue = false;
+  bool _anew = false; // it begins anew, as another release
 
   /// Stops yamabiko and waits for it to be gone. True when it is.
   Future<bool> _stopCore() async {
@@ -654,6 +773,20 @@ class _HomeShellState extends State<HomeShell>
 
   /// Stops yamabiko and starts it again, which is how it takes new settings.
   Future<void> _restartCore() async {
+    if (widget.afar != null) {
+      setState(() => _starting = true);
+      try {
+        await _api.beginAgain();
+        _restartDue = false;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('$e')));
+        }
+      }
+      if (mounted) setState(() => _starting = false);
+      return;
+    }
     if (_launcher == null) return;
     if (!await _stopCore()) return;
     // Let the old one finish closing its adapter and ports.
@@ -670,18 +803,15 @@ class _HomeShellState extends State<HomeShell>
     _carried.clear();
     _checks = const {};
     _checked = const [];
+    _checkedOf = const {};
     _checkedAt = null;
   }
 
   /// Starts yamabiko and gives it a few seconds to come up before saying so.
-  Future<void> _startCore() => _withSystem
-      ? _install()
-      : _start((l) async {
-          await l.start();
-          return l;
-        });
+  Future<void> _startCore() =>
+      _withSystem ? _install() : _start((l) => l.start());
 
-  /// Makes yamabiko a service of Windows, with the configuration it has now,
+  /// Makes yamabiko a service of the system, with the configuration it has now,
   /// and starts it; one that is a service is brought up to the yamabiko
   /// beside the panel.
   Future<void> _install() =>
@@ -737,7 +867,7 @@ class _HomeShellState extends State<HomeShell>
     if (mounted) setState(() => _beside = v);
   }
 
-  /// Whether yamabiko starts with Windows: a service of it is told, and one
+  /// Whether yamabiko starts with the system: a service of it is told, and one
   /// that is none is made one.
   Future<void> _startWithSystem(bool yes) async {
     if (!_launcher!.service) return _install();
@@ -772,15 +902,17 @@ class _HomeShellState extends State<HomeShell>
       trayManager.addListener(this);
       windowManager.addListener(this);
     }
-    _poll().then((_) => _checkExits());
     _askVersion();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
   }
 
   /// Asks the core to try every exit once: a handshake each, so this is done
   /// when the panel opens and when asked, not on a timer.
-  Future<void> _checkExits() async {
-    if (_checking || _status == null) return;
+  Future<void> _checkExits() =>
+      _check ??= _checkThem().whenComplete(() => _check = null);
+
+  Future<void> _checkThem() async {
+    if (_status == null) return;
+    _checkedOf = {..._status!.exits.all};
     setState(() => _checking = true);
     try {
       final res = await _api.testNodes();
@@ -812,7 +944,6 @@ class _HomeShellState extends State<HomeShell>
       trayManager.removeListener(this);
       windowManager.removeListener(this);
     }
-    _timer?.cancel();
     if (widget.api == null) _api.close();
     super.dispose();
   }
@@ -823,6 +954,12 @@ class _HomeShellState extends State<HomeShell>
 
   @override
   void onWindowUnmaximize() => _windowMaximized.value = false;
+
+  @override
+  void onWindowEnterFullScreen() => _lights.value = false;
+
+  @override
+  void onWindowLeaveFullScreen() => _lights.value = true;
 
   @override
   void onWindowClose() async {
@@ -858,79 +995,98 @@ class _HomeShellState extends State<HomeShell>
         await rebuildTrayMenu();
         break;
       case 'quit':
-        await windowManager.setPreventClose(false);
-        await windowManager.close();
+        await windowManager.destroy(); // to close it is not to end a Mac's
         break;
     }
   }
 
-  Future<void> _poll() async {
-    if (_polling) return;
-    _polling = true;
+  /// Asks how yamabiko is now, whatever it said before.
+  Future<void> _poll() => ask(null);
+
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final s = await _api.status();
-      final now = widget.now();
-      if (mounted) {
-        setState(() {
-          final prev = _status;
-          final secs = _polledAt == null
-              ? 0.0
-              : now.difference(_polledAt!).inMicroseconds / 1e6;
-          // A core that was restarted counts from nothing again: no rate then,
-          // rather than a negative one.
-          if (prev != null &&
-              secs > 0.2 &&
-              s.bytesUp >= prev.bytesUp &&
-              s.bytesDown >= prev.bytesDown) {
-            _rateUp = (s.bytesUp - prev.bytesUp) / secs;
-            _rateDown = (s.bytesDown - prev.bytesDown) / secs;
-            _history.add((_rateDown!, _rateUp!));
-            if (_history.length > _historyLength) _history.removeAt(0);
-          } else {
-            _rateUp = _rateDown = null;
-          }
-          if (prev != null && secs > 0.2) {
-            final before = {
-              for (final r in prev.servers)
-                for (final t in r.tracks) r.keyOf(t): t
-            };
-            final keys = {
-              for (final r in s.servers)
-                for (final t in r.tracks) r.keyOf(t)
-            };
-            _carried.removeWhere((key, _) => !keys.contains(key));
-            for (final r in s.servers) {
-              for (final t in r.tracks) {
-                // A session made anew counts from nothing: what it has
-                // counted is then what it carried since.
-                final b = before[r.keyOf(t)];
-                final now = t.sent + t.received;
-                final was = b == null ? now : b.sent + b.received;
-                final samples = _carried.putIfAbsent(r.keyOf(t), () => []);
-                samples.add((now >= was ? now - was : now) / secs);
-                if (samples.length > _historyLength) samples.removeAt(0);
-              }
-            }
-          }
-          _polledAt = now;
-          _status = s;
-          _error = null;
-          _misses = 0;
-          _stoppedHere = false;
-        });
-      }
+      final s = await _api.status(since);
+      if (!mounted) return null;
+      final fresh = _checkedAt == null && _status == null ||
+          !_checkedOf.containsAll(s.exits.all);
+      setState(() {
+        _take(s);
+        _error = null;
+        _misses = 0;
+        _stoppedHere = false;
+      });
+      if (fresh) _checkExits();
+      return s.since ?? '';
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = '$e';
+          _error = e is NoContact ? e.why : '$e';
           // One missed answer is a hiccup; three in a row and the figures on
           // the board are no longer anyone's: take them down.
-          if (++_misses >= 3 && _status != null) _forget();
+          if (++_misses >= 3 && _status != null && !_anew) _forget();
         });
       }
-    } finally {
-      _polling = false;
+      return null;
     }
+  }
+
+  /// What it said last it would say now: nothing has gone either way since.
+  /// The strips move on until there is nothing on them.
+  @override
+  bool still() {
+    final s = _status;
+    if (s == null) return false;
+    setState(() => _take(s));
+    return _history.any((r) => r.$1 > 0 || r.$2 > 0) ||
+        _carried.values.any((samples) => samples.any((n) => n > 0));
+  }
+
+  /// Takes [s] for what holds now, and from what it was before the rates.
+  void _take(Status s) {
+    final now = widget.now();
+    final prev = _status;
+    final secs = _polledAt == null
+        ? 0.0
+        : now.difference(_polledAt!).inMicroseconds / 1e6;
+    // A core that was restarted counts from nothing again: no rate then,
+    // rather than a negative one.
+    if (prev != null &&
+        secs > 0.2 &&
+        s.bytesUp >= prev.bytesUp &&
+        s.bytesDown >= prev.bytesDown) {
+      _rateUp = (s.bytesUp - prev.bytesUp) / secs;
+      _rateDown = (s.bytesDown - prev.bytesDown) / secs;
+      _history.add((_rateDown!, _rateUp!));
+      if (_history.length > _historyLength) _history.removeAt(0);
+    } else {
+      _rateUp = _rateDown = null;
+    }
+    if (prev != null && secs > 0.2) {
+      final before = {
+        for (final r in prev.servers)
+          for (final t in r.tracks) r.keyOf(t): t
+      };
+      final keys = {
+        for (final r in s.servers)
+          for (final t in r.tracks) r.keyOf(t)
+      };
+      _carried.removeWhere((key, _) => !keys.contains(key));
+      for (final r in s.servers) {
+        for (final t in r.tracks) {
+          // A session made anew counts from nothing: what it has counted is
+          // then what it carried since.
+          final b = before[r.keyOf(t)];
+          final now = t.sent + t.received;
+          final was = b == null ? now : b.sent + b.received;
+          final samples = _carried.putIfAbsent(r.keyOf(t), () => []);
+          samples.add((now >= was ? now - was : now) / secs);
+          if (samples.length > _historyLength) samples.removeAt(0);
+        }
+      }
+    }
+    _polledAt = now;
+    _status = s;
   }
 
   Future<void> _switchTo(String name) async {
@@ -942,13 +1098,16 @@ class _HomeShellState extends State<HomeShell>
     try {
       final s = await _api.switchExit(name);
       if (mounted) {
-        setState(() => _status = s);
+        setState(() {
+          _status = s;
+          _error = null;
+        });
         final m = s.moved;
         if (m != null && m['already'] != true) {
           final took = ((m['took_ms'] as num?) ?? 0) / 1000;
           final carried = (m['carried'] as num?)?.toInt() ?? 0;
-          final from = exitParts('${m['from'] ?? ''}').$1;
-          final to = exitParts(name).$1;
+          final from = s.exits.words('${m['from'] ?? ''}');
+          final to = s.exits.words(name);
           final args = {
             'name': to,
             'secs': took.toStringAsFixed(1),
@@ -979,7 +1138,7 @@ class _HomeShellState extends State<HomeShell>
             behavior: SnackBarBehavior.floating,
             content: Text('$e'.startsWith('could not reach')
                 ? tr('Could not reach {name}: nothing changed.',
-                    {'name': exitParts(name).$1})
+                    {'name': (_status?.exits ?? const Exits()).words(name)})
                 : tr('The move failed: {error}', {'error': e}))));
       }
     } finally {
@@ -1003,14 +1162,15 @@ class _HomeShellState extends State<HomeShell>
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             behavior: SnackBarBehavior.floating,
             content: Text(tr('Lane {lane} is now at {name}.',
-                {'lane': lane, 'name': exit}))));
+                {'lane': lane, 'name': s.exits.words(exit)}))));
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             behavior: SnackBarBehavior.floating,
             content: Text('$e'.startsWith('could not reach')
-                ? tr('Could not reach {name}: nothing changed.', {'name': exit})
+                ? tr('Could not reach {name}: nothing changed.',
+                    {'name': (_status?.exits ?? const Exits()).words(exit)})
                 : tr('The move failed: {error}', {'error': e}))));
       }
     } finally {
@@ -1106,14 +1266,48 @@ class _HomeShellState extends State<HomeShell>
     );
   }
 
-  Widget _page(int i) => switch (i) {
+  int? _far(String exit) =>
+      (_checks[exitParts(exit).$1] ?? _checks[exit])?.rttMs;
+
+  /// Asks where this machine, or one lane of it, is to go out.
+  Future<void> _route([Lane? lane]) async {
+    final s = _status;
+    if (s == null) return;
+    final now = lane?.exit ?? s.active, checked = _checkExits();
+    final to = await showDialog<String>(
+        context: context,
+        builder: (_) => JourneyDialog(
+            title: switch (lane?.name ?? widget.afar?.name) {
+              null => tr('Exit for this machine'),
+              final name => tr('Exit for {name}', {'name': name}),
+            },
+            exits: s.exits,
+            now: now,
+            itself: lane == null && s.exits.onlyInside,
+            machines: _api.machines,
+            far: _far,
+            checked: checked));
+    if (to == null || to == now || !mounted) return;
+    await (lane == null ? _switchTo(to) : _setLane(lane.name, to));
+  }
+
+  Widget _page(_Tab i) => switch (i) {
         _ when _status == null && (_launcher?.first ?? false) => FirstStart(
             canStartWithSystem: _launcher!.canBeService,
             home: _launcher!.home,
-            begin: (pasted, home, withSystem) => _start(
-                (l) => l.begin(pasted, home: home, withSystem: withSystem),
-                say: false)),
-        0 => DashboardView(
+            begin: (pasted, home, withSystem) async {
+              // An invitation is for the network, when there is a yamabiko to
+              // take it: it begins without a server.
+              _line = isInvitation(pasted) ? pasted : null;
+              final server = _line == null ? pasted : '';
+              await _start(
+                  (l) => l.begin(server, home: home, withSystem: withSystem),
+                  say: false);
+              if (mounted && server.isEmpty) {
+                setState(() => _at = _Tab.machines);
+              }
+            }),
+        _Tab.service => DashboardView(
             status: _status,
             error: _error,
             address: _api.address,
@@ -1121,6 +1315,7 @@ class _HomeShellState extends State<HomeShell>
             pending: _pending,
             onSwitch: _switchTo,
             onLane: _setLane,
+            onRoute: _route,
             laneBusy: _laneBusy,
             onRetry: _poll,
             checks: _checks,
@@ -1143,28 +1338,45 @@ class _HomeShellState extends State<HomeShell>
             starting: _starting,
             stoppedHere: _stoppedHere,
           ),
-        1 => AppsView(key: _editing[i], api: _api, onSaved: _saved),
-        2 => NamesView(
+        _Tab.machines => MachinesView(
+            api: _api,
+            exits: _status?.exits ?? const Exits(),
+            active: _status?.active ?? '',
+            onSwitch: _switchTo,
+            far: _far,
+            check: _checkExits,
+            onHere: () => setState(() => _at = _Tab.service),
+            line: _line,
+            onTaken: () => setState(() => _line = null),
+            afar: (m, back) => HomeShell(
+                key: ValueKey('at:${m.name}'),
+                api: _api.of(m.name),
+                now: widget.now,
+                findLauncher: false,
+                afar: m,
+                onBack: back)),
+        _Tab.apps => AppsView(key: _editing[i], api: _api, onSaved: _saved),
+        _Tab.names => NamesView(
             key: _editing[i],
             report: _api.names,
             tryName: _api.tryName,
             getFields: _api.getFields,
             saveFields: _api.saveFields,
             onSaved: _saved),
-        3 => FlowsView(
+        _Tab.flows => FlowsView(
             read: _api.flows,
             cut: _api.cutFlows,
             sorted: () async => (await _api.names()).enabled,
             tryName: _api.tryName,
             getFields: _api.getFields,
             saveFields: _api.saveFields),
-        4 => LogsView(read: _api.logs, onDisk: _launcher?.lastLines),
-        5 => DevicesView(
+        _Tab.logs => LogsView(read: _api.logs, onDisk: _launcher?.lastLines),
+        _Tab.devices => DevicesView(
             load: _api.socksKeys,
-            add: (name) => _api.socksKeys('POST', name),
-            revoke: (name) => _api.socksKeys('DELETE', name),
+            add: (name) => _api.setKey(name, revoke: false),
+            revoke: (name) => _api.setKey(name, revoke: true),
             qr: _api.socksQr),
-        _ => SettingsView(
+        _Tab.settings => SettingsView(
             key: _editing[i],
             api: _api,
             service: _status?.withSystem != null,
@@ -1177,20 +1389,89 @@ class _HomeShellState extends State<HomeShell>
     // Until there is a configuration there is one thing to do.
     final first = _status == null && (_launcher?.first ?? false);
     // A page with changes not saved stays, as it is, behind the one shown.
-    final kept = [
+    final unsaved = [
       for (final MapEntry(key: i, value: page) in _editing.entries)
-        if (i != _index && (page.currentState?.edited ?? false)) i
+        if (i != _at && (page.currentState?.edited ?? false)) i
     ];
-    final tabs = [
-      (Icons.train_outlined, tr('Service')),
-      (Icons.alt_route, tr('Apps')),
-      (Icons.dns_outlined, tr('Names')),
-      (Icons.lan_outlined, tr('Connections')),
-      (Icons.receipt_long_outlined, tr('Log')),
-      (Icons.devices_other_outlined, tr('Devices')),
-      (Icons.tune, tr('Settings')),
+    final kept = [
+      if (_machinesToo && _at != _Tab.machines) _Tab.machines,
+      ...unsaved
     ];
-    final window = widget.window;
+    final tabs = {
+      _Tab.service: (Icons.train_outlined, tr('Service')),
+      if (widget.afar == null)
+        _Tab.machines: (Icons.hub_outlined, tr('Machines')),
+      _Tab.apps: (Icons.alt_route, tr('Apps')),
+      _Tab.names: (Icons.dns_outlined, tr('Names')),
+      _Tab.flows: (Icons.lan_outlined, tr('Connections')),
+      _Tab.logs: (Icons.receipt_long_outlined, tr('Log')),
+      _Tab.devices: (Icons.devices_other_outlined, tr('Devices')),
+      _Tab.settings: (Icons.tune, tr('Settings')),
+    };
+    void to(_Tab t) => setState(() {
+          _at = t;
+          _machinesToo |= t == _Tab.machines;
+        });
+    final pages = [
+      if (widget.afar == null)
+        UpdateNotice(
+            api: _api,
+            status: _status,
+            launcher: _launcher,
+            now: widget.now,
+            onAnew: (yes) => _anew = yes,
+            unsaved: () =>
+                _editing.values.any((p) => p.currentState?.edited ?? false)),
+      if (_restartDue && connected)
+        RestartNotice(
+          onRestart:
+              _launcher == null && widget.afar == null || _stopping || _starting
+                  ? null
+                  : _restartCore,
+          onDismiss: () => setState(() => _restartDue = false),
+        ),
+      if (connected &&
+          _beside.isNotEmpty &&
+          _status!.withSystem != null &&
+          _status!.version != _beside &&
+          !newer(_status!.version, _beside))
+        RestartNotice(
+          says: tr('Version {beside} is beside this panel, and {runs} runs.',
+              {'beside': _beside, 'runs': _status!.version}),
+          does: tr('Update'),
+          onRestart: _stopping || _starting ? null : _update,
+          onDismiss: () => setState(() => _beside = ''),
+        ),
+      Expanded(
+        child: Stack(fit: StackFit.expand, children: [
+          for (final i in [...kept, _at])
+            Visibility(
+              key: ValueKey('page:${i.name}'),
+              visible: i == _at,
+              maintainState: true,
+              child: ExcludeFocus(excluding: i != _at, child: _page(i)),
+            ),
+        ]),
+      ),
+    ];
+    if (widget.afar case final m?) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        AfarBar(
+            name: m.name,
+            detail: [
+              'yamabiko ${_status?.version ?? ''}'.trim(),
+              m.inside,
+              if (_error != null) tr('No contact'),
+            ].where((s) => s.isNotEmpty).join('  ·  '),
+            pages: [for (final e in tabs.entries) (e.key.name, e.value.$2)],
+            page: _at.name,
+            onPage: (k) => to(_Tab.values.byName(k)),
+            busy: _starting,
+            onRestart: _restartCore,
+            onBack: widget.onBack!),
+        ...pages,
+      ]);
+    }
     // Two groups with the bar's free space between them: where to go, and
     // what the core and the panel are set to. The tabs scroll sideways in a
     // window too narrow for them all.
@@ -1228,13 +1509,15 @@ class _HomeShellState extends State<HomeShell>
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  for (var i = 0; i < (first ? 0 : tabs.length); i++)
-                    TopTab(
-                        icon: tabs[i].$1,
-                        label: tabs[i].$2,
-                        selected: _index == i,
-                        unsaved: kept.contains(i),
-                        onTap: () => setState(() => _index = i)),
+                  if (!first)
+                    for (final MapEntry(key: t, value: (icon, label))
+                        in tabs.entries)
+                      TopTab(
+                          icon: icon,
+                          label: label,
+                          selected: _at == t,
+                          unsaved: unsaved.contains(t),
+                          onTap: () => to(t)),
                 ]),
               ),
             ),
@@ -1297,53 +1580,14 @@ class _HomeShellState extends State<HomeShell>
       body: Column(children: [
         // The bar across the top: the name, where to go, and whether the core
         // is answering. Where the window has no title bar of the system's it
-        // is the title bar too: its empty parts move the window, and the
-        // window's buttons sit in its corner.
+        // is the title bar too.
         Container(
           decoration: BoxDecoration(
               color: context.board,
               border: Border(bottom: BorderSide(color: context.rule))),
-          child: window == null
-              ? Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 8, 16, 4), child: bar)
-              : Stack(children: [
-                  Positioned.fill(child: WindowDragArea(window)),
-                  // Clear of the window's three buttons, 46 wide each.
-                  Padding(
-                      padding: const EdgeInsets.fromLTRB(22, 8, 146, 4),
-                      child: bar),
-                  Positioned(top: 0, right: 0, child: CaptionButtons(window)),
-                ]),
+          child: TitleBar(widget.window, child: bar),
         ),
-        if (_restartDue && connected)
-          RestartNotice(
-            onRestart: _launcher == null || _stopping || _starting
-                ? null
-                : _restartCore,
-            onDismiss: () => setState(() => _restartDue = false),
-          ),
-        if (connected &&
-            _beside.isNotEmpty &&
-            _status!.withSystem != null &&
-            _status!.version != _beside)
-          RestartNotice(
-            says: tr('Version {beside} is beside this panel, and {runs} runs.',
-                {'beside': _beside, 'runs': _status!.version}),
-            does: tr('Update'),
-            onRestart: _stopping || _starting ? null : _update,
-            onDismiss: () => setState(() => _beside = ''),
-          ),
-        Expanded(
-          child: Stack(fit: StackFit.expand, children: [
-            for (final i in [...kept, _index])
-              Visibility(
-                key: ValueKey('page:$i'),
-                visible: i == _index,
-                maintainState: true,
-                child: ExcludeFocus(excluding: i != _index, child: _page(i)),
-              ),
-          ]),
-        ),
+        ...pages,
       ]),
     );
   }
@@ -1365,23 +1609,29 @@ class NodeCheck {
   final String server;
   final bool ok;
   final int rttMs;
-  const NodeCheck(this.name, this.server, this.ok, this.rttMs);
+
+  /// It goes under TCP headers, and a check asks over UDP alone: no answer says nothing.
+  final bool underTcp;
+  const NodeCheck(this.name, this.server, this.ok, this.rttMs,
+      {this.underTcp = false});
 
   factory NodeCheck.fromJson(Map<String, dynamic> j) => NodeCheck(
         (j['name'] ?? '').toString(),
         (j['server'] ?? '').toString(),
         j['ok'] == true,
         (j['rtt_ms'] as num?)?.toInt() ?? 0,
+        underTcp: '${j['transport']}'.startsWith('faketcp'),
       );
 
   /// An exit that answers within this is running normally; slower is a delay.
   static const slowMs = 400;
 
   Service get service => !ok
-      ? Service.suspended
+      ? (underTcp ? Service.unknown : Service.suspended)
       : (rttMs >= slowMs ? Service.delayed : Service.normal);
 
-  String get detail => ok ? '$rttMs ms' : tr('no answer');
+  String get detail =>
+      ok ? '$rttMs ms' : (underTcp ? tr('not checked') : tr('no answer'));
 }
 
 class _LineChoice extends StatelessWidget {
@@ -1443,6 +1693,9 @@ class DashboardView extends StatelessWidget {
   final String? pending;
   final void Function(String) onSwitch;
 
+  /// Asks for another way out, of a lane or of all the rest.
+  final void Function([Lane? lane])? onRoute;
+
   /// Sets a lane to a node; [laneBusy] is the lane being set just now.
   final void Function(String lane, String exit)? onLane;
   final String? laneBusy;
@@ -1486,6 +1739,7 @@ class DashboardView extends StatelessWidget {
     required this.switching,
     required this.pending,
     required this.onSwitch,
+    this.onRoute,
     this.onLane,
     this.laneBusy,
     required this.onRetry,
@@ -1569,10 +1823,13 @@ class DashboardView extends StatelessWidget {
     final rtt = _d(st['rtt_ms']), minRtt = _d(st['min_rtt_ms']);
     final bw = _d(st['btlbw_mbps']);
     final lo = _i(st['window_lo']), hi = _i(st['window_hi']);
-    final running = {for (final e in s.exits) exitParts(e).$1, ...s.exits};
+    final exits = s.exits.all, active = s.exits.plain(s.active);
+    // Where one is a machine, there may be more ways to it.
+    final route = exits.any((e) => s.exits.machine(e) != null) ? onRoute : null;
+    final running = {for (final e in exits) exitParts(e).$1, ...exits};
     final elsewhere = [
       for (final name in checked)
-        if (!running.contains(name)) name
+        if (!running.contains(name) && insideExit(name) == null) name
     ];
     return ListView(
       padding: const EdgeInsets.fromLTRB(28, 22, 28, 32),
@@ -1582,69 +1839,76 @@ class DashboardView extends StatelessWidget {
           const SizedBox(height: 14),
         ],
         // Every exit and how it is running, as a railway posts its lines.
-        Ground(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Text(tr('Service status'),
-                  style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      color: context.ink)),
-              const SizedBox(width: 12),
-              Text(
-                  checkedAt == null
-                      ? tr('not checked yet')
-                      : tr('as of {time}', {'time': _clock(checkedAt!)}),
-                  style: TextStyle(fontSize: 12, color: context.inkSoft)),
-              const Spacer(),
-              OutlinedButton.icon(
-                onPressed: checking || onCheck == null ? null : onCheck,
-                icon: checking
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.refresh, size: 16),
-                label: Text(tr('Check')),
-              ),
-            ]),
-            const SizedBox(height: 12),
-            Wrap(spacing: 10, runSpacing: 10, children: [
-              for (final e in s.exits)
-                Builder(builder: (context) {
-                  final (name, address) = exitParts(e);
-                  final c = checks[name] ?? checks[address] ?? checks[e];
-                  return ServiceTile(
-                    key: ValueKey('exit:$e'),
-                    name: name,
-                    service: c?.service ?? Service.unknown,
-                    detail: c?.detail ??
-                        (e == s.active ? tr('in use') : tr('not checked')),
-                    inUse: e == s.active,
-                    busy: switching && e == pending,
-                    onTap:
-                        switching || e == s.active ? null : () => onSwitch(e),
-                  );
-                }),
-              // Nodes in the configuration that this run is not connected
-              // through: moving to one takes a restart.
-              for (final name in elsewhere)
-                ServiceTile(
-                  key: ValueKey('node:$name'),
-                  name: name,
-                  service: checks[name]?.service ?? Service.unknown,
-                  detail: tr('{detail} · restart',
-                      {'detail': checks[name]?.detail ?? tr('not checked')}),
-                  onTap: onStartOn == null ? null : () => onStartOn!(name),
+        if (exits.isNotEmpty || elsewhere.isNotEmpty)
+          Ground(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Text(tr('Service status'),
+                    style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: context.ink)),
+                const SizedBox(width: 12),
+                Text(
+                    checkedAt == null
+                        ? tr('not checked yet')
+                        : tr('as of {time}', {'time': _clock(checkedAt!)}),
+                    style: TextStyle(fontSize: 12, color: context.inkSoft)),
+                const Spacer(),
+                OutlinedButton.icon(
+                  onPressed: checking || onCheck == null ? null : onCheck,
+                  icon: checking
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh, size: 16),
+                  label: Text(tr('Check')),
                 ),
+              ]),
+              const SizedBox(height: 12),
+              Wrap(spacing: 10, runSpacing: 10, children: [
+                for (final e in exits)
+                  Builder(builder: (context) {
+                    final (name, address) = exitParts(e);
+                    // The one in use as it is reached.
+                    final c = (e == active ? checks[s.active] : null) ??
+                        checks[name] ??
+                        checks[address] ??
+                        checks[e];
+                    return ServiceTile(
+                      key: ValueKey('exit:$e'),
+                      name: e,
+                      service: c?.service ?? Service.unknown,
+                      detail: c?.detail ??
+                          (e == active ? tr('in use') : tr('not checked')),
+                      inUse: e == active,
+                      busy: switching && e == s.exits.plain(pending ?? ''),
+                      onTap:
+                          switching || e == s.active ? null : () => onSwitch(e),
+                    );
+                  }),
+                // Nodes in the configuration that this run is not connected
+                // through: moving to one takes a restart.
+                for (final name in elsewhere)
+                  ServiceTile(
+                    key: ValueKey('node:$name'),
+                    name: name,
+                    service: checks[name]?.service ?? Service.unknown,
+                    detail: tr('{detail} · restart',
+                        {'detail': checks[name]?.detail ?? tr('not checked')}),
+                    onTap: onStartOn == null ? null : () => onStartOn!(name),
+                  ),
+              ]),
             ]),
-          ]),
-        ),
-        const SizedBox(height: 18),
+          ),
+        if (exits.isNotEmpty || elsewhere.isNotEmpty)
+          const SizedBox(height: 18),
         StationSign(
           exits: s.exits,
           active: s.active,
+          onRoute: switching ? null : route,
           pending: switching ? pending : null,
           onSwitch: switching ? null : onSwitch,
           address: checks[exitParts(s.active).$1]?.server,
@@ -1653,7 +1917,8 @@ class DashboardView extends StatelessWidget {
         ),
         if (s.lanes.isNotEmpty) ...[
           BarHeading(tr('Lanes')),
-          LaneBoard(s.lanes, exits: s.exits, busy: laneBusy, onSet: onLane),
+          LaneBoard(s.lanes,
+              exits: s.exits, busy: laneBusy, onSet: onLane, onRoute: route),
         ],
         if (s.timetabled) ...[
           BarHeading(tr('Tracks'),
@@ -1666,58 +1931,60 @@ class DashboardView extends StatelessWidget {
                     'all': s.servers.expand((r) => r.tracks).length
                   }),
                   style: TextStyle(fontSize: 12, color: context.inkSoft))),
-          TrackBoard(s.servers, carried: carried),
+          TrackBoard(s.servers, exits: s.exits, carried: carried),
         ],
-        BarHeading(tr('Line')),
-        RateChart(history),
-        const SizedBox(height: 12),
-        FigureRow([
-          (w) => Figure(
-              width: w,
-              label: tr('Down'),
-              value: rateParts(rateDown).$1,
-              unit: rateParts(rateDown).$2,
-              note: tr('{amount} in all', {'amount': amount(s.bytesDown)})),
-          (w) => Figure(
-              width: w,
-              label: tr('Up'),
-              value: rateParts(rateUp).$1,
-              unit: rateParts(rateUp).$2,
-              note: tr('{amount} in all', {'amount': amount(s.bytesUp)})),
-          (w) => Figure(
-              width: w,
-              label: tr('Round trip'),
-              value: rtt > 0 ? rtt.toStringAsFixed(1) : '—',
-              unit: 'ms',
-              note: minRtt > 0
-                  ? tr('shortest {ms} ms', {'ms': minRtt.toStringAsFixed(1)})
-                  : tr('not measured on this session')),
-          (w) => Figure(
-              width: w,
-              label: tr('Capacity'),
-              value: bw > 0 ? bw.toStringAsFixed(1) : '—',
-              unit: 'Mbit/s'),
-          (w) => Figure(
-              width: w,
-              label: tr('Lost inbound'),
-              value: _d(st['loss_pct']).toStringAsFixed(2),
-              unit: '%'),
-          (w) => Figure(
-              width: w,
-              label: tr('Repaired'),
-              value: '${_i(st['recovered'])}',
-              unit: tr('of {n}', {'n': _i(st['delivered'])})),
-          (w) => Figure(
-              width: w,
-              label: tr('Sizes dropped'),
-              value: lo == 0 && hi == 0 ? tr('none') : '$lo–$hi',
-              unit: lo == 0 && hi == 0 ? '' : 'B'),
-          (w) => Figure(
-              width: w,
-              label: tr('Largest datagram'),
-              value: '${_i(st['max_wire'])}',
-              unit: 'B'),
-        ]),
+        if (active.isNotEmpty) ...[
+          BarHeading(tr('Line')),
+          RateChart(history),
+          const SizedBox(height: 12),
+          FigureRow([
+            (w) => Figure(
+                width: w,
+                label: tr('Down'),
+                value: rateParts(rateDown).$1,
+                unit: rateParts(rateDown).$2,
+                note: tr('{amount} in all', {'amount': amount(s.bytesDown)})),
+            (w) => Figure(
+                width: w,
+                label: tr('Up'),
+                value: rateParts(rateUp).$1,
+                unit: rateParts(rateUp).$2,
+                note: tr('{amount} in all', {'amount': amount(s.bytesUp)})),
+            (w) => Figure(
+                width: w,
+                label: tr('Round trip'),
+                value: rtt > 0 ? rtt.toStringAsFixed(1) : '—',
+                unit: 'ms',
+                note: minRtt > 0
+                    ? tr('shortest {ms} ms', {'ms': minRtt.toStringAsFixed(1)})
+                    : tr('not measured on this session')),
+            (w) => Figure(
+                width: w,
+                label: tr('Capacity'),
+                value: bw > 0 ? bw.toStringAsFixed(1) : '—',
+                unit: 'Mbit/s'),
+            (w) => Figure(
+                width: w,
+                label: tr('Lost inbound'),
+                value: _d(st['loss_pct']).toStringAsFixed(2),
+                unit: '%'),
+            (w) => Figure(
+                width: w,
+                label: tr('Repaired'),
+                value: '${_i(st['recovered'])}',
+                unit: tr('of {n}', {'n': _i(st['delivered'])})),
+            (w) => Figure(
+                width: w,
+                label: tr('Sizes dropped'),
+                value: lo == 0 && hi == 0 ? tr('none') : '$lo–$hi',
+                unit: lo == 0 && hi == 0 ? '' : 'B'),
+            (w) => Figure(
+                width: w,
+                label: tr('Largest datagram'),
+                value: '${_i(st['max_wire'])}',
+                unit: 'B'),
+          ]),
+        ],
         if (s.hops.isNotEmpty) ...[
           BarHeading(tr('Route')),
           LineMap([
@@ -1840,6 +2107,7 @@ class _AppsViewState extends State<AppsView> with Editing {
   @override
   void initState() {
     super.initState();
+    _asRead = jsonEncode(_compose());
     _load();
   }
 
@@ -1938,10 +2206,11 @@ class _AppsViewState extends State<AppsView> with Editing {
     try {
       final out = _compose();
       final note = await widget.api.saveFields(
-          withChanges(await widget.api.getFields(), read: _f, edited: out));
+          withChanges(await widget.api.getFields(), read: _f, edited: out),
+          anew: true);
       _f = out;
       _asRead = jsonEncode(out);
-      widget.onSaved?.call();
+      if (!widget.api.afar) widget.onSaved?.call();
       if (!mounted) return;
       setState(() {
         _note = note.isEmpty ? tr('saved') : note;

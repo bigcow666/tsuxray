@@ -9,6 +9,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import 'l10n.dart';
+import 'machines.dart';
 import 'theme.dart';
 
 /// How something is running. The marks are the ones a railway's notice board
@@ -132,11 +133,65 @@ class Ground extends StatelessWidget {
   return (exit.substring(0, at), exit.substring(at + 1));
 }
 
+/// An exit's name, as it is shown: a machine's with what its name ends in small.
+class ExitName extends StatelessWidget {
+  final String exit;
+  final TextStyle style;
+  const ExitName(this.exit, {super.key, required this.style});
+
+  @override
+  Widget build(BuildContext context) {
+    final inside = insideExit(exit);
+    return Text.rich(
+        TextSpan(text: inside?.$1 ?? exitParts(exit).$1, children: [
+          if (inside != null)
+            TextSpan(
+                text: insideSuffix,
+                style: TextStyle(
+                    fontSize: (style.fontSize ?? 14) * 0.72,
+                    fontWeight: FontWeight.w400,
+                    color:
+                        (style.color ?? context.ink).withValues(alpha: 0.62))),
+        ]),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style);
+  }
+}
+
+/// How the exit in use is reached, and the way to have it otherwise.
+class _RouteButton extends StatelessWidget {
+  final String says;
+  final VoidCallback onTap;
+  const _RouteButton(this.says, this.onTap);
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        key: const ValueKey('route'),
+        borderRadius: BorderRadius.circular(3),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(7, 2, 3, 2),
+          decoration: BoxDecoration(
+              border: Border.all(color: context.lineColor),
+              borderRadius: BorderRadius.circular(3)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(says,
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: context.lineColor)),
+            Icon(Icons.arrow_drop_down, size: 17, color: context.lineColor),
+          ]),
+        ),
+      );
+}
+
 /// StationSign is the exit in use, drawn as a platform's station sign: its name
 /// large, the line's band across the board, and the stations either side of it
 /// -- the exits before and after it in the list, each a tap away.
 class StationSign extends StatelessWidget {
-  final List<String> exits;
+  final Exits exits;
   final String active;
   final String? pending; // the exit being switched to, if any
   final void Function(String exit)? onSwitch;
@@ -150,10 +205,14 @@ class StationSign extends StatelessWidget {
   /// Exits moved from whose connections are still finishing there, with how
   /// many each still carries.
   final Map<String, int> finishing;
+
+  /// Asks for another way to it.
+  final VoidCallback? onRoute;
   const StationSign(
       {super.key,
       required this.exits,
       required this.active,
+      this.onRoute,
       this.pending,
       this.onSwitch,
       this.address,
@@ -162,19 +221,25 @@ class StationSign extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final at = exits.indexOf(active);
-    final (name, own) = exitParts(active.isEmpty ? '—' : active);
+    final one = exits.plain(active), all = exits.all;
+    final at = all.indexOf(one);
+    final inside = insideExit(one);
+    final (name, own) = active.isEmpty
+        ? (tr('Direct'), tr('over its own connection'))
+        : inside != null
+            ? (inside.$1, '')
+            : exitParts(one);
     final address = own.isNotEmpty
         ? own
         : (this.address != null && this.address != name ? this.address! : '');
     // With two exits the other one is simply the next station; with more, the
     // list is a loop line.
     String? prev, next;
-    if (at >= 0 && exits.length == 2) {
-      next = exits[1 - at];
-    } else if (at >= 0 && exits.length > 2) {
-      prev = exits[(at - 1 + exits.length) % exits.length];
-      next = exits[(at + 1) % exits.length];
+    if (at >= 0 && all.length == 2) {
+      next = all[1 - at];
+    } else if (at >= 0 && all.length > 2) {
+      prev = all[(at - 1 + all.length) % all.length];
+      next = all[(at + 1) % all.length];
     }
     final line = context.lineColor;
     return Container(
@@ -221,7 +286,17 @@ class StationSign extends StatelessWidget {
                     child: FittedBox(
                       key: ValueKey('station:$name'),
                       fit: BoxFit.scaleDown,
-                      child: Text(name,
+                      child: Text.rich(
+                          TextSpan(text: name, children: [
+                            if (inside != null)
+                              TextSpan(
+                                  text: insideSuffix,
+                                  style: TextStyle(
+                                      fontSize: 19,
+                                      letterSpacing: 0.4,
+                                      fontWeight: FontWeight.w500,
+                                      color: context.inkFaint)),
+                          ]),
                           key: const ValueKey('station-name'),
                           maxLines: 1,
                           style: TextStyle(
@@ -241,7 +316,7 @@ class StationSign extends StatelessWidget {
                           padding: const EdgeInsets.only(top: 4),
                           child: Text(
                               tr('Changing to {name} …',
-                                  {'name': exitParts(pending!).$1}),
+                                  {'name': exits.words(pending!)}),
                               key: const ValueKey('changing'),
                               style: TextStyle(
                                   fontSize: 13,
@@ -249,14 +324,28 @@ class StationSign extends StatelessWidget {
                                   fontWeight: FontWeight.w600,
                                   color: line)),
                         )
-                      : address.isNotEmpty
+                      : address.isNotEmpty || onRoute != null
                           ? Padding(
                               padding: const EdgeInsets.only(top: 4),
-                              child: Text(address,
-                                  style: TextStyle(
-                                      fontSize: 13,
-                                      letterSpacing: 0.6,
-                                      color: context.inkSoft)),
+                              child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    if (address.isNotEmpty)
+                                      Text(address,
+                                          style: TextStyle(
+                                              fontSize: 13,
+                                              letterSpacing: 0.6,
+                                              color: context.inkSoft)),
+                                    if (onRoute != null) ...[
+                                      if (address.isNotEmpty)
+                                        const SizedBox(width: 10),
+                                      _RouteButton(
+                                          active.isEmpty
+                                              ? tr('Choose an exit')
+                                              : Exits.how(active),
+                                          onRoute!),
+                                    ],
+                                  ]),
                             )
                           : const SizedBox(width: double.infinity),
                 ),
@@ -275,7 +364,7 @@ class StationSign extends StatelessWidget {
                                 for (final f in finishing.entries)
                                   _FinishingChip(
                                       key: ValueKey('finishing:${f.key}'),
-                                      exit: exitParts(f.key).$1,
+                                      exit: exits.words(f.key),
                                       connections: f.value),
                               ]),
                         ),
@@ -460,7 +549,7 @@ class _Neighbour extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (exit == null) return const SizedBox(height: 36);
-    final (name, _) = exitParts(exit!);
+    final name = const Exits().words(exit!);
     final arrow = busy
         ? const SizedBox(
             width: 14,
@@ -521,9 +610,7 @@ class ServiceTile extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 10, 10, 9),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Text(name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              ExitName(name,
                   style: TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
@@ -720,11 +807,13 @@ class ServerRun {
 /// figures it gives the minutes. Tables sit side by side as many as fit.
 class TrackBoard extends StatelessWidget {
   final List<ServerRun> servers;
+  final Exits exits;
 
   /// What each track carried at each poll of the last while, in datagrams a
   /// second both ways, oldest first, by [ServerRun.keyOf].
   final Map<String, List<double>> carried;
-  const TrackBoard(this.servers, {super.key, this.carried = const {}});
+  const TrackBoard(this.servers,
+      {super.key, this.exits = const Exits(), this.carried = const {}});
 
   static const double gap = 14, narrowest = 300;
 
@@ -771,7 +860,7 @@ class TrackBoard extends StatelessWidget {
               for (final s in servers)
                 SizedBox(
                     width: width,
-                    child: _Timetable(s,
+                    child: _Timetable(s, exits,
                         rows: rowsOf[s]!, carried: carried, scale: scale)),
             ]);
           }),
@@ -784,7 +873,8 @@ class TrackBoard extends StatelessWidget {
                 Plate(tr('Remarks'), color: context.inkSoft),
                 const SizedBox(width: 8),
                 Expanded(
-                    child: Text(tr('Traffic takes the tracks that lose least.'),
+                    child: Text(
+                        tr('Traffic takes every track that adds speed.'),
                         style: TextStyle(
                             fontSize: 11.5,
                             height: 1.4,
@@ -823,15 +913,16 @@ class Plate extends StatelessWidget {
 
 class _Timetable extends StatelessWidget {
   final ServerRun server;
+  final Exits exits;
   final Map<String, List<double>> carried;
   final double scale;
   final int rows;
-  const _Timetable(this.server,
+  const _Timetable(this.server, this.exits,
       {required this.rows, required this.carried, required this.scale});
 
   @override
   Widget build(BuildContext context) {
-    final line = context.lineColor;
+    final line = context.lineColor, one = exits.plain(server.name);
     final onLine = Theme.of(context).colorScheme.onPrimary;
     // The name large and the words around it small, on whichever side of it
     // the language has them.
@@ -856,6 +947,10 @@ class _Timetable extends StatelessWidget {
                         Plate(tr('In use'), color: onLine, on: line),
                         const SizedBox(width: 5),
                       ],
+                      if (one != server.name) ...[
+                        Plate(Exits.how(server.name), color: onLine),
+                        const SizedBox(width: 5),
+                      ],
                       if (server.lanes.isNotEmpty) ...[
                         Flexible(
                             child:
@@ -868,7 +963,7 @@ class _Timetable extends StatelessWidget {
                         child: Text.rich(
                             TextSpan(children: [
                               TextSpan(text: around.first, style: small),
-                              TextSpan(text: server.name),
+                              TextSpan(text: one),
                               TextSpan(text: around.last, style: small),
                             ]),
                             overflow: TextOverflow.ellipsis,
@@ -1228,13 +1323,20 @@ class LaneBoard extends StatelessWidget {
   final List<Lane> lanes;
 
   /// The nodes a lane can be set to.
-  final List<String> exits;
+  final Exits exits;
 
   /// The lane being set just now.
   final String? busy;
   final void Function(String lane, String exit)? onSet;
+
+  /// Asks for a lane's way out, by way of another machine too.
+  final void Function(Lane lane)? onRoute;
   const LaneBoard(this.lanes,
-      {super.key, this.exits = const [], this.busy, this.onSet});
+      {super.key,
+      this.exits = const Exits(),
+      this.busy,
+      this.onSet,
+      this.onRoute});
 
   @override
   Widget build(BuildContext context) {
@@ -1313,10 +1415,10 @@ class LaneBoard extends StatelessWidget {
                         items: [
                           // The node it is set to is offered even when the
                           // configuration no longer has it.
-                          for (final e in {...exits, lanes[i].exit})
+                          for (final e in {...exits.all, lanes[i].exit})
                             DropdownMenuItem(
                                 value: e,
-                                child: Text(e,
+                                child: Text(exits.words(e),
                                     overflow: TextOverflow.ellipsis,
                                     style: cell()))
                         ],
@@ -1329,6 +1431,14 @@ class LaneBoard extends StatelessWidget {
                               },
                       ),
               ),
+              if (onRoute != null)
+                IconButton(
+                    key: ValueKey('route:${lanes[i].name}'),
+                    tooltip: tr('Choose a route'),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: busy == null ? () => onRoute!(lanes[i]) : null,
+                    icon: Icon(Icons.alt_route,
+                        size: 18, color: context.inkSoft)),
             ]),
           ),
         ],
@@ -1605,7 +1715,7 @@ class CorePill extends StatelessWidget {
                   leading: Icon(withSystem
                       ? Icons.check_box
                       : Icons.check_box_outline_blank),
-                  title: Text(tr('Start with Windows')))),
+                  title: Text(tr('Start with {system}', {'system': system})))),
         if (onRemove != null)
           PopupMenuItem(
               value: 'remove',
@@ -1613,7 +1723,8 @@ class CorePill extends StatelessWidget {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.delete_outline),
-                  title: Text(tr('Remove from the services of Windows')))),
+                  title: Text(tr('Remove from the services of {system}',
+                      {'system': system})))),
       ],
       child: pill,
     );
@@ -1650,16 +1761,20 @@ class TrainNumber extends StatelessWidget {
 class RestartNotice extends StatelessWidget {
   /// Restarts yamabiko; null when the panel cannot start it itself.
   final VoidCallback? onRestart;
-  final VoidCallback onDismiss;
+  final VoidCallback? onDismiss;
 
   /// What it says and what its button does, where it is another reason.
   final String? says, does;
+
+  /// What it says is under way.
+  final bool busy;
   const RestartNotice(
       {super.key,
       required this.onRestart,
-      required this.onDismiss,
+      this.onDismiss,
       this.says,
-      this.does});
+      this.does,
+      this.busy = false});
 
   @override
   Widget build(BuildContext context) => Container(
@@ -1669,7 +1784,13 @@ class RestartNotice extends StatelessWidget {
             color: context.late.withValues(alpha: 0.12),
             border: Border(bottom: BorderSide(color: context.rule))),
         child: Row(children: [
-          Icon(Icons.info_outline, size: 18, color: context.late),
+          busy
+              ? SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: context.late))
+              : Icon(Icons.info_outline, size: 18, color: context.late),
           const SizedBox(width: 10),
           Expanded(
               child: Text(
@@ -1685,10 +1806,13 @@ class RestartNotice extends StatelessWidget {
                 onPressed: onRestart,
                 icon: const Icon(Icons.restart_alt, size: 18),
                 label: Text(does ?? tr('Restart service'))),
-          IconButton(
-              tooltip: tr('Later'),
-              icon: const Icon(Icons.close, size: 18),
-              onPressed: onDismiss),
+          // As tall with nothing to press.
+          onDismiss == null
+              ? const SizedBox(height: 48)
+              : IconButton(
+                  tooltip: tr('Later'),
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: onDismiss),
         ]),
       );
 }
