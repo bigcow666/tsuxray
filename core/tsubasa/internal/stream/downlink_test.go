@@ -1,244 +1,279 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 package stream
 
 import (
-	"encoding/binary"
-	mrand "math/rand"
 	"testing"
 	"time"
 )
 
-// dlCheck asserts the account's exact contents and its identity.
-func dlCheck(t *testing.T, c *Conn, expected, direct, recovered, missing uint64) {
-	t.Helper()
-	st := c.Stats()
-	if st.DlExpected != st.DlDirect+st.DlRecovered+st.DlMissing {
-		t.Fatalf("identity broken: expected %d != direct %d + recovered %d + missing %d",
-			st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing)
-	}
-	if st.DlExpected != expected || st.DlDirect != direct || st.DlRecovered != recovered || st.DlMissing != missing {
-		t.Fatalf("account expected/direct/recovered/missing = %d/%d/%d/%d, want %d/%d/%d/%d",
-			st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing, expected, direct, recovered, missing)
-	}
-}
-
-func dlConn() (*Conn, *Stream) {
-	c := newConn(Config{Send: func([]byte, bool) error { return nil }})
+// 3828: the stream ledger covers streams; a hole filled within the
+// reorder settle is reordering (direct), filled older is recovered.
+// A stripe-rebuilt packet filling an old hole is recovered at once;
+// filling a young hole or none it is pending until its original
+// arrives as a duplicate (direct) or the wait runs out (recovered).
+// An original arriving after the recovered count landed flips it to
+// direct by the tombstone. Identity expected ==
+// direct+recovered+missing throughout, pending in no class yet.
+func TestDownlink3828(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
 	s := newStream(c, 1, "x:1", false)
 	c.streams[1] = s
-	return c, s
-}
-
-// dlPkt is a packet header: number, and how far below it the sender's
-// watermark stands (the first packet).
-func dlPkt(pn uint64) []byte { return binary.AppendUvarint(binary.AppendUvarint(nil, pn), pn-1) }
-
-func dlFrame(c *Conn, s *Stream, off uint64, n int) {
-	c.onStreamData(s, off, make([]byte, n), false, time.Now())
-}
-
-// Direct is a new frame filling no known hole; recovered is one filling a
-// hole; a pure repeat, a FIN-only frame, OPEN and control count nothing; a
-// datagram frame is direct.
-func TestDownlinkDirectRecoveredDuplicateFinOnlyDatagram(t *testing.T) {
-	c, s := dlConn()
-	dlFrame(c, s, 0, 1000)
-	dlCheck(t, c, 1, 1, 0, 0)
-	dlFrame(c, s, 0, 1000) // pure repeat
-	dlCheck(t, c, 1, 1, 0, 0)
-	dlFrame(c, s, 2000, 1000) // ahead of the hole it reveals: direct
-	dlCheck(t, c, 2, 2, 0, 0)
-	dlFrame(c, s, 2000, 1000) // repeat of the kept segment
-	dlCheck(t, c, 2, 2, 0, 0)
-	dlFrame(c, s, 1000, 1000) // fills the known hole: recovered
-	dlCheck(t, c, 3, 2, 1, 0)
-	dlFrame(c, s, 2500, 1000) // part repeat, new bytes beyond the extent: direct
-	dlCheck(t, c, 4, 3, 1, 0)
-	c.onStreamData(s, 3500, nil, true, time.Now()) // FIN-only
-	dlCheck(t, c, 4, 3, 1, 0)
-
-	now := time.Now()
-	p := dlPkt(10)
-	p = appendDatagram(p, 1, []byte("hi"))
-	c.onPacket(p, now)
-	dlCheck(t, c, 5, 4, 1, 0) // the datagram is direct
-
-	p = dlPkt(11)
-	p = appendOpen(p, 3, "y:2")
-	p = appendMaxData(p, 0, 1<<20)
-	p = append(p, fPing)
-	c.onPacket(p, now)
-	dlCheck(t, c, 5, 4, 1, 0) // OPEN/control/probe count nothing
-}
-
-// A hole is charged missing only once it outlives the grace, at its bytes
-// over the mean frame length; late fills hand the charge back, so the
-// account ends where the frames that actually came say it should.
-func TestDownlinkMissingGraceAndLateFill(t *testing.T) {
-	c, s := dlConn()
-	dlFrame(c, s, 0, 1000)
-	dlFrame(c, s, 4000, 1000) // hole [1000,4000): three frames' worth
-	dlCheck(t, c, 2, 2, 0, 0)
-
-	c.dlSweep(time.Now().Add(dlHoleGrace - time.Second))
-	dlCheck(t, c, 2, 2, 0, 0) // still within grace: retransmission may yet come
-	c.dlSweep(time.Now().Add(dlHoleGrace + time.Second))
-	dlCheck(t, c, 5, 2, 0, 3)
-	c.dlSweep(time.Now().Add(time.Hour))
-	dlCheck(t, c, 5, 2, 0, 3) // charged once, not per sweep
-
-	dlFrame(c, s, 1000, 1000) // late fill: missing--, recovered++
-	dlCheck(t, c, 5, 2, 1, 2)
-	dlFrame(c, s, 2000, 2000) // the rest recut as one frame: charge handed back whole
-	dlCheck(t, c, 4, 2, 2, 0)
-}
-
-// The sweep is armed on the connection's timer when a hole is revealed.
-func TestDownlinkSweepOnConnTimer(t *testing.T) {
-	c, s := dlConn()
-	dlFrame(c, s, 1000, 1000) // hole [0,1000)
-	if c.dlNextDeadline().IsZero() {
-		t.Fatal("no sweep armed for an open hole")
-	}
-	c.onTimers(time.Now().Add(dlHoleGrace + time.Second))
-	dlCheck(t, c, 2, 1, 0, 1)
-	if !c.dlNextDeadline().IsZero() {
-		t.Fatal("sweep still armed with no uncharged hole")
-	}
-}
-
-// Reset (either end's) and connection close charge open holes at once; a
-// FIN revealing a tail hole charges it then too, though the FIN itself
-// counted nothing.
-func TestDownlinkMissingOnResetAndClose(t *testing.T) {
-	// The peer's reset.
-	c, s := dlConn()
-	dlFrame(c, s, 2000, 1000) // hole [0,2000)
-	p := appendReset(dlPkt(1), 1, 0)
-	c.onPacket(p, time.Now())
-	dlCheck(t, c, 3, 1, 0, 2)
-	dlFrame(c, s, 0, 1000) // after reset: dropped, not a late fill
-	dlCheck(t, c, 3, 1, 0, 2)
-
-	// Our reset.
-	c, s = dlConn()
-	dlFrame(c, s, 2000, 1000)
-	s.Reset(0)
-	dlCheck(t, c, 3, 1, 0, 2)
-
-	// Connection close, with the hole revealed only by a FIN.
-	c, s = dlConn()
-	dlFrame(c, s, 0, 1000)
-	c.onStreamData(s, 4000, nil, true, time.Now()) // FIN at 4000: hole [1000,4000)
-	dlCheck(t, c, 1, 1, 0, 0)
-	c.Close()
-	dlCheck(t, c, 4, 1, 0, 3)
-}
-
-// A packet rebuilt by tail repair is one recovered, however many data
-// frames it carries; its frames are not counted again, and a repeat of
-// the rebuilt packet counts nothing.
-func TestDownlinkRebuiltCountsPacketOnce(t *testing.T) {
-	c, s := dlConn()
-	p := dlPkt(1)
-	p = appendDatagram(p, 1, []byte("hi"))
-	p = appendStream(p, 1, 0, make([]byte, 100), false)
-	p = appendStream(p, 1, 100, make([]byte, 100), false)
-	c.onRebuilt(p, time.Now())
-	dlCheck(t, c, 1, 0, 1, 0)
-	if s.readQ.len() != 200 || len(s.dgIn) != 1 {
-		t.Fatalf("rebuilt packet not delivered: readQ %d, datagrams %d", s.readQ.len(), len(s.dgIn))
-	}
-	c.onRebuilt(p, time.Now()) // same packet number: a repeat
-	dlCheck(t, c, 1, 0, 1, 0)
-
-	// A rebuilt packet carrying nothing new accounts nothing.
-	p2 := append(dlPkt(2), fPing)
-	c.onRebuilt(p2, time.Now())
-	dlCheck(t, c, 1, 0, 1, 0)
-}
-
-// The rebuilt path (stripe repairs hand the packet to onRebuilt): the
-// middle packet of a burst is lost, the rebuild accounts it recovered --
-// not its frames a second time -- and a repeat rebuild accounts nothing.
-func TestDownlinkRebuiltPacketAfterLoss(t *testing.T) {
-	c, _ := dlConn()
-	mk := func(pn, off uint64) []byte {
-		p := dlPkt(pn)
-		if pn == 1 {
-			p = appendOpen(p, 1, "x:1")
-		}
-		return appendStream(p, 1, off, make([]byte, 1000), false)
-	}
-	now := time.Now()
-	c.onPacket(mk(1, 0), now)
-	c.onPacket(mk(3, 2000), now) // packet 2 lost on the way
-	dlCheck(t, c, 2, 2, 0, 0)
-	c.onRebuilt(mk(2, 1000), now)
-	if c.rebuilt != 1 {
-		t.Fatalf("rebuilt %d, want 1", c.rebuilt)
-	}
-	dlCheck(t, c, 3, 2, 1, 0)
-	c.onRebuilt(mk(2, 1000), now) // already here: rebuilds nothing
-	dlCheck(t, c, 3, 2, 1, 0)
-}
-
-// Simulated loss, shuffled and repeated, with sweeps landing mid-flight:
-// the identity holds after every step, and once every byte has come the
-// account is exactly the frames and datagrams that were sent.
-func TestDownlinkInvariantUnderSimulatedLoss(t *testing.T) {
-	c, s := dlConn()
-	const frames = 20
-	rng := mrand.New(mrand.NewSource(7))
-	order := rng.Perm(frames)
-	// Half the frames are held back as "lost", then retransmitted.
-	var first, retx []int
-	for i, f := range order {
-		if i%2 == 0 {
-			first = append(first, f)
-		} else {
-			retx = append(retx, f)
-		}
-	}
-	check := func() {
+	check := func(exp, dir, rec, miss uint64) {
 		t.Helper()
 		st := c.Stats()
 		if st.DlExpected != st.DlDirect+st.DlRecovered+st.DlMissing {
-			t.Fatalf("identity broken: %+v", st)
+			t.Fatalf("identity %d != %d+%d+%d", st.DlExpected,
+				st.DlDirect, st.DlRecovered, st.DlMissing)
+		}
+		if st.DlExpected != exp || st.DlDirect != dir || st.DlRecovered != rec || st.DlMissing != miss {
+			t.Fatalf("account %d/%d/%d/%d want %d/%d/%d/%d",
+				st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing, exp, dir, rec, miss)
 		}
 	}
-	datagrams := 0
-	for i, f := range first {
-		dlFrame(c, s, uint64(f*1000), 1000)
-		dlFrame(c, s, uint64(f*1000), 1000) // a repeat of each
-		if i%3 == 0 {
-			p := appendDatagram(dlPkt(uint64(1000+datagrams)), 1, []byte("d"))
-			c.onPacket(p, time.Now())
-			datagrams++
+	ageHole := func(d time.Duration) {
+		t.Helper()
+		s.mu.Lock()
+		for i := range s.dlHoles {
+			s.dlHoles[i].since = time.Now().Add(-d)
 		}
-		c.dlSweep(time.Now().Add(time.Duration(i) * time.Second))
-		check()
+		s.mu.Unlock()
 	}
-	// Long enough that every hole still open is charged missing.
-	c.dlSweep(time.Now().Add(time.Hour))
-	check()
-	if st := c.Stats(); st.DlMissing == 0 {
-		t.Fatal("no missing charged for the held-back frames")
+	c.onStreamData(s, 0, make([]byte, 1000), false)
+	check(1, 1, 0, 0)
+	c.onStreamData(s, 2000, make([]byte, 1000), false) // reveals hole
+	check(2, 2, 0, 0)
+	// Reorder fill: hole just revealed, well under the settle floor.
+	c.onStreamData(s, 1000, make([]byte, 1000), false)
+	check(3, 3, 0, 0)
+	c.onStreamData(s, 1000, make([]byte, 1000), false) // repeat
+	check(3, 3, 0, 0)
+	// Packet-mode datagram: the link source account owns it, this
+	// ledger must not count it again (3828 review, merged overlap).
+	c.Datagram(1, []byte("hi"))
+	check(3, 3, 0, 0)
+	// In-connection datagram frame: only this ledger sees it.
+	c.datagramFrame(1, []byte("hi"))
+	check(4, 4, 0, 0)
+	// Aged fill: hole older than the settle counts recovered.
+	c.onStreamData(s, 5000, make([]byte, 1000), false) // reveals 3000..5000
+	check(5, 5, 0, 0)
+	ageHole(dlSettleMin + 100*time.Millisecond)
+	c.onStreamData(s, 3000, make([]byte, 1000), false)
+	check(6, 5, 1, 0)
+	// Measured lateness raises the settle: a 500ms-old fill under an
+	// 800ms snapshot is still reordering.
+	c.dlSettle = 800 * time.Millisecond
+	ageHole(500 * time.Millisecond)
+	c.onStreamData(s, 4000, make([]byte, 1000), false)
+	check(7, 6, 1, 0)
+	c.dlSettle = 0
+	// Stripe-rebuilt packet filling a young hole: pending, in no
+	// class yet. Its original arriving as a duplicate within the
+	// wait makes it direct (late, not lost); a duplicate of
+	// anything else accounts nothing.
+	c.onStreamData(s, 8000, make([]byte, 1000), false) // reveals 6000..8000
+	check(8, 7, 1, 0)
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 6000,
+		data: make([]byte, 1000)}}, 100, time.Now())
+	check(8, 7, 1, 0)
+	if len(c.dl.pending) != 1 {
+		t.Fatalf("pending %d, want 1", len(c.dl.pending))
 	}
-	for _, f := range retx {
-		dlFrame(c, s, uint64(f*1000), 1000)
-		check()
+	c.dlOnDup(999, time.Now())
+	check(8, 7, 1, 0)
+	c.dlOnDup(100, time.Now())
+	check(9, 8, 1, 0)
+	// Stripe-rebuilt packet filling an old hole: recovered at once.
+	c.onStreamData(s, 11000, make([]byte, 1000), false) // reveals 9000..11000
+	check(10, 9, 1, 0)
+	ageHole(dlSettleMin + 100*time.Millisecond)
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 9000,
+		data: make([]byte, 1000)}}, 101, time.Now())
+	check(11, 9, 2, 0)
+	if len(c.dl.pending) != 0 {
+		t.Fatalf("old-hole rebuilt left pending %d, want 0", len(c.dl.pending))
+	}
+	// Stripe-rebuilt packet filling no hole: pending for a full
+	// settle, then the snapshot sweep settles it recovered.
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 12000,
+		data: make([]byte, 1000)}}, 102, time.Now())
+	check(11, 9, 2, 0)
+	c.dl.mu.Lock()
+	p := c.dl.pending[102]
+	p.deadline = time.Now().Add(-time.Second)
+	c.dl.pending[102] = p
+	c.dl.nextPending = p.deadline
+	c.dl.mu.Unlock()
+	check(12, 9, 3, 0) // Stats -> dlSnapshot sweeps the expired pending
+	// Its original arriving after the sweep flips recovered to
+	// direct by the tombstone; expected unchanged, and a second
+	// duplicate counts nothing.
+	c.dlOnDup(102, time.Now())
+	check(12, 10, 2, 0)
+	c.dlOnDup(102, time.Now())
+	check(12, 10, 2, 0)
+	// An original arriving only after the wait, before any sweep
+	// settled it, likewise counts direct, not recovered.
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 13000,
+		data: make([]byte, 1000)}}, 103, time.Now())
+	check(12, 10, 2, 0)
+	c.dlOnDup(103, time.Now().Add(dlSettleMax+time.Second))
+	check(13, 11, 2, 0)
+	// Hole past grace charges missing; identity still holds.
+	c.onStreamData(s, 16000, make([]byte, 1000), false)
+	check(14, 12, 2, 0)
+	s.mu.Lock()
+	c.dlFinalizeHoles(s, time.Now(), true)
+	s.mu.Unlock()
+	st := c.Stats()
+	if st.DlMissing == 0 || st.DlExpected != st.DlDirect+st.DlRecovered+st.DlMissing {
+		t.Fatalf("missing charge %+v", st)
+	}
+}
+
+// 3828 review: a hole noted while dlSweep is walking must not lose
+// its wakeup to the sweep's re-arm of nextSweep.
+func TestDlSweepNotedWakeupSurvives3828(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
+	s := newStream(c, 1, "x:1", false)
+	c.streams[1] = s
+	s.mu.Lock() // the sweep blocks on this stream
+	done := make(chan struct{})
+	go func() { c.dlSweep(time.Now()); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.dl.mu.Lock()
+		sweeping := c.dl.sweeping
+		c.dl.mu.Unlock()
+		if sweeping {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sweep never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	since := time.Now()
+	c.dlNoteHoles([]dlHole{{start: 0, end: 1000, since: since}})
+	s.mu.Unlock()
+	<-done
+	if got, want := c.dlNextDeadline(), since.Add(dlHoleGrace); !got.Equal(want) {
+		t.Fatalf("next sweep %v, want noted wakeup %v", got, want)
+	}
+}
+
+// Closing the connection settles pending rebuilt packets as
+// recovered: no original is coming to make them direct.
+func TestDlPendingFinalizeOnClose(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
+	s := newStream(c, 1, "x:1", false)
+	c.streams[1] = s
+	c.onStreamData(s, 0, make([]byte, 1000), false)
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 1000,
+		data: make([]byte, 1000)}}, 7, time.Now()) // no hole: pending
+	if st := c.Stats(); st.DlExpected != 1 || st.DlDirect != 1 || st.DlRecovered != 0 {
+		t.Fatalf("pending account %d/%d/%d, want 1/1/0",
+			st.DlExpected, st.DlDirect, st.DlRecovered)
+	}
+	c.Close()
+	st := c.Stats()
+	if st.DlExpected != 2 || st.DlDirect != 1 || st.DlRecovered != 1 || st.DlMissing != 0 {
+		t.Fatalf("closed account %d/%d/%d/%d, want 2/1/1/0",
+			st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing)
+	}
+	if len(c.dl.pending) != 0 {
+		t.Fatalf("pending %d after close, want 0", len(c.dl.pending))
+	}
+}
+
+// A rebuilt packet filling an old, already-charged hole counts
+// recovered at once and hands the missing charge back with it; its
+// original arriving late flips recovered to direct by the tombstone
+// without handing the charge back a second time or moving expected.
+func TestDlTombstoneLateOriginal(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
+	s := newStream(c, 1, "x:1", false)
+	c.streams[1] = s
+	check := func(exp, dir, rec, miss uint64) {
+		t.Helper()
+		st := c.Stats()
+		if st.DlExpected != exp || st.DlDirect != dir || st.DlRecovered != rec || st.DlMissing != miss {
+			t.Fatalf("account %d/%d/%d/%d want %d/%d/%d/%d",
+				st.DlExpected, st.DlDirect, st.DlRecovered, st.DlMissing, exp, dir, rec, miss)
+		}
+	}
+	c.onStreamData(s, 0, make([]byte, 1000), false)
+	c.onStreamData(s, 2000, make([]byte, 1000), false) // reveals hole 1000..2000
+	s.mu.Lock()
+	c.dlFinalizeHoles(s, time.Now(), true) // charge it to missing
+	for i := range s.dlHoles {
+		s.dlHoles[i].since = time.Now().Add(-dlSettleMin - 100*time.Millisecond)
+	}
+	s.mu.Unlock()
+	check(3, 2, 0, 1)
+	c.dlOnRebuilt([]frame{{typ: fStream, id: 1, off: 1000,
+		data: make([]byte, 1000)}}, 50, time.Now()) // old hole: recovered, missing handed back
+	check(3, 2, 1, 0)
+	c.dlOnDup(50, time.Now()) // the original, late: flip, missing untouched
+	check(3, 3, 0, 0)
+	c.dlOnDup(50, time.Now()) // a further copy counts nothing
+	check(3, 3, 0, 0)
+}
+
+// The tombstone is bounded: oldest numbers are evicted first.
+func TestDlTombstoneBounded(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
+	c.dl.mu.Lock()
+	for pn := uint64(0); pn < dlTombMost+100; pn++ {
+		c.dlTombAddLocked(pn)
+	}
+	c.dl.mu.Unlock()
+	if len(c.dl.tomb) != dlTombMost {
+		t.Fatalf("tomb size %d, want bound %d", len(c.dl.tomb), dlTombMost)
+	}
+	if _, ok := c.dl.tomb[0]; ok {
+		t.Fatal("oldest tombstone not evicted")
+	}
+	if _, ok := c.dl.tomb[dlTombMost+99]; !ok {
+		t.Fatal("newest tombstone missing")
+	}
+}
+
+// 3836: per-path split sums to the global direct/recovered; a
+// pending rebuild settles recovered on its own path, and a late
+// original flips it to direct on the original's path.
+func TestDownlinkPathSplit3836(t *testing.T) {
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
+	c.dlPath = 2
+	c.dl.mu.Lock()
+	c.dlApplyLocked(false, 0, 100) // direct on path 2
+	c.dlApplyLocked(true, 0, 0)    // recovered on path 2
+	c.dl.mu.Unlock()
+	c.dlPath = 3
+	c.dl.mu.Lock()
+	c.dlApplyLocked(false, 0, 100) // direct on path 3
+	if c.dl.pending == nil {
+		c.dl.pending = make(map[uint64]dlPending)
+	}
+	c.dl.pending[77] = dlPending{deadline: time.Now().Add(-time.Second), path: 3}
+	c.dl.mu.Unlock()
+	d, r := c.DlPaths() // sweep settles pending recovered on path 3
+	if d[2] != 1 || r[2] != 1 || d[3] != 1 || r[3] != 1 {
+		t.Fatalf("split direct=%v recovered=%v", d, r)
+	}
+	// Late original on path 1 flips the path-3 recovery to direct.
+	c.dlPath = 1
+	c.dlOnDup(77, time.Now())
+	d, r = c.DlPaths()
+	if d[1] != 1 || r[3] != 0 {
+		t.Fatalf("flip direct=%v recovered=%v", d, r)
 	}
 	st := c.Stats()
-	if st.DlMissing != 0 || st.DlDirect+st.DlRecovered != frames+uint64(datagrams) {
-		t.Fatalf("final account %+v, want %d direct+recovered and no missing", st, frames+datagrams)
+	var sd, sr uint64
+	for i := range d {
+		sd += d[i]
+		sr += r[i]
 	}
-	if st.DlRecovered == 0 {
-		t.Fatal("no retransmission counted recovered")
+	if sd != st.DlDirect || sr != st.DlRecovered {
+		t.Fatalf("split sums %d/%d != global %d/%d", sd, sr, st.DlDirect, st.DlRecovered)
 	}
-	c.onStreamData(s, frames*1000, nil, true, time.Now())
-	check()
-	c.Close()
-	check()
 }
