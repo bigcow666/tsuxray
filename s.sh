@@ -37,6 +37,8 @@ CC=0
 IDLE=""
 FAKETCP=0
 CLIENT2CLIENT=0
+FIREWALL=1
+HELLO=1
 RELAY_MODE=none
 RELAY_NEXT=""
 RELAY_PASSWORD=""
@@ -52,6 +54,7 @@ RELAY_LEGACY_FORWARD=0
 MIDDLE_PROFILE=313.05
 RELAY_FEC=""
 RELAY_CC=""
+RELAY_FIREWALL=""
 RELAY_MIGRATED=0
 CONF_CORRUPT=0
 RELAY_CONF_CORRUPT=0
@@ -63,7 +66,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=313.05
-SCRIPT_VERSION=9.7.34
+SCRIPT_VERSION=9.7.35
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -180,6 +183,10 @@ middle_profile_detected() {
 }
 relay_fec_eff() { case "${RELAY_FEC:-}" in 0|1) echo "$RELAY_FEC";; *) echo "${FEC:-1}";; esac; }
 relay_cc_eff() { case "${RELAY_CC:-}" in 0|1) echo "$RELAY_CC";; *) echo "${CC:-0}";; esac; }
+# firewall 官方默认开 (true): 开不传参, 关才传 -firewall=false, 且只给 313.05 二进制传
+# (旧档二进制不认这个新参数, 传了会起不来; 关的设置保留, 切回 313.05 自动生效)。
+# 中转默认跟随服务端 FIREWALL, 菜单13选9可单独改 (同中转 FEC/CC 口径)。
+relay_firewall_eff() { case "${RELAY_FIREWALL:-}" in 0|1) echo "$RELAY_FIREWALL";; *) case "${FIREWALL:-1}" in 0) echo 0;; *) echo 1;; esac;; esac; }
 # 把一个键写回 relay-config (保留其余行/未知字段), 文件不存在则只建这一行
 update_relay_conf_key() { # key value
     mkdir -p "$CONF_DIR" || return 1
@@ -191,7 +198,7 @@ update_relay_conf_key() { # key value
 }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=313.05; RELAY_FEC=""; RELAY_CC=""; RELAY_MIGRATED=0; PROFILE=313.05
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; FIREWALL=1; HELLO=1; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=313.05; RELAY_FEC=""; RELAY_CC=""; RELAY_FIREWALL=""; RELAY_MIGRATED=0; PROFILE=313.05
     CONF_CORRUPT=0; RELAY_CONF_CORRUPT=0; PORT_RAW=""; PORT_INVALID=0; PORTS_RAW=""; PORTS_INVALID=0
     local conf_ok=0
     if [ -f "$CONF" ]; then
@@ -260,6 +267,12 @@ load_conf() {
     case "${MIDDLE_PROFILE:-}" in 301.01|312.25|313.05) ;; *) MIDDLE_PROFILE=313.05;; esac
     case "${RELAY_FEC:-}" in ''|0|1) ;; *) RELAY_FEC="";; esac
     case "${RELAY_CC:-}" in ''|0|1) ;; *) RELAY_CC="";; esac
+    # 存量迁移: 旧配置没有 FIREWALL/HELLO/RELAY_FIREWALL 时按默认
+    # (firewall 官方默认开; hello 默认开但只在 313.05 链接里写, 旧档不写;
+    #  中转 firewall 空=跟随服务端)。手改成无效值也归一回默认, 不带进单元。
+    case "${FIREWALL:-}" in 0|1) ;; *) FIREWALL=1;; esac
+    case "${HELLO:-}" in 0|1) ;; *) HELLO=1;; esac
+    case "${RELAY_FIREWALL:-}" in ''|0|1) ;; *) RELAY_FIREWALL="";; esac
     case "${RELAY_MIGRATED:-}" in 1) RELAY_MIGRATED=1;; *) RELAY_MIGRATED=0;; esac
     if [ "$CONF_CORRUPT" != "1" ] && [ "$RELAY_CONF_CORRUPT" != "1" ]; then
         relay_migrate_legacy
@@ -281,9 +294,9 @@ save_server_conf() {
     [ "$PORTS_INVALID" = "1" ] && [ "$PORTS" = "1" ] && wports="$PORTS_RAW"
     mkdir -p "$CONF_DIR" || return 1
     {
-        printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nPROFILE=%s\nLAST_PORTS=%s\n' "$wport" "$PASSWORD" "$STREAMS" "$wports" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$PROFILE" "$LAST_PORTS"
+        printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nFIREWALL=%s\nHELLO=%s\nPROFILE=%s\nLAST_PORTS=%s\n' "$wport" "$PASSWORD" "$STREAMS" "$wports" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO" "$PROFILE" "$LAST_PORTS"
         [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED"
-        unknown_conf_lines "$CONF" 'PORT|PASSWORD|STREAMS|PORTS|MAXRATE|LOOK|LOOKSITE|HOP|TAILREPAIR|FEC|OBFS|CC|IDLE|FAKETCP|CLIENT2CLIENT|PROFILE|LAST_PORTS|MIGRATED|RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_MIGRATED'
+        unknown_conf_lines "$CONF" 'PORT|PASSWORD|STREAMS|PORTS|MAXRATE|LOOK|LOOKSITE|HOP|TAILREPAIR|FEC|OBFS|CC|IDLE|FAKETCP|CLIENT2CLIENT|FIREWALL|HELLO|PROFILE|LAST_PORTS|MIGRATED|RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_FIREWALL|RELAY_MIGRATED'
     } | atomic_write "$CONF" 600 || { die "主配置保存失败"; return 1; }
     case "$PROFILE" in
         301.01) cp "$CONF" "$CONF_301" && chmod 600 "$CONF_301";;
@@ -306,8 +319,8 @@ save_relay_conf() {
     case "$RELAY_MODE" in middle) ;; *) RELAY_MODE=none;; esac
     mkdir -p "$CONF_DIR" || return 1
     {
-        printf 'RELAY_MODE=%q\nRELAY_NEXT=%q\nRELAY_PASSWORD=%q\nRELAY_CARRY_PORT=%q\nRELAY_PORT=%q\nRELAY_COUNT=%q\nRELAY_DISG=%q\nRELAY_TRANSPORT=%q\nRELAY_UP_TRANSPORT=%q\nCARRY_ON=%s\nRELAY_DROPPED=%s\nRELAY_LEGACY_FORWARD=%s\nMIDDLE_PROFILE=%s\nRELAY_FEC=%q\nRELAY_CC=%q\nRELAY_MIGRATED=%s\n' "$RELAY_MODE" "$RELAY_NEXT" "$RELAY_PASSWORD" "$RELAY_CARRY_PORT" "$RELAY_PORT" "$RELAY_COUNT" "$RELAY_DISG" "$RELAY_TRANSPORT" "${RELAY_UP_TRANSPORT:-follow}" "$CARRY_ON" "${RELAY_DROPPED:-0}" "${RELAY_LEGACY_FORWARD:-0}" "$(middle_profile_eff)" "${RELAY_FEC:-}" "${RELAY_CC:-}" "${RELAY_MIGRATED:-0}"
-        unknown_conf_lines "$RELAY_CONF" 'RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_MIGRATED'
+        printf 'RELAY_MODE=%q\nRELAY_NEXT=%q\nRELAY_PASSWORD=%q\nRELAY_CARRY_PORT=%q\nRELAY_PORT=%q\nRELAY_COUNT=%q\nRELAY_DISG=%q\nRELAY_TRANSPORT=%q\nRELAY_UP_TRANSPORT=%q\nCARRY_ON=%s\nRELAY_DROPPED=%s\nRELAY_LEGACY_FORWARD=%s\nMIDDLE_PROFILE=%s\nRELAY_FEC=%q\nRELAY_CC=%q\nRELAY_FIREWALL=%q\nRELAY_MIGRATED=%s\n' "$RELAY_MODE" "$RELAY_NEXT" "$RELAY_PASSWORD" "$RELAY_CARRY_PORT" "$RELAY_PORT" "$RELAY_COUNT" "$RELAY_DISG" "$RELAY_TRANSPORT" "${RELAY_UP_TRANSPORT:-follow}" "$CARRY_ON" "${RELAY_DROPPED:-0}" "${RELAY_LEGACY_FORWARD:-0}" "$(middle_profile_eff)" "${RELAY_FEC:-}" "${RELAY_CC:-}" "${RELAY_FIREWALL:-}" "${RELAY_MIGRATED:-0}"
+        unknown_conf_lines "$RELAY_CONF" 'FIREWALL|HELLO|RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_FIREWALL|RELAY_MIGRATED'
     } | atomic_write "$RELAY_CONF" 600 || { die "中转配置保存失败"; return 1; }
     return 0
 }
@@ -354,8 +367,12 @@ tx_rollback() {
         if [ -f "$TX_DIR/$dst.absent" ]; then rm -f "$src"
         elif [ -f "$TX_DIR/$dst" ]; then
             mkdir -p "$(dirname "$src")" 2>/dev/null
-            cp "$TX_DIR/$dst" "$src" 2>/dev/null
-            case "$dst" in bin-*) chmod 755 "$src";; unit-*-initd) chmod 700 "$src";; *) chmod 600 "$src";; esac
+            case "$dst" in
+                # 二进制原子换名恢复: 不截断正在运行的进程文件 (热升级同理)
+                bin-*) cp "$TX_DIR/$dst" "$src.tmp.$$" 2>/dev/null && mv -f "$src.tmp.$$" "$src" && chmod 755 "$src";;
+                unit-*-initd) cp "$TX_DIR/$dst" "$src" 2>/dev/null; chmod 700 "$src";;
+                *) cp "$TX_DIR/$dst" "$src" 2>/dev/null; chmod 600 "$src";;
+            esac
         fi
     done
     is_systemd && systemctl daemon-reload >/dev/null 2>&1
@@ -533,6 +550,9 @@ show_link() {
             add_q "obfs=tls"
         fi
     fi
+    # hello=browser 是官方新标识: 告诉客户端服务端较新。只在服务端档
+    # 313.05 且开关开时写; 旧档 (312.25/301.01) 链接绝不写, 不能冒充新服务端。
+    if [ "$PROFILE" = "313.05" ] && [ "$HELLO" = "1" ]; then add_q "hello=browser"; fi
     add_q "fec=$FEC"
     add_q "cc=$CC"
     add_q "streams=$STREAMS"
@@ -628,9 +648,14 @@ download_bin() { # download_bin [middle] [档位]  middle=只装中转程序; �
         [ -n "$src" ] && [ -s "$src" ] || { die "包里没有$name, 没安装"; return 1; }
         mkdir -p "$(dirname "$dst")" || { die "$name 目标目录建失败, 没安装"; return 1; }
         if [ -f "$dst" ]; then bak="$tmp/bak-$(basename "$dst")"; cp "$dst" "$bak" || { die "$name 旧版备份失败, 没安装"; return 1; }; fi
-        if ! install -m 755 "$src" "$dst" || [ ! -x "$dst" ] || [ ! -s "$dst" ]; then
+        # 原子换名装新二进制: 先装到同目录临时名再 mv 覆盖, 不截断正在运行的
+        # 旧二进制文件 (直接覆盖运行中文件可能 ETXTBSY/截断); 313.05 热升级
+        # 靠这个换名 + SIGHUP 让旧进程 exec 新文件, 已有连接不断。
+        local tmpdst="$dst.tmp.$$"
+        if ! install -m 755 "$src" "$tmpdst" || ! mv -f "$tmpdst" "$dst" || [ ! -x "$dst" ] || [ ! -s "$dst" ]; then
+            rm -f "$tmpdst"
             die "$name 安装失败 (install 报错或装完不可执行), 没装成"
-            if [ -n "$bak" ] && [ -f "$bak" ]; then cp "$bak" "$dst" && chmod 755 "$dst" && echo "已恢复旧$name"; else rm -f "$dst"; fi
+            if [ -n "$bak" ] && [ -f "$bak" ]; then install -m 755 "$bak" "$tmpdst" && mv -f "$tmpdst" "$dst" && echo "已恢复旧$name"; else rm -f "$dst"; fi
             return 1
         fi
         return 0
@@ -711,7 +736,7 @@ write_service() { # write_service [strict]
         die "look 站点须 host:port 且端口 1-65535 ($LOOKSITE), 没写单元"; return 1
     fi
     local v
-    for v in "$FEC" "$OBFS" "$CC" "$STREAMS" "$TAILREPAIR" "$CLIENT2CLIENT"; do
+    for v in "$FEC" "$OBFS" "$CC" "$STREAMS" "$TAILREPAIR" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO"; do
         case "$v" in 0|1) ;; *) die "开关值无效 ($v), 没写单元"; return 1;; esac
     done
     # 只查服务端 vs 链入口 (中转监听传 - 跳过, 中转坏不连坐服务端)
@@ -747,6 +772,9 @@ write_service() { # write_service [strict]
     [ "$TAILREPAIR" = "0" ] && args="$args -tail-repair=false"
     [ -n "$MAXRATE" ] && args="$args -max-rate $MAXRATE"
     [ "$CLIENT2CLIENT" = "1" ] && args="$args -client-to-client"
+    # firewall 官方默认开: 开不传参; 关只给 313.05 传 -firewall=false
+    # (旧档二进制不认新参数, 不传; 设置保留, 切回 313.05 自动生效)
+    if [ "$FIREWALL" = "0" ] && [ "$PROFILE" = "313.05" ]; then args="$args -firewall=false"; fi
     local carry_esc=""
     if relay_has_exit && [ "$CARRY_OMITTED" != "1" ]; then
         if [ -z "$RELAY_CARRY_PORT" ] || [ -z "$RELAY_PASSWORD" ] || [ "$RELAY_PASSWORD" = "$PASSWORD" ]; then
@@ -780,6 +808,9 @@ write_service() { # write_service [strict]
             [ -n "$carry_esc" ] && echo "Environment=\"TSUBASA_CARRY_PASSWORD=$carry_esc\""
             [ -n "$memlimit" ] && echo "Environment=GOMEMLIMIT=90MiB" && echo "Environment=GOGC=50"
             echo "ExecStart=$BIN $args"
+            # 热升级: 313.05 服务端收 SIGHUP 不断连换新二进制 (官方 tsubasa-tun);
+            # 只给 313.05 单元写, 旧档进程收 HUP 会被默认动作杀掉, 绝不写。
+            [ "$PROFILE" = "313.05" ] && echo "ExecReload=/bin/kill -HUP \$MAINPID"
             echo "Restart=always"
             echo "[Install]"
             echo "WantedBy=multi-user.target"
@@ -910,6 +941,61 @@ svc_restart_wait() {
     svc_log_tail tsubasa
     return 1
 }
+# 单元运行签名: ExecStart+Environment 两类行。热升级只换二进制不换参数,
+# 签名变了 (改端口/密码/开关等) 必须重启才生效, reload 换了也还是旧参数。
+unit_run_signature() { [ -f "$1" ] && grep -E '^(ExecStart|Environment)=' "$1" 2>/dev/null; }
+# reload 判活: 服务 active + 有 PID + 同一 PID 连查两次稳定 + exe 不是已删除的
+# 旧文件 (二进制原子换名后旧进程 exe 带 (deleted), exec 新文件后恢复正常路径;
+# 一直 deleted 说明没换成新二进制)。PID 变了也算活 (真死了靠 Restart 拉起的新
+# 进程同样是新二进制在跑, 再重启只会多断一次), 但不冒充不断连。
+svc_reload_wait() { # svc_reload_wait 旧PID
+    local i pid prev="" exe
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if svc_running; then
+            pid=$(tun_pid)
+            if [ -n "$pid" ]; then
+                exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+                if [ "$exe" != "$BIN (deleted)" ]; then
+                    [ "$pid" = "$prev" ] && return 0
+                    prev="$pid"
+                else
+                    prev=""
+                fi
+            else
+                prev=""
+            fi
+        else
+            prev=""
+        fi
+        [ "$i" -lt 10 ] && sleep 1
+    done
+    return 1
+}
+# 更新后让新二进制生效: 更新前已是 313.05、参数签名未变、systemd 且在跑时
+# 优先 reload 热升级 (不断连), 判活失败回退 restart; 其余情况直接 restart。
+# 中转程序 SIGHUP 支持未证实, 不走这里 (中转仍重启, 见 restart_relay_if_on)。
+svc_reload_or_restart() { # svc_reload_or_restart 更新前档位 更新前单元签名 更新前二进制版本
+    local was_profile="$1" old_sig="$2" was_version="${3:-}" old_pid new_sig was313=0
+    old_pid=$(tun_pid)
+    new_sig=$(unit_run_signature "$SYSTEMD_DIR/tsubasa.service")
+    # 正在跑的进程必须是 313.05 本人才收 HUP: 配置档写 313 但二进制还是旧版的
+    # 半坏状态下 HUP 会杀旧进程, 这种情况直接重启换新二进制。
+    if [ "$was_profile" = "313.05" ]; then case "$was_version" in *313.05*) was313=1;; esac; fi
+    if [ "$was313" = "1" ] && [ "$PROFILE" = "313.05" ] && is_systemd \
+        && [ -n "$old_pid" ] && svc_running \
+        && grep -qs '^ExecReload=' "$SYSTEMD_DIR/tsubasa.service" \
+        && [ -n "$old_sig" ] && [ "$old_sig" = "$new_sig" ]; then
+        echo "更新前已是 313.05 且启动参数未变: 热升级 reload (SIGHUP 不断连换新二进制)..."
+        if systemctl reload tsubasa && svc_reload_wait "$old_pid"; then
+            echo "热升级完成, 服务运行中 (没重启)"
+            return 0
+        fi
+        echo "热升级 reload 没判活, 回退重启 (会断一下, 客户端自动重连)..."
+    elif [ "$was313" = "1" ] && [ "$PROFILE" = "313.05" ] && is_systemd && svc_running; then
+        echo "启动参数已变或旧单元没 ExecReload, 热升级不适用, 改重启生效 (会断一下)..."
+    fi
+    svc_restart_wait
+}
 middle_pid() {
     if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa-middle.service" ]; then
         local mp; mp=$(systemctl show -p MainPID --value tsubasa-middle 2>/dev/null)
@@ -969,7 +1055,7 @@ choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
             *) echo "无效选择: 填 1 / 2 / 3 / 0, 输错不会默认选"; continue;;
         esac
         if [ "${1:-}" = "fresh" ]; then
-            LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1
+            LOOK=quic; LOOKSITE=${LOOKSITE:-www.bing.com:443}; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1; FIREWALL=1; HELLO=1
         fi
         echo "已选 配置 $PROFILE"
         return 0
@@ -1048,6 +1134,9 @@ restart_relay_if_on() {
 
 do_update_latest() {
     load_conf
+    # 热升级判定材料: 更新前档位 + 更新前单元签名 (下载/写单元前先记下)
+    local was_profile="$PROFILE" old_unit_sig="" was_version=""
+    old_unit_sig=$(unit_run_signature "$SYSTEMD_DIR/tsubasa.service"); was_version=$(bin_version)
     if relay_only; then
         echo "本机只装了中转, 没装服务端: 一键更新只更新中转程序 ($(middle_profile_eff)), 重写中转单元并重启, 不装不启服务端"
         tx_begin || { die "事务快照失败, 没更新"; return; }
@@ -1103,7 +1192,7 @@ do_update_latest() {
     download_bin || { tx_rollback; return; }
     load_conf; PROFILE=313.05; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     write_service || { tx_rollback; return; }
-    if ! svc_restart_wait; then die "服务端重启失败"; tx_rollback; return; fi
+    if ! svc_reload_or_restart "$was_profile" "$old_unit_sig" "$was_version"; then die "服务端重启失败"; tx_rollback; return; fi
     local relay_rc=0
     restart_relay_if_on || relay_rc=1
     tx_clear
@@ -1118,6 +1207,9 @@ do_update_latest() {
 do_install_server() {
     load_conf
     local fresh=0 migrating=0 repairing=0
+    # 热升级判定材料: 更新前档位 + 更新前单元签名 (同档修复更新才可能 reload)
+    local was_profile="$PROFILE" old_unit_sig="" was_version=""
+    old_unit_sig=$(unit_run_signature "$SYSTEMD_DIR/tsubasa.service"); was_version=$(bin_version)
     # 旧手动安装被假配置毒化过 (有配置但密码空、旧服务里有密码): 按旧版迁移恢复
     if [ -z "$PASSWORD" ] && extract_legacy; then
         migrating=1
@@ -1200,7 +1292,7 @@ do_install_server() {
     [ "$(mem_mb)" -lt 256 ] 2>/dev/null && setup_swap
     enable_bbr
     write_service || { tx_rollback; SERVER_PROSPECTIVE=0; return; }
-    if ! svc_restart_wait; then die "服务端重启失败"; tx_rollback; SERVER_PROSPECTIVE=0; return; fi
+    if ! svc_reload_or_restart "$was_profile" "$old_unit_sig" "$was_version"; then die "服务端重启失败"; tx_rollback; SERVER_PROSPECTIVE=0; return; fi
     local relay_rc=0
     restart_relay_if_on || relay_rc=1
     tx_clear; SERVER_PROSPECTIVE=0
@@ -1302,7 +1394,9 @@ do_status() {
     [ -n "$LOOK" ] && warn_look_site "$LOOKSITE"
     echo "中转: $(relay_disp)"
     echo "客户端互通: $(onoff "$CLIENT2CLIENT")  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
-    echo "中转 FEC: $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo "(跟随服务端)")  中转 CC: $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo "(跟随服务端)") (菜单 [13] 可单独改)"
+    echo "firewall: $(onoff "$FIREWALL")$([ "$FIREWALL" = "0" ] && [ "$PROFILE" != "313.05" ] && echo " (旧档不传 -firewall=false, 切回313.05生效)")  hello=browser链接: $(onoff "$HELLO")$([ "$PROFILE" != "313.05" ] && echo " (旧档链接不写, 切到313.05后按开关写)")  (菜单 [4] 选 11/12 改)"
+    [ "$PROFILE" = "313.05" ] && is_systemd && echo "热升级: 已是313.05时菜单 [2] 更新优先 reload 不断连换新二进制, 判活失败自动回退重启"
+    echo "中转 FEC: $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo "(跟随服务端)")  中转 CC: $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo "(跟随服务端)")  中转 firewall: $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo "(跟随服务端)") (菜单 [13] 可单独改)"
     [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 客户端互通已开启, 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"
     if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
@@ -1371,7 +1465,7 @@ do_toggle_streams() {
     show_link
 }
 
-apply_settings() {
+apply_settings() { # apply_settings [middle-follow]  middle-follow=服务端成功后中转跟随项一并同步重启中转 (firewall 用)
     # 菜单4只动服务端: 中转监听坏/重叠不误杀服务端设置, 链入口无效只撤链入口保服务端并明说;
     # 中转实例本身不重启, 但伪装改了须各端同步。
     save_conf || { echo "设置保存失败, 没应用"; return; }
@@ -1382,6 +1476,10 @@ apply_settings() {
         if write_service && svc_restart_wait; then
             [ "$CARRY_OMITTED" = "1" ] && echo "服务端设置已生效并运行中, 但链入口因配置无效本次没带上 (菜单 [13] 修链入口后选 4); 中转实例未重启" \
                 || echo "已生效, 运行中 (服务端重启会断一下; 中转实例未重启)"
+            if [ "${1:-}" = "middle-follow" ] && relay_has_middle && [ -z "${RELAY_FIREWALL:-}" ]; then
+                echo "中转 firewall 跟随服务端, 一并重写中转单元并重启中转..."
+                restart_relay_if_on || echo "中转 firewall 没同步生效 (看上面), 菜单 [13] 选 4 重试"
+            fi
         else
             echo "设置已保存, 但服务端单元/重启失败, 还没生效; 看日志 [9] (中转实例未动)"
         fi
@@ -1435,6 +1533,8 @@ do_settings_menu() {
         echo " 8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, off=官方/清空)"
         echo " 10. 客户端互通 (当前 $(onoff "$CLIENT2CLIENT"), 同一服务器的客户端互通)"
+        echo " 11. firewall 官方防火墙 (当前 $(onoff "$FIREWALL"), 官方默认开; 关只在313.05传 -firewall=false, 旧档不传防旧二进制不认参数; 中转默认跟随此开关, 菜单13选9可单独改)"
+        echo " 12. hello=browser 链接标识 (当前 $(onoff "$HELLO"), 默认开; 仅313.05生成的链接写, 告诉客户端服务端较新, 旧档链接不写; 只改链接不重启服务端)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
@@ -1478,6 +1578,13 @@ do_settings_menu() {
                    *) if [[ "$REPLY" =~ ^[0-9]+[smh]$ ]]; then IDLE="$REPLY"; else die "格式无效, 如 5m 或 off"; continue; fi;; esac
                apply_settings;;
             10) [ "$CLIENT2CLIENT" = "1" ] && CLIENT2CLIENT=0 || CLIENT2CLIENT=1; echo "客户端互通已$(onoff "$CLIENT2CLIENT")"; [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"; apply_settings;;
+            11) [ "$FIREWALL" = "1" ] && FIREWALL=0 || FIREWALL=1
+               echo "firewall 已$(onoff "$FIREWALL"): $([ "$FIREWALL" = "0" ] && echo "313.05 传 -firewall=false 关官方防火墙, 旧档不传 (切回313.05自动生效)" || echo "官方默认开, 不传参数"); 中转跟随此开关时一并同步, 菜单13单独设过的中转不动"
+               apply_settings middle-follow;;
+            12) [ "$HELLO" = "1" ] && HELLO=0 || HELLO=1
+               save_conf || { echo "hello 设置保存失败, 没改"; continue; }
+               echo "hello=browser 链接标识已$(onoff "$HELLO"): 仅313.05生成的链接写 (当前档 $PROFILE$([ "$PROFILE" != "313.05" ] && echo ", 当前旧档链接不写, 切到313.05后按此开关写")); 只改链接不用重启服务端, 重新复制下面链接导入"
+               show_link;;
             0) return;;
             *) echo "无效选择";;
         esac
@@ -1667,7 +1774,7 @@ relay_status_line() {
         if valid_segment "${RELAY_PORT:-}" "${RELAY_COUNT:-}" "中转监听" >/dev/null 2>&1; then
             echo " 中转链 本机 $RELAY_PORT-$(seg_end "$RELAY_PORT" "$RELAY_COUNT") 出口组 $RELAY_NEXT (官方故障转移, 当前出口以官方日志为准)"
             echo "  中转程序版本 $(middle_profile_detected) (记录 $(middle_profile_eff)); 监听传输 $(relay_transport) (接App), 上行传输 $(relay_up_disp) (去下一跳)$([ "$(relay_up_setting)" = "follow" ] && echo "; 跟随=不传 -up-transport 参数, 按官方默认跟随监听")"
-            echo "  伪装 $(relay_disg_eff) (配置 ${RELAY_DISG:-obfs}); FEC $(onoff "$(relay_fec_eff)") CC $(onoff "$(relay_cc_eff)")"
+            echo "  伪装 $(relay_disg_eff) (配置 ${RELAY_DISG:-obfs}); FEC $(onoff "$(relay_fec_eff)") CC $(onoff "$(relay_cc_eff)") firewall $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo "(跟随服务端)")"
             echo "  App 填法: 服务器填本机IP, 端口 $RELAY_PORT, 连接密钥填落地服务端密码, 中转链密码填链密码, 传输填 $(relay_transport), 伪装填 $(relay_disg_eff) (须与落地一致)"
             case "$(relay_transport)" in faketcp|auto)
                 echo "  提醒: 客户端/上级中转端选 faketcp 时，客户端或者上级中转端必须有root权限 (Android 未 root 选不了 faketcp, 只能 UDP)";; esac
@@ -1763,12 +1870,12 @@ wait_pids_gone() { # wait_pids_gone 名称 pgrep函数
 
 # 应用事务: 设置流程改配置前先快照, 应用失败回滚配置+重写旧实例,
 # 不留新配置配旧监听/旧配置配新监听。菜单4直接应用失败则清旧中转监听。
-RELAY_TX_DIR=""; PREV_RELAY_MODE=""; PREV_CARRY_ON=""; PREV_RELAY_PASSWORD=""; PREV_RELAY_CARRY_PORT=""; PREV_RELAY_NEXT=""; PREV_RELAY_PORT=""; PREV_RELAY_COUNT=""; PREV_RELAY_DISG=""; PREV_RELAY_TRANSPORT=""; PREV_RELAY_UP_TRANSPORT=""; PREV_RELAY_FEC=""; PREV_RELAY_CC=""; APPLY_TOUCHED_MIDDLE=0; APPLY_SCOPE=both
+RELAY_TX_DIR=""; PREV_RELAY_MODE=""; PREV_CARRY_ON=""; PREV_RELAY_PASSWORD=""; PREV_RELAY_CARRY_PORT=""; PREV_RELAY_NEXT=""; PREV_RELAY_PORT=""; PREV_RELAY_COUNT=""; PREV_RELAY_DISG=""; PREV_RELAY_TRANSPORT=""; PREV_RELAY_UP_TRANSPORT=""; PREV_RELAY_FEC=""; PREV_RELAY_CC=""; PREV_RELAY_FIREWALL=""; APPLY_TOUCHED_MIDDLE=0; APPLY_SCOPE=both
 relay_tx_begin() {
     load_conf
     PREV_RELAY_MODE="$RELAY_MODE"; PREV_CARRY_ON="${CARRY_ON:-0}"; PREV_RELAY_PASSWORD="$RELAY_PASSWORD"; PREV_RELAY_CARRY_PORT="$RELAY_CARRY_PORT"
     PREV_RELAY_NEXT="$RELAY_NEXT"; PREV_RELAY_PORT="$RELAY_PORT"; PREV_RELAY_COUNT="$RELAY_COUNT"; PREV_RELAY_DISG="$RELAY_DISG"
-    PREV_RELAY_TRANSPORT="$RELAY_TRANSPORT"; PREV_RELAY_UP_TRANSPORT="$RELAY_UP_TRANSPORT"; PREV_RELAY_FEC="${RELAY_FEC:-}"; PREV_RELAY_CC="${RELAY_CC:-}"
+    PREV_RELAY_TRANSPORT="$RELAY_TRANSPORT"; PREV_RELAY_UP_TRANSPORT="$RELAY_UP_TRANSPORT"; PREV_RELAY_FEC="${RELAY_FEC:-}"; PREV_RELAY_CC="${RELAY_CC:-}"; PREV_RELAY_FIREWALL="${RELAY_FIREWALL:-}"
     RELAY_TX_DIR=$(mktemp -d) || { RELAY_TX_DIR=""; return 1; }
     local pair src dst
     for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$RELAY_CONF relay-config"; do
@@ -1793,7 +1900,7 @@ relay_tx_rollback() { # relay_tx_rollback [middle|carry|both]
         middle)
             RELAY_MODE="$PREV_RELAY_MODE"; RELAY_NEXT="$PREV_RELAY_NEXT"; RELAY_PORT="$PREV_RELAY_PORT"
             RELAY_COUNT="$PREV_RELAY_COUNT"; RELAY_DISG="$PREV_RELAY_DISG"; RELAY_TRANSPORT="$PREV_RELAY_TRANSPORT"
-            RELAY_UP_TRANSPORT="$PREV_RELAY_UP_TRANSPORT"; RELAY_FEC="$PREV_RELAY_FEC"; RELAY_CC="$PREV_RELAY_CC"
+            RELAY_UP_TRANSPORT="$PREV_RELAY_UP_TRANSPORT"; RELAY_FEC="$PREV_RELAY_FEC"; RELAY_CC="$PREV_RELAY_CC"; RELAY_FIREWALL="$PREV_RELAY_FIREWALL"
             # 链密码: 链入口开着且服务端单元里是旧密码时才恢复旧密码保持一致;
             # 否则保留当前密码 (中转已按新密码跑的情形由调用方处理, 这里中转失败)
             [ "${CARRY_ON:-0}" = "1" ] && RELAY_PASSWORD="$PREV_RELAY_PASSWORD"
@@ -2075,6 +2182,10 @@ write_middle_service() {
         esac
     fi
     [ "$(relay_cc_eff)" = "1" ] && args="$args -cc"
+    # firewall 同服务端口径: 开不传参, 关只给 313.05 中转程序传 -firewall=false
+    # (旧版中转不认新参数不传; 设置保留, 中转升到313.05后自动生效)。
+    # 中转程序 SIGHUP 热升级未证实: 中转单元不写 ExecReload, 防 HUP 默认杀进程。
+    if [ "$(relay_firewall_eff)" = "0" ] && [ "$(middle_profile_detected)" = "313.05" ]; then args="$args -firewall=false"; fi
     local pw_esc=${RELAY_PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
     local tmpunit bakunit="" dst mode
     tmpunit=$(mktemp) || return 1
@@ -2560,16 +2671,17 @@ change_middle_profile() {
     return 0
 }
 
-# 中转 FEC/CC 单独开关 (只装中转也能改; 默认跟随服务端, 改后单独记录)
-toggle_relay_fec_cc() { # fec|cc
+# 中转 FEC/CC/firewall 单独开关 (只装中转也能改; 默认跟随服务端, 改后单独记录)
+toggle_relay_fec_cc() { # fec|cc|firewall
     load_conf
     local which="$1" cur
-    if [ "$which" = "fec" ]; then cur=$(relay_fec_eff); else cur=$(relay_cc_eff); fi
+    if [ "$which" = "fec" ]; then cur=$(relay_fec_eff); elif [ "$which" = "firewall" ]; then cur=$(relay_firewall_eff); else cur=$(relay_cc_eff); fi
     local new=1; [ "$cur" = "1" ] && new=0
     relay_tx_begin || return 1
-    if [ "$which" = "fec" ]; then RELAY_FEC="$new"; else RELAY_CC="$new"; fi
+    if [ "$which" = "fec" ]; then RELAY_FEC="$new"; elif [ "$which" = "firewall" ]; then RELAY_FIREWALL="$new"; else RELAY_CC="$new"; fi
     SAVE_CREATE_RELAY=1; save_relay_conf || { relay_tx_rollback middle; return 1; }
     echo "中转 $(echo "$which" | tr a-z A-Z) 已设为 $(onoff "$new") (单独记录, 不再跟随服务端; 改回跟随需手动删 relay-config 里对应行)"
+    [ "$which" = "firewall" ] && echo "firewall 关只给313.05中转程序传 -firewall=false (当前中转 $(middle_profile_detected)); 旧版不传, 升到313.05后自动生效"
     if relay_has_middle; then
         apply_relay middle
     else
@@ -2612,6 +2724,7 @@ do_relay_menu() {
         echo " 6. 中转程序版本 (当前 $(middle_profile_eff); 313.05/312.25/301.01, 须与下一跳同代)"
         echo " 7. 中转 FEC (当前 $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
         echo " 8. 中转 CC (当前 $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
+        echo " 9. 中转 firewall 官方防火墙 (当前 $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo ", 跟随服务端"); 官方默认开, 关只给313.05中转程序传 -firewall=false; 只装中转也能改)"
         echo " 0. 返回"
         echo "说明: 已装的服务端/中转监听/链入口三段端口不能重叠; 没装服务端就不占服务端段。"
         echo "出口组填多个=官方故障转移 (主出口挂了切备选, 不分流)。"
@@ -2630,6 +2743,7 @@ do_relay_menu() {
             6) change_middle_profile;;
             7) toggle_relay_fec_cc fec;;
             8) toggle_relay_fec_cc cc;;
+            9) toggle_relay_fec_cc firewall;;
             0) return;;
             *) echo "无效选择";;
         esac
