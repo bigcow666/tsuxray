@@ -8,16 +8,11 @@ import (
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 )
 
-// Idle wakeup counters: how often each client loop came round. They exist
-// so a phone monitor can say which loop is burning idle CPU instead of
-// guessing; they are only read on demand and wake nothing themselves.
+// True loop counters for the phone monitor: every key is incremented
+// in the loop it names (312 merged the old ack/fec loops into tend).
+// No key is exposed without a real increment site.
 var idleCounters struct {
-	AckWakes       atomic.Uint64
-	AckParks       atomic.Uint64
-	AckRechecks    atomic.Uint64
-	FecWakes       atomic.Uint64
-	FecParks       atomic.Uint64
-	FecRechecks    atomic.Uint64
+	TendWakes      atomic.Uint64
 	PumpWireReads  atomic.Uint64
 	PumpWireTout   atomic.Uint64
 	PumpLocalReads atomic.Uint64
@@ -29,15 +24,9 @@ var idleCounters struct {
 	Keepalives     atomic.Uint64
 }
 
-// IdleCounters is a snapshot of the loop wakeup counters.
 func IdleCounters() map[string]uint64 {
 	return map[string]uint64{
-		"ack_wakes":          idleCounters.AckWakes.Load(),
-		"ack_parks":          idleCounters.AckParks.Load(),
-		"ack_rechecks":       idleCounters.AckRechecks.Load(),
-		"fec_wakes":          idleCounters.FecWakes.Load(),
-		"fec_parks":          idleCounters.FecParks.Load(),
-		"fec_rechecks":       idleCounters.FecRechecks.Load(),
+		"tend_wakes":         idleCounters.TendWakes.Load(),
 		"pumpwire_reads":     idleCounters.PumpWireReads.Load(),
 		"pumpwire_timeouts":  idleCounters.PumpWireTout.Load(),
 		"pumplocal_reads":    idleCounters.PumpLocalReads.Load(),

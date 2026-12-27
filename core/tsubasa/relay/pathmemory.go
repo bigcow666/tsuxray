@@ -31,10 +31,6 @@ import (
 type pathKey struct {
 	key *serverKey
 	pfx netip.Prefix
-	// lane separates co-located clients sharing one public address and key
-	// (dual-open same node): the stream token's namespace nibble. Each lane
-	// keeps its own path measures, so one side's rate never seeds the other.
-	lane uint32
 }
 
 type pathMemory struct {
@@ -47,10 +43,6 @@ const (
 	pathMemoryMax  = 4096 * 3  // three widths of up to 4096 clients
 )
 
-// pathMemoryEvery is how often a live connection's measures are kept (a
-// variable for the tests).
-var pathMemoryEvery = 5 * time.Second
-
 // pathWidths are the prefix lengths a client's path is kept under, narrowest
 // first.
 func pathWidths(a netip.Addr) [3]int {
@@ -62,7 +54,7 @@ func pathWidths(a netip.Addr) [3]int {
 
 // pathKeys are the keys a client at a is kept under, narrowest first; none
 // for an address that is not one.
-func pathKeys(key *serverKey, a netip.Addr, lane uint32) []pathKey {
+func pathKeys(key *serverKey, a netip.Addr) []pathKey {
 	if !a.IsValid() {
 		return nil
 	}
@@ -70,7 +62,7 @@ func pathKeys(key *serverKey, a netip.Addr, lane uint32) []pathKey {
 	var out []pathKey
 	for _, bits := range pathWidths(a) {
 		if p, err := a.Prefix(bits); err == nil {
-			out = append(out, pathKey{key, p, lane})
+			out = append(out, pathKey{key, p})
 		}
 	}
 	return out
@@ -78,10 +70,10 @@ func pathKeys(key *serverKey, a netip.Addr, lane uint32) []pathKey {
 
 // recallPath returns what is remembered of the path a client of key at a is
 // on, scaled for how wide a match it was; level says which (0: the address).
-func (s *Server) recallPath(key *serverKey, a netip.Addr, lane uint32, now time.Time) (r *cc.Resume, level int) {
+func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *cc.Resume, level int) {
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
-	for i, k := range pathKeys(key, a, lane) {
+	for i, k := range pathKeys(key, a) {
 		m, ok := s.pathMem[k]
 		if !ok || now.Sub(m.at) > pathMemoryLife {
 			continue
@@ -93,20 +85,25 @@ func (s *Server) recallPath(key *serverKey, a netip.Addr, lane uint32, now time.
 	return nil, -1
 }
 
-// rememberPath keeps what a stream connection has measured, once it has
+// rememberPath keeps what a stream connection had measured by now, once it has
 // measured the path (startup has seen the pipe full), at every width.
-func (s *Server) rememberPath(key *serverKey, a netip.Addr, lane uint32, st rstream.Stats, now time.Time) {
-	if !st.Filled || st.Bandwidth <= 0 || st.MinRTT <= 0 {
+func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {
+	r, ok := measuredOf(st)
+	if !ok {
 		return
 	}
-	keys := pathKeys(key, a, lane)
+	keys := pathKeys(key, a)
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 	if s.pathMem == nil {
 		s.pathMem = make(map[pathKey]pathMemory)
 	}
 	for _, k := range keys {
-		if _, ok := s.pathMem[k]; !ok && len(s.pathMem) >= pathMemoryMax {
+		m, ok := s.pathMem[k]
+		if ok && m.at.After(now) {
+			continue // another connection has measured it since
+		}
+		if !ok && len(s.pathMem) >= pathMemoryMax {
 			for old, m := range s.pathMem { // full: drop what is past trusting, or one at random
 				if now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {
 					delete(s.pathMem, old)
@@ -116,14 +113,19 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, lane uint32, st rstr
 				}
 			}
 		}
-		s.pathMem[k] = pathMemory{cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}
+		s.pathMem[k] = pathMemory{r, now}
 	}
+}
+
+// measuredOf is what a stream connection knows of its path, for one that comes after it.
+func measuredOf(st rstream.Stats) (cc.Resume, bool) {
+	return cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, st.Filled && st.Bandwidth > 0 && st.MinRTT > 0
 }
 
 // forgetPath drops the memory found at level for a client of key at a: it
 // overstated the path the connection was on.
-func (s *Server) forgetPath(key *serverKey, a netip.Addr, lane uint32, level int) {
-	keys := pathKeys(key, a, lane)
+func (s *Server) forgetPath(key *serverKey, a netip.Addr, level int) {
+	keys := pathKeys(key, a)
 	if level < 0 || level >= len(keys) {
 		return
 	}
@@ -132,33 +134,39 @@ func (s *Server) forgetPath(key *serverKey, a netip.Addr, lane uint32, level int
 	s.streamMu.Unlock()
 }
 
-// watchPath keeps a stream connection's measures of its path while it lives,
-// and the last of them when it ends; a connection that retreated from what
-// it was told forgets that, at the width it came from, first.
-func (s *Server) watchPath(key *serverKey, a netip.Addr, lane uint32, level int, conn *rstream.Conn) {
-	if !a.IsValid() {
+// keepPath keeps what a stream connection has measured of its client's path. A
+// connection that retreated from what it was told has that forgotten first, at
+// the width it came from.
+func (s *Server) keepPath(st *serverStreams) {
+	switch r := st.conn.Stats().Resume; r {
+	case "", "waiting", "jumped": // not decided
+	default:
+		if level := int(st.told.Swap(-1)); level >= 0 && r == "retreated" {
+			s.forgetPath(st.key, st.from, level)
+		}
+	}
+	m, at := st.conn.Measured()
+	s.rememberPath(st.key, st.from, m, at)
+}
+
+// keepOpenPaths is keepPath for the connections open now of clients of key in
+// the network of a: before one more from there is told what is remembered. A
+// client gone without a word leaves its connection to time out two minutes on,
+// and is back before.
+func (s *Server) keepOpenPaths(key *serverKey, a netip.Addr) {
+	in := pathKeys(key, a)
+	if len(in) == 0 {
 		return
 	}
-	t := time.NewTicker(pathMemoryEvery)
-	defer t.Stop()
-	for {
-		st := conn.Stats()
-		if level >= 0 && st.Resume != "" && st.Resume != "waiting" && st.Resume != "jumped" {
-			if st.Resume == "retreated" {
-				s.forgetPath(key, a, lane, level)
-			}
-			level = -1 // decided
+	var open []*serverStreams
+	s.streamMu.Lock()
+	for _, st := range s.streamConns {
+		if st.key == key && in[len(in)-1].pfx.Contains(st.from) {
+			open = append(open, st)
 		}
-		select {
-		case <-conn.Done():
-			s.rememberPath(key, a, lane, conn.Stats(), time.Now())
-			return
-		case <-t.C:
-			// As it is now, not as it was when the wait began: a client gone
-			// without a word leaves its connection to time out two minutes
-			// on, and one that came back within them found measures a tick
-			// old -- of a download that had ended since, none.
-			s.rememberPath(key, a, lane, conn.Stats(), time.Now())
-		}
+	}
+	s.streamMu.Unlock()
+	for _, st := range open {
+		s.keepPath(st)
 	}
 }

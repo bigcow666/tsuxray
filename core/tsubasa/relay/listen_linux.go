@@ -69,6 +69,9 @@ func setUDPBuffers(c *net.UDPConn) {
 // ListenUDP opens a UDP socket on addr. With reusePort it sets SO_REUSEPORT so
 // the server can open additional sockets on the same port (see Config.Workers).
 func ListenUDP(addr string, reusePort bool) (*net.UDPConn, error) {
+	if c := takesListened(addr); c != nil {
+		return c, nil
+	}
 	if !reusePort {
 		ua, err := net.ResolveUDPAddr("udp", addr)
 		if err != nil {
@@ -89,6 +92,22 @@ func ListenUDP(addr string, reusePort bool) (*net.UDPConn, error) {
 	c := pc.(*net.UDPConn)
 	setUDPBuffers(c)
 	return c, nil
+}
+
+// listeningOn is the sockets of a wire that outlive the program (Held).
+func listeningOn(w packetWire) (all []net.Conn) {
+	switch w := w.(type) {
+	case *net.UDPConn:
+		all = append(all, w)
+	case *PortSet:
+		for _, c := range w.socks {
+			all = append(all, c)
+		}
+		for _, t := range w.twins {
+			all = append(all, t.c)
+		}
+	}
+	return all
 }
 
 // reusePortConns returns base plus up to n-1 additional SO_REUSEPORT sockets on

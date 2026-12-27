@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/deadline"
 )
 
 // multiWire is several wires to one server used as one: each is a path of the
@@ -26,82 +27,31 @@ import (
 // queue, when a second is set.
 type multiWire struct {
 	paths [crypto.MaxPaths]atomic.Pointer[pathWire] // by path; [0] is the wire the handshake was made on
+	looks atomic.Pointer[[]*lookFlow]               // the same, if all of them are flows that end and come back
 
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
 
-	in     chan ownedPacket // datagrams read, each owning a multiReadPool buffer
-	failed chan error       // the first wire's read error: without it there is no session
-	closed chan struct{}    // closed by Close
+	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
+	failed chan error    // the first wire's read error: without it there is no session
+	closed chan struct{} // closed by Close
 	once   sync.Once
 
-	mu       sync.Mutex
-	deadline time.Time
-	all      []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	deadline deadline.Deadline // of a read of in
+
+	mu    sync.Mutex
+	all   []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	asked []askedFlow // what the handshake went out on beside the first, for further paths (openFurther)
 }
 
 // pathWire is one wire of a multiWire.
 type pathWire struct {
 	w    wireConn
-	gone atomic.Bool // closed on purpose: its reader ends without a word
+	to   *net.UDPAddr // where it goes, of one that the handshake went out on
+	gone atomic.Bool  // closed on purpose: its reader ends without a word
 }
 
-// ownedPacket is a datagram read off a path wire and the pool buffer
-// it lies in (unwrapped in place, so it may start part-way into the
-// buffer). Whoever takes it from the queue releases the buffer.
-type ownedPacket struct {
-	pkt []byte
-	bp  *[]byte
-}
-
-func (o ownedPacket) release() {
-	if o.bp != nil {
-		multiReadPool.Put(o.bp)
-	}
-}
-
-// The buffers hold a wire datagram whole, wrapping and all: a batch
-// read unwraps in place instead of copying the inner packet out.
-var multiReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
-
-var timerPool = sync.Pool{New: func() any { return time.NewTimer(time.Hour) }}
-
-// armTimer is a pooled deadline timer: NewTimer per datagram was an
-// allocation and a runtime timer insert/remove for every packet of a
-// download. The returned func stops and recycles it.
-func armTimer(d time.Duration) (<-chan time.Time, func()) {
-	t := timerPool.Get().(*time.Timer)
-	t.Reset(d)
-	return t.C, func() {
-		if !t.Stop() {
-			select {
-			case <-t.C:
-			default:
-			}
-		}
-		timerPool.Put(t)
-	}
-}
-
-// tryReadOwned takes a datagram already queued, without waiting, a
-// timer, or a deadline lookup, handing over its pooled buffer: the
-// caller puts bp back in multiReadPool when the datagram is dealt
-// with (a release closure per datagram was an allocation a packet
-// on the download path). It reports false when none is waiting (or
-// the wire never fanned out, so reads are the socket's own). The
-// pump drains a burst that has already arrived with it; it never
-// waits to accumulate one.
-func (m *multiWire) tryReadOwned() ([]byte, *[]byte, bool) {
-	if !m.fanned.Load() {
-		return nil, nil, false
-	}
-	select {
-	case o := <-m.in:
-		return o.pkt, o.bp, true
-	default:
-		return nil, nil, false
-	}
-}
+var multiReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
 
 // retiredFor is how long a wire exchanged for another is still read: what the
 // server sent to the old flow before it heard the new one is on its way.
@@ -111,24 +61,42 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan ownedPacket, 256),
+		in:     make(chan []byte, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
 	pw := &pathWire{w: first}
 	m.paths[0].Store(pw)
 	m.all = append(m.all, pw)
+	m.noteLooks()
 	for i, w := range more {
-		m.set(uint8(i+1), w)
+		m.set(uint8(i+1), w, nil)
 	}
 	return m
 }
 
+// takes is the flows in asked, which are the caller's from here on.
+func (m *multiWire) takes() []askedFlow {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	asked := m.asked
+	m.asked = nil
+	return asked
+}
+
+// asks is where the path goes, if the handshake went out on it beside the first; else nil.
+func (m *multiWire) asks(path uint8) *net.UDPAddr {
+	if pw := m.paths[path].Load(); pw != nil {
+		return pw.to
+	}
+	return nil
+}
+
 // set makes w the wire of a path: of one more path, or in place of the wire
 // the path had, which is read for retiredFor more and then closed. It reports
-// false, and closes w, when the multiWire is closed.
-func (m *multiWire) set(path uint8, w wireConn) bool {
-	pw := &pathWire{w: w}
+// false, and closes w, when the multiWire is closed. asked: see pathWire.to.
+func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
+	pw := &pathWire{w: w, to: asked}
 	m.mu.Lock()
 	select {
 	case <-m.closed:
@@ -140,12 +108,38 @@ func (m *multiWire) set(path uint8, w wireConn) bool {
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
 	old := m.paths[path].Swap(pw)
+	m.noteLooks()
 	m.fan()
 	go m.read(path, pw)
 	if old != nil {
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
 	}
 	return true
+}
+
+func (m *multiWire) noteLooks() {
+	var all []*lookFlow
+	for i := range m.paths {
+		if pw := m.paths[i].Load(); pw != nil {
+			f, ok := pw.w.(*lookFlow)
+			if !ok {
+				all = nil
+				break
+			}
+			all = append(all, f)
+		}
+	}
+	m.looks.Store(&all)
+}
+
+// over reports whether the flow of a path has ended (lookFlow).
+func (m *multiWire) over(path uint8) bool {
+	pw := m.paths[path].Load()
+	if pw == nil {
+		return false
+	}
+	f, ok := pw.w.(*lookFlow)
+	return ok && f.over()
 }
 
 // drop closes one wire and forgets it.
@@ -160,18 +154,6 @@ func (m *multiWire) drop(pw *pathWire) {
 		}
 	}
 	m.mu.Unlock()
-}
-
-// dropPath closes a path's wire and forgets it: writes naming the path
-// go on the first wire, as for a path that has no wire, and what the
-// peer still sends to the old flow is dropped by the kernel.
-func (m *multiWire) dropPath(path uint8) {
-	if int(path) >= len(m.paths) || path == 0 {
-		return
-	}
-	if pw := m.paths[path].Swap(nil); pw != nil {
-		m.drop(pw)
-	}
 }
 
 // fan turns reads over from the one wire to the queue, once. A read of the
@@ -190,37 +172,18 @@ func (m *multiWire) fan() {
 }
 
 func (m *multiWire) read(path uint8, pw *pathWire) {
-	var bps [recvBatchMax]*[]byte
-	var bufs [recvBatchMax][]byte
-	var out [recvBatchMax][]byte
-	var src [recvBatchMax]int
 	for {
-		// Buffers a batch did not use stay with this reader for
-		// the next: taking sixteen from the pool and putting
-		// most straight back was some fifteen pool round trips
-		// a packet at a download's batch sizes. Only a slot
-		// whose datagram was handed over is refilled.
-		for i := range bps {
-			if bps[i] == nil {
-				bps[i] = multiReadPool.Get().(*[]byte)
-			}
-			bufs[i] = *bps[i]
-		}
-		n, err := readBatchOf(pw.w, bufs[:], out[:], src[:])
+		bp := multiReadPool.Get().(*[]byte)
+		n, err := pw.w.Read(*bp)
 		if err != nil {
-			if pw.gone.Load() {
-				for _, bp := range bps {
-					multiReadPool.Put(bp)
-				}
-				return
-			}
+			multiReadPool.Put(bp)
 			select {
 			case <-m.closed:
-				for _, bp := range bps {
-					multiReadPool.Put(bp)
-				}
 				return
 			default:
+			}
+			if pw.gone.Load() {
+				return
 			}
 			if isTimeout(err) {
 				// A deadline left on the wire from when it was read as itself:
@@ -235,50 +198,24 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 				case m.failed <- err:
 				default:
 				}
-				for _, bp := range bps {
-					multiReadPool.Put(bp)
-				}
 				return
 			}
 			// Another path's socket refusing is that path failing, which the link
 			// sees for itself as reports stop. Not a busy loop on a dead socket.
 			select {
 			case <-m.closed:
-				for _, bp := range bps {
-					multiReadPool.Put(bp)
-				}
 				return
 			case <-time.After(200 * time.Millisecond):
 			}
 			continue
 		}
-		for i := 0; i < n; i++ {
-			select {
-			case m.in <- ownedPacket{pkt: out[i], bp: bps[src[i]]}:
-				bps[src[i]] = nil // handed over; the consumer releases it
-			case <-m.closed:
-				for _, bp := range bps {
-					if bp != nil {
-						multiReadPool.Put(bp)
-					}
-				}
-				return
-			}
+		select {
+		case m.in <- (*bp)[:n]:
+		case <-m.closed:
+			multiReadPool.Put(bp)
+			return
 		}
 	}
-}
-
-// readBatchOf reads a batch off w if it can, one datagram if it cannot.
-func readBatchOf(w wireConn, bufs [][]byte, out [][]byte, src []int) (int, error) {
-	if bw, ok := w.(batchReadWire); ok {
-		return bw.readBatch(bufs, out, src)
-	}
-	n, err := w.Read(bufs[0])
-	if err != nil {
-		return 0, err
-	}
-	out[0], src[0] = bufs[0][:n], 0
-	return 1, nil
 }
 
 func (m *multiWire) Read(p []byte) (int, error) {
@@ -290,97 +227,28 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		}
 		m.direct.Unlock()
 	}
-	m.mu.Lock()
-	deadline := m.deadline
-	m.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			// Still take a datagram that is already waiting, as a socket would.
-			select {
-			case o := <-m.in:
-				n := copy(p, o.pkt)
-				o.release()
-				return n, nil
-			default:
-				return 0, os.ErrDeadlineExceeded
-			}
-		}
-		var disarm func()
-		timeout, disarm = armTimer(d)
-		defer disarm()
+	select {
+	case b := <-m.in: // one that is waiting is taken though the deadline has passed
+		return m.take(p, b), nil
+	default:
 	}
 	select {
-	case o := <-m.in:
-		n := copy(p, o.pkt)
-		o.release()
-		return n, nil
+	case b := <-m.in:
+		return m.take(p, b), nil
 	case err := <-m.failed:
 		return 0, err
-	case <-timeout:
+	case <-m.deadline.Passed():
 		return 0, os.ErrDeadlineExceeded
 	case <-m.closed:
 		return 0, net.ErrClosed
 	}
 }
 
-// readOwned is Read handing over the datagram's own buffer instead of
-// copying it out: the caller releases it when decoded. The deadline
-// SetReadDeadline armed applies as it does to Read. With one wire not
-// yet fanned out there is no queue to own a buffer from, so the
-// datagram is read into a pool buffer directly.
-func (m *multiWire) readOwned() ([]byte, *[]byte, error) {
-	if !m.fanned.Load() {
-		m.direct.Lock()
-		if !m.fanned.Load() {
-			defer m.direct.Unlock()
-			bp := multiReadPool.Get().(*[]byte)
-			n, err := m.paths[0].Load().w.Read(*bp)
-			if err != nil {
-				multiReadPool.Put(bp)
-				return nil, nil, err
-			}
-			return (*bp)[:n], bp, nil
-		}
-		m.direct.Unlock()
-	}
-	// A datagram already queued needs no deadline timer armed
-	// and disarmed around it: under a download that was a timer
-	// pool round trip per packet for a wait that never happens.
-	select {
-	case o := <-m.in:
-		return o.pkt, o.bp, nil
-	default:
-	}
-	m.mu.Lock()
-	deadline := m.deadline
-	m.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			select {
-			case o := <-m.in:
-				return o.pkt, o.bp, nil
-			default:
-				return nil, nil, os.ErrDeadlineExceeded
-			}
-		}
-		var disarm func()
-		timeout, disarm = armTimer(d)
-		defer disarm()
-	}
-	select {
-	case o := <-m.in:
-		return o.pkt, o.bp, nil
-	case err := <-m.failed:
-		return nil, nil, err
-	case <-timeout:
-		return nil, nil, os.ErrDeadlineExceeded
-	case <-m.closed:
-		return nil, nil, net.ErrClosed
-	}
+func (m *multiWire) take(p, b []byte) int {
+	n := copy(p, b)
+	b = b[:cap(b)]
+	multiReadPool.Put(&b)
+	return n
 }
 
 // Write sends a sealed packet on the wire of the path in its header. Anything
@@ -399,9 +267,7 @@ func (m *multiWire) Write(p []byte) (int, error) {
 }
 
 func (m *multiWire) SetReadDeadline(t time.Time) error {
-	m.mu.Lock()
-	m.deadline = t
-	m.mu.Unlock()
+	m.deadline.Set(t)
 	if !m.fanned.Load() {
 		// One wire, read as itself: the deadline is its own. (If it has just
 		// fanned out, fan clears what this sets a moment later or has done.)
@@ -416,7 +282,10 @@ func (m *multiWire) Close() error {
 		m.mu.Lock()
 		close(m.closed)
 		all := m.all
-		m.all = nil
+		for _, f := range m.asked {
+			_ = f.Close()
+		}
+		m.all, m.asked = nil, nil
 		m.mu.Unlock()
 		for _, pw := range all {
 			pw.gone.Store(true)

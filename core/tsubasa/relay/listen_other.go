@@ -39,6 +39,8 @@ func ListenUDP(addr string, _ bool) (*net.UDPConn, error) {
 	return c, nil
 }
 
+func listeningOn(packetWire) []net.Conn { return nil } // no program begins anew here with another's sockets
+
 // reusePortConns returns just the base socket; SO_REUSEPORT is Linux-only.
 func reusePortConns(base packetWire, _ int) []packetWire {
 	return []packetWire{base}
