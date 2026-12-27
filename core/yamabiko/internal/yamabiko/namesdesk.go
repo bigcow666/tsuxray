@@ -19,7 +19,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/yamabiko/internal/countries"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 )
 
 // The names desk: DNS questions read on the adapter, and each name sent the way
@@ -229,16 +228,20 @@ func nameRules(d *conf.Doc, cfgPath string) (*names.Rules, error) {
 		return nil, err
 	}
 	r := names.NewRules(laneNames(lanes)...)
-	dir := "."
-	if cfgPath != "" {
-		dir = filepath.Dir(cfgPath)
-	}
 	for _, line := range lines {
-		if err := r.Add(line, dir); err != nil {
+		if err := r.Add(line, listsDir(cfgPath)); err != nil {
 			return nil, err
 		}
 	}
 	return r, nil
+}
+
+// listsDir is where the lists its rules name are found: beside the config.
+func listsDir(cfgPath string) string {
+	if cfgPath == "" {
+		return "."
+	}
+	return filepath.Dir(cfgPath)
 }
 
 // deskParts is what main hands the desk.
@@ -251,25 +254,21 @@ type deskParts struct {
 	carry6    bool
 	physIndex int
 	physName  string
+	out       func() (iface, gateway string) // the way out of the machine now (netcfg.Routes.Out); nil: not known
 	write     func([]byte) error
 	hosts     names.HostRouter
 	logf      func(string, ...any)
-	// Where the two resolvers' sockets are opened, when not as below: a run
-	// whose adapter is the system's opens the probes' inside the tunnel itself.
+	// Where the two resolvers' sockets are opened: domestic ones outside the
+	// tunnel whatever the routes say; probes, if nil, as the system routes them
+	// (a run whose adapter is the system's opens them inside it itself).
 	domesticDial, probeDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // domesticUpstream is the resolvers for names that go direct.
 func domesticUpstream(p deskParts) *names.Upstream {
-	up := &names.Upstream{Servers: p.cfg.Domestic, Stagger: 300 * time.Millisecond}
-	if p.physIndex > 0 {
-		// Bound to the physical interface: the question stays outside the
-		// tunnel whatever the routes say.
-		dialer := netstack.NewBoundDialer(p.physIndex, p.physName)
-		up.Dial = dialer.DialContext
-	}
-	if p.domesticDial != nil {
-		up.Dial = p.domesticDial
+	up := &names.Upstream{Servers: p.cfg.Domestic, Stagger: 300 * time.Millisecond, Dial: p.domesticDial}
+	if p.cfg.SystemDomestic && p.out != nil {
+		up.Current = domesticNow(p.cfg.Domestic, p.out)
 	}
 	for _, r := range p.cfg.Domestic {
 		if r.URL != "" && !r.Addr.IsValid() {
@@ -312,6 +311,8 @@ func newDesk(p deskParts) (*names.Desk, error) {
 		Subnet:     p.cfg.Subnet,
 		Own:        func(port uint16) bool { return probe.Owns(port) || domestic.Owns(port) },
 		Routes:     p.hosts,
+		Hosts:      insideNamed,
+		HostsAt:    insideAsked,
 		ServeStale: p.cfg.ServeStale,
 		ToApp:      p.write,
 		Logf:       p.logf,
@@ -320,21 +321,25 @@ func newDesk(p deskParts) (*names.Desk, error) {
 
 // runDesk runs the desk until ctx ends, then takes out its routes; the
 // returned func waits for that. With a cache, what the desk's probes find is
-// kept every ten minutes when there is something new, and when it stops.
+// kept ten minutes after there is something new, and when it stops.
 func runDesk(ctx context.Context, desk *names.Desk, hosts *netcfg.HostRoutes, cache *namesCache) (wait func()) {
 	done := make(chan struct{})
 	if cache != nil {
 		go func() {
-			t := time.NewTicker(10 * time.Minute)
-			defer t.Stop()
-			for {
+			for more := desk.Learned.Next(); ; {
 				select {
 				case <-ctx.Done():
 					return
-				case <-t.C:
-					if err := cache.save(desk, false); err != nil {
-						log.Printf("yamabiko: names: what the probes found could not be kept: %v", err)
-					}
+				case <-more:
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Minute):
+				}
+				more = desk.Learned.Next()
+				if err := cache.save(desk, false); err != nil {
+					log.Printf("yamabiko: names: what the probes found could not be kept: %v", err)
 				}
 			}
 		}()
@@ -354,11 +359,12 @@ func runDesk(ctx context.Context, desk *names.Desk, hosts *netcfg.HostRoutes, ca
 	return func() { <-done }
 }
 
-// openNamesCache gives the desk what an earlier run's probes found, and
+// openNamesCache gives the desk what an earlier run's kept, its answers only
+// where they were asked from the same exits, and
 // returns the cache to keep this run's in. With names.remember off it keeps
 // nothing, and removes what an earlier run kept: turned off, nothing of the
 // sites visited is left on disk.
-func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, data, key string) *namesCache {
+func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, exits, data, key string) *namesCache {
 	if !nc.Remember {
 		for _, p := range []string{data, key} {
 			if err := os.Remove(p); err == nil {
@@ -368,12 +374,13 @@ func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, data, key
 		return nil
 	}
 	c := &namesCache{data: data, keyPath: key, fingerprint: cacheFingerprint(nc, direct)}
+	c.from(func() string { return exits })
 	n, err := c.load(desk)
 	switch {
 	case err != nil:
-		log.Printf("yamabiko: names: what an earlier run's probes found is not used (%v); starting afresh", err)
+		log.Printf("yamabiko: names: what an earlier run kept is not used (%v); starting afresh", err)
 	case n > 0:
-		log.Printf("yamabiko: names: %d names and sites sorted by an earlier run's probes, kept encrypted in %s", n, data)
+		log.Printf("yamabiko: names: %d names, sites and answers of an earlier run, kept encrypted in %s", n, data)
 	}
 	return c
 }

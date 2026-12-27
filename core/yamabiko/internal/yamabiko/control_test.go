@@ -21,8 +21,11 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/logs"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
+	"net/netip"
+	"path/filepath"
 )
 
 type fakeControlTransport struct {
@@ -173,6 +176,22 @@ func TestControlSwitchRequiresPOST(t *testing.T) {
 	}
 }
 
+// An upload's streams go by several paths, of which the packets' is one: the panel shows
+// each that something went on lately as in use.
+func TestAPathThatStreamsGoByIsShownInUse(t *testing.T) {
+	const never = -1
+	for i, e := range pathsJSON([]link.PathStat{
+		{Active: true, DataOut: never, DataIn: never},
+		{DataOut: time.Second, DataIn: never},
+		{DataOut: 5 * time.Second, DataIn: never},
+		{DataOut: never, DataIn: never},
+	}) {
+		if want := i < 2; e["active"] != want {
+			t.Errorf("path %d is shown active: %v, want %v", i, e["active"], want)
+		}
+	}
+}
+
 func TestReadLimitedRejectsOversize(t *testing.T) {
 	if _, err := readLimited(strings.NewReader("12345"), 4); err == nil {
 		t.Fatal("expected oversize error")
@@ -186,10 +205,11 @@ func TestReadLimitedRejectsOversize(t *testing.T) {
 	}
 }
 
-func TestControlNodesLeavesFakeTCPUnprobed(t *testing.T) {
+// A node under TCP headers with a look is not asked: over UDP it would be asked under another.
+func TestControlNodesLeavesFakeTCPUnderALookUnprobed(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := dir + string(os.PathSeparator) + "yamabiko.toml"
-	if err := os.WriteFile(cfgPath, []byte(`nodes = ["tsubasa://pw@127.0.0.1:9?transport=faketcp-auto#Fake"]`), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(`nodes = ["tsubasa://pw@127.0.0.1:9?transport=faketcp&look=tls&sni=www.example.com#Fake"]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
@@ -211,15 +231,17 @@ func TestControlNodesLeavesFakeTCPUnprobed(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&nodes); err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 1 || nodes[0].Name != "Fake" || nodes[0].Transport != "faketcp-auto" {
+	if len(nodes) != 1 || nodes[0].Name != "Fake" || nodes[0].Transport != "faketcp" {
 		t.Fatalf("nodes = %+v", nodes)
 	}
 	if nodes[0].OK || nodes[0].RTTms != 0 {
-		t.Fatalf("fake-TCP node should not be mis-probed as UDP: %+v", nodes[0])
+		t.Fatalf("the node was asked: %+v", nodes[0])
 	}
 }
 
+// (Of the two the second goes under TCP headers, and is asked over UDP.)
 func TestControlNodesUsesGlobalPassword(t *testing.T) {
+	requireUDP(t)
 	t.Setenv("TSUBASA_PASSWORD", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -240,7 +262,7 @@ func TestControlNodesUsesGlobalPassword(t *testing.T) {
 
 	cfgPath := t.TempDir() + string(os.PathSeparator) + "yamabiko.toml"
 	contents := "password = \"global-probe-password\"\n" +
-		"nodes = [\"tsubasa://" + wire.LocalAddr().String() + "#Global\"]\n"
+		"nodes = [\"tsubasa://" + wire.LocalAddr().String() + "#Global\", \"tsubasa://" + wire.LocalAddr().String() + "?transport=faketcp#Under\"]\n"
 	if err := os.WriteFile(cfgPath, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -259,8 +281,94 @@ func TestControlNodesUsesGlobalPassword(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&nodes); err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 1 || !nodes[0].OK {
+	if len(nodes) != 2 || !nodes[0].OK || !nodes[1].OK {
 		t.Fatalf("global-password probe = %+v", nodes)
+	}
+}
+
+// One packet that a path held up is not how far an exit is.
+func TestControlNodesSaysTheLeastOfThree(t *testing.T) {
+	requireUDP(t) // sandbox 无 UDP loopback 时跳过 (本地嫁接守卫)
+	t.Setenv("TSUBASA_PASSWORD", "")
+	server, err := relay.ListenUDP("127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go relay.NewServer(server, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, relay.Config{PSK: crypto.DerivePSK("pw"), MaxWire: 1452, Policy: sizing.Auto}).Run(t.Context())
+	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	var asked atomic.Int32
+	go func() { // the path: every other one that asks has its answers held up
+		to := map[netip.AddrPort]net.Conn{}
+		for b := make([]byte, 2048); ; {
+			n, from, err := front.ReadFromUDPAddrPort(b)
+			if err != nil {
+				return
+			}
+			c := to[from]
+			if c == nil {
+				if c, err = net.Dial("udp", server.LocalAddr().String()); err != nil {
+					return
+				}
+				defer c.Close()
+				to[from] = c
+				held := time.Duration(asked.Add(1)%2) * 300 * time.Millisecond
+				go func() {
+					for b := make([]byte, 2048); ; {
+						n, err := c.Read(b)
+						if err != nil {
+							return
+						}
+						time.Sleep(held)
+						_, _ = front.WriteToUDPAddrPort(b[:n], from)
+					}
+				}()
+			}
+			_, _ = c.Write(b[:n])
+		}
+	}()
+	cfgPath := filepath.Join(t.TempDir(), "yamabiko.toml")
+	if err := os.WriteFile(cfgPath, []byte("nodes = [\"tsubasa://pw@"+front.LocalAddr().String()+"#Far\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, r := httptest.NewRecorder(), httptest.NewRequest("GET", "http://127.0.0.1/nodes", nil)
+	r.RemoteAddr = "127.0.0.1:1"
+	newControl(&fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil).ServeHTTP(w, r)
+	var nodes []nodeStat
+	if err := json.Unmarshal(w.Body.Bytes(), &nodes); err != nil || len(nodes) != 1 || !nodes[0].OK || nodes[0].RTTms >= 250 || asked.Load() != 3 {
+		t.Fatalf("%s, asked %d times: %v", w.Body, asked.Load(), err)
+	}
+}
+
+// requireUDP skips when UDP loopback is blocked (sandbox): node probes
+// are UDP and cannot answer there; not a code failure.
+func requireUDP(t *testing.T) {
+	t.Helper()
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Skipf("no UDP loopback: %v", err)
+	}
+	defer echo.Close()
+	go func() {
+		b := make([]byte, 64)
+		n, a, e := echo.ReadFromUDP(b)
+		if e == nil {
+			_, _ = echo.WriteToUDP(b[:n], a)
+		}
+	}()
+	c, err := net.DialUDP("udp", nil, echo.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Skipf("no UDP loopback: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write([]byte("ping"))
+	if _, err := c.Read(make([]byte, 64)); err != nil {
+		t.Skipf("UDP loopback blocked: %v", err)
 	}
 }
 
@@ -286,6 +394,7 @@ func drain(rc io.ReadCloser) {
 // like nodes are, with the file's own password and settings: the panel's service
 // board is drawn from this, and most configurations have no node links at all.
 func TestControlNodesChecksPlainExits(t *testing.T) {
+	requireUDP(t)
 	t.Setenv("TSUBASA_PASSWORD", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -386,48 +495,6 @@ func TestControlNodesChecksPlainExits(t *testing.T) {
 	}
 }
 
-func TestLogRingKeepsTheLastLinesNumbered(t *testing.T) {
-	r := newLogRing(3)
-	fmt.Fprint(r, "one\ntwo\r\nthr")
-	if lines, last := r.After(0); last != 2 || len(lines) != 2 || lines[0] != (logLine{1, "one"}) || lines[1] != (logLine{2, "two"}) {
-		t.Fatalf("after two lines and a part: %v, last %d", lines, last)
-	}
-	fmt.Fprint(r, "ee\nfour\nfive\n")
-	lines, last := r.After(0)
-	want := []logLine{{3, "three"}, {4, "four"}, {5, "five"}}
-	if last != 5 || len(lines) != 3 || lines[0] != want[0] || lines[1] != want[1] || lines[2] != want[2] {
-		t.Fatalf("the last three of five: %v, last %d", lines, last)
-	}
-	// Reading on from a line gives what came after it, and nothing when it is
-	// the newest.
-	if lines, _ := r.After(4); len(lines) != 1 || lines[0] != want[2] {
-		t.Fatalf("after 4: %v", lines)
-	}
-	if lines, last := r.After(5); len(lines) != 0 || lines == nil || last != 5 {
-		t.Fatalf("after the newest: %v (nil %v), last %d", lines, lines == nil, last)
-	}
-	// A number from another run, beyond anything here, gets everything.
-	if lines, _ := r.After(6); len(lines) != 3 {
-		t.Fatalf("after a number this run never gave: %d lines, want 3", len(lines))
-	}
-}
-
-func TestLogRingCutsAnEndlessLine(t *testing.T) {
-	r := newLogRing(4)
-	chunk := strings.Repeat("x", 1000)
-	for i := 0; i < 10; i++ {
-		fmt.Fprint(r, chunk) // never a newline: must not grow without bound
-	}
-	if len(r.part) != maxLogLine {
-		t.Fatalf("an unfinished line holds %d bytes, want %d", len(r.part), maxLogLine)
-	}
-	fmt.Fprint(r, "tail\nnext\n")
-	lines, _ := r.After(0)
-	if len(lines) != 2 || len(lines[0].Text) != maxLogLine || lines[1].Text != "next" {
-		t.Fatalf("lines %d, first %d bytes, second %q", len(lines), len(lines[0].Text), lines[len(lines)-1].Text)
-	}
-}
-
 func TestControlLogs(t *testing.T) {
 	addr := freeTCPAddr(t)
 	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
@@ -438,12 +505,12 @@ func TestControlLogs(t *testing.T) {
 	_, before := coreLog.After(0)
 	fmt.Fprintf(coreLog, "first of the test\nsecond of the test\n")
 	get := func(q string) (int, struct {
-		Last  uint64    `json:"last"`
-		Lines []logLine `json:"lines"`
+		Last  uint64      `json:"last"`
+		Lines []logs.Line `json:"lines"`
 	}) {
 		var out struct {
-			Last  uint64    `json:"last"`
-			Lines []logLine `json:"lines"`
+			Last  uint64      `json:"last"`
+			Lines []logs.Line `json:"lines"`
 		}
 		resp, err := (&http.Client{Timeout: time.Second}).Get("http://" + addr + "/logs" + q)
 		if err != nil {
@@ -459,7 +526,7 @@ func TestControlLogs(t *testing.T) {
 	}
 	code, got := get(fmt.Sprintf("?after=%d", before))
 	if code != http.StatusOK || got.Last != before+2 || len(got.Lines) != 2 ||
-		got.Lines[0].Text != "first of the test" || got.Lines[1] != (logLine{before + 2, "second of the test"}) {
+		got.Lines[0].Text != "first of the test" || got.Lines[1] != (logs.Line{N: before + 2, Text: "second of the test"}) {
 		t.Fatalf("GET /logs after %d: %d %+v", before, code, got)
 	}
 	if code, got := get(fmt.Sprintf("?after=%d", before+1)); code != http.StatusOK || len(got.Lines) != 1 {
@@ -555,180 +622,3 @@ func TestTheLogReachesTheRingWithoutAStderr(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("the handle is invalid") }
-
-// With a control token configured (the Android runs), every endpoint
-// requires it as a Bearer credential; without one the plane keeps its
-// old behaviour behind localGuard alone.
-func TestControlTokenGuard(t *testing.T) {
-	const token = "0123456789abcdef0123456789abcdef"
-	addr := freeTCPAddr(t)
-	tr := &fakeControlTransport{}
-	stop, _, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stop()
-	client := &http.Client{Timeout: time.Second}
-	do := func(method, path, auth string) int {
-		req, err := http.NewRequest(method, "http://"+addr+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		drain(resp.Body)
-		return resp.StatusCode
-	}
-	for _, path := range []string{"/", "/status", "/healthz", "/metrics", "/logs"} {
-		if code := do(http.MethodGet, path, ""); code != http.StatusUnauthorized {
-			t.Errorf("GET %s without token: %d, want 401", path, code)
-		}
-		if code := do(http.MethodGet, path, "Bearer wrong-token"); code != http.StatusUnauthorized {
-			t.Errorf("GET %s with wrong token: %d, want 401", path, code)
-		}
-		if code := do(http.MethodGet, path, "Bearer "+token); code != http.StatusOK {
-			t.Errorf("GET %s with token: %d, want 200", path, code)
-		}
-	}
-	// Malformed credentials never pass, and a refused switch does not switch.
-	for _, auth := range []string{token, "Bearer", "Bearer " + token + " extra", "Basic " + token} {
-		if code := do(http.MethodPost, "/switch?exit=b", auth); code != http.StatusUnauthorized {
-			t.Errorf("POST /switch with %q: %d, want 401", auth, code)
-		}
-	}
-	if got := tr.switches.Load(); got != 0 {
-		t.Fatalf("unauthenticated /switch called SwitchTo %d times", got)
-	}
-	if code := do(http.MethodPost, "/switch?exit=b", "bearer "+token); code != http.StatusOK {
-		t.Errorf("POST /switch with lowercase bearer scheme: %d, want 200", code)
-	}
-	if got := tr.switches.Load(); got != 1 {
-		t.Fatalf("authenticated /switch called SwitchTo %d times, want 1", got)
-	}
-
-	// Empty token: the old behaviour, no credential asked.
-	addr2 := freeTCPAddr(t)
-	stop2, _, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stop2()
-	resp, err := client.Get("http://" + addr2 + "/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	drain(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /status with no token configured: %d, want 200", resp.StatusCode)
-	}
-}
-
-// control-token is a known scalar key: a configuration carrying it
-// validates, and a rewrite through the fields form preserves it without
-// the JSON form ever carrying it.
-func TestControlTokenConfigKey(t *testing.T) {
-	doc := mustDoc(t, "password = \"pw\"\nserver = \"198.51.100.1:443\"\ntun-addr = \"10.9.0.2/24\"\ncontrol = \"127.0.0.1:9301\"\ncontrol-token = \"0123456789abcdef\"\n")
-	if err := validateYamabikoDoc(doc); err != nil {
-		t.Fatalf("config with control-token rejected: %v", err)
-	}
-	again := mustDoc(t, composeTOML(fieldsFromDoc(doc), "pw"))
-	if got := again.Str("control-token", ""); got != "0123456789abcdef" {
-		t.Fatalf("control-token after fields rewrite = %q, want preserved", got)
-	}
-	b, err := json.Marshal(fieldsFromDoc(doc))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(b), "0123456789abcdef") {
-		t.Fatalf("fields JSON leaks the control token: %s", b)
-	}
-}
-
-// The status carries the streams negotiation the phone application
-// reads, false and zero for a transport with no streams.
-func TestControlStatusStreams(t *testing.T) {
-	h := newControl(&fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil)
-	req := httptest.NewRequest(http.MethodGet, "/status", nil)
-	req.Host = "127.0.0.1:9301"
-	req.RemoteAddr = "127.0.0.1:5000"
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status %d", rr.Code)
-	}
-	var root map[string]any
-	if err := json.Unmarshal(rr.Body.Bytes(), &root); err != nil {
-		t.Fatal(err)
-	}
-	streams, ok := root["streams"].(map[string]any)
-	if !ok {
-		t.Fatalf("no streams object in %v", root)
-	}
-	if streams["available"] != false || streams["datagrams"] != false || streams["peer_old"] != false || streams["open"] != float64(0) {
-		t.Errorf("streams = %v, want all false/zero", streams)
-	}
-	if ports, ok := root["server_ports"].([]any); !ok || len(ports) != 0 {
-		t.Errorf("server_ports = %v, want an empty array", root["server_ports"])
-	}
-	if _, ok := root["paths"]; ok {
-		t.Errorf("paths = %v, want absent for a transport that reports none", root["paths"])
-	}
-	stats, ok := root["stats"].(map[string]any)
-	if !ok {
-		t.Fatalf("no stats object in %v", root)
-	}
-	for _, k := range []string{"dl_expected", "dl_direct", "dl_recovered", "dl_missing",
-		"delivered", "stream_sent", "stream_loss_pct", "fec_delivered", "fec_recovered", "fec_loss_pct",
-		"rtt_ms", "min_rtt_ms"} {
-		if _, ok := stats[k]; !ok {
-			t.Errorf("stats lacks %s", k)
-		}
-	}
-}
-
-// reportingTransport is a transport that reports its server's ports, an
-// old peer, and a session of one path.
-type reportingTransport struct{ *fakeControlTransport }
-
-func (*reportingTransport) ServerPorts() []uint16  { return []uint16{4000, 4001} }
-func (*reportingTransport) PeerOldStreams() bool   { return true }
-func (*reportingTransport) Paths() []link.PathStat { return []link.PathStat{{ID: 0, Active: true}} }
-
-// The status carries the server's ports and the old-peer flag a
-// transport reports, and a session of one path still gets its paths
-// entry: the phone application reads all three.
-func TestControlStatusPortsPeerOldAndOnePath(t *testing.T) {
-	h := newControl(&reportingTransport{&fakeControlTransport{}}, []string{"a"}, "", nil, nil, nil, nil)
-	req := httptest.NewRequest(http.MethodGet, "/status", nil)
-	req.Host = "127.0.0.1:9301"
-	req.RemoteAddr = "127.0.0.1:5000"
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status %d", rr.Code)
-	}
-	var root map[string]any
-	if err := json.Unmarshal(rr.Body.Bytes(), &root); err != nil {
-		t.Fatal(err)
-	}
-	ports, ok := root["server_ports"].([]any)
-	if !ok || len(ports) != 2 || ports[0] != float64(4000) || ports[1] != float64(4001) {
-		t.Errorf("server_ports = %v, want [4000 4001]", root["server_ports"])
-	}
-	streams, ok := root["streams"].(map[string]any)
-	if !ok || streams["peer_old"] != true {
-		t.Errorf("streams = %v, want peer_old true", root["streams"])
-	}
-	paths, ok := root["paths"].([]any)
-	if !ok || len(paths) != 1 {
-		t.Fatalf("paths = %v, want one entry for a one-path session", root["paths"])
-	}
-	if entry, ok := paths[0].(map[string]any); !ok || entry["id"] != float64(0) || entry["active"] != true {
-		t.Errorf("paths[0] = %v, want id 0 active", paths[0])
-	}
-}

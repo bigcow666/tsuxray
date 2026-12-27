@@ -2,8 +2,8 @@
 
 import SwiftUI
 
-/// yamabiko on a phone, as a VPN: one screen, with the configuration, the
-/// switch that turns the tunnel on, and what the tunnel says of itself.
+/// yamabiko on a phone, as a VPN: the switch that turns the tunnel on, with its
+/// configuration and what it says of itself, and the machines of one's own.
 @main
 struct YamabikoApp: App {
   @StateObject private var model = TunnelModel()

@@ -5,6 +5,24 @@ import SwiftUI
 
 struct ContentView: View {
   @EnvironmentObject private var model: TunnelModel
+
+  var body: some View {
+    TabView {
+      ServiceView()
+        .tabItem { Label("Service", systemImage: "tram.fill") }
+      MachinesView()
+        .tabItem { Label("Machines", systemImage: "server.rack") }
+    }
+    // The line of an invitation is an address of this application's: the camera
+    // opens it from the code on another machine.
+    .onOpenURL { model.invitation = Invitation(line: $0.absoluteString) }
+    .sheet(item: $model.invitation) { JoinView(line: $0.line) }
+  }
+}
+
+/// The tunnel: whether it is on, where it goes out, its configuration and its log.
+struct ServiceView: View {
+  @EnvironmentObject private var model: TunnelModel
   @State private var editing = false
 
   var body: some View {
@@ -17,7 +35,7 @@ struct ContentView: View {
               Text(statusText).font(.footnote).foregroundStyle(.secondary)
             }
           }
-          .disabled(model.busy || model.config.isEmpty || changing)
+          .disabled(model.busy || model.config.isEmpty || model.changing)
           if let problem = model.problem {
             Text(problem).font(.footnote).foregroundStyle(.red)
           }
@@ -25,13 +43,20 @@ struct ContentView: View {
 
         if model.connected {
           Section("Exit") {
-            if model.exits.count > 1 {
-              Picker("In use", selection: Binding(get: { model.active }, set: { move(to: $0) })) {
-                ForEach(model.exits, id: \.self) { Text($0).tag($0) }
+            if model.silent {
+              Text("The tunnel does not answer the application: nothing of it can be shown here.")
+                .font(.footnote).foregroundStyle(.red)
+            }
+            if model.exits.count > 1 || model.mayBeDirect && !model.exits.isEmpty {
+              Picker("In use", selection: Binding(get: { model.inUse }, set: { move(to: $0) })) {
+                if model.mayBeDirect { Text("Direct").tag("") }
+                ForEach(model.exits, id: \.self) { Text(verbatim: $0).tag($0) }
               }
               .disabled(model.busy)
+            } else if model.active.isEmpty {
+              LabeledContent("In use") { Text("Direct") }
             } else {
-              LabeledContent("In use", value: model.active)
+              LabeledContent("In use", value: model.inUse)
             }
             LabeledContent("Sent", value: bytes(model.bytesUp))
             LabeledContent("Received", value: bytes(model.bytesDown))
@@ -61,16 +86,15 @@ struct ContentView: View {
         Section {
           Button("Edit the configuration") { editing = true }
           Button("Paste a configuration") {
-            if let text = UIPasteboard.general.string, !text.isEmpty {
-              model.config = text
-              model.save()
+            if let text = UIPasteboard.general.string {
+              Task { await model.take(pasted: text) }
             }
           }
         } header: {
           Text("Configuration")
         } footer: {
           Text(
-            "yamabiko's own configuration, for the adapter mode: tun-addr and no socks-listen. A change takes effect the next time the tunnel is turned on."
+            "Servers' links, the address of a subscription, or yamabiko's own configuration for the adapter mode. A change takes effect the next time the tunnel is turned on."
           )
         }
 
@@ -121,13 +145,9 @@ struct ContentView: View {
     }
   }
 
-  private var changing: Bool {
-    model.status == .connecting || model.status == .disconnecting
-  }
-
   private var statusText: LocalizedStringKey {
     switch model.status {
-    case .connected: return "On"
+    case .connected: return model.waiting ? "Reaching the exit …" : "On"
     case .connecting: return "Reaching the exit …"
     case .reasserting: return "Coming back …"
     case .disconnecting: return "Stopping …"

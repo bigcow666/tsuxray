@@ -30,7 +30,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"names.domestic":     true, "names.probe": true,
 		"socks.allow": true, "socks.no-key": true,
 		"gateway.lan": true, "android.rules": true,
-		"failover": true, "diag": true, // legacy, ignored whatever shape they were written in
+		"android.smart-domains": true, "android.direct-domains": true,
 	}
 	for _, key := range d.Keys() {
 		if !knownKeys[key] && !strings.HasPrefix(key, socksKeysTable) && !strings.HasPrefix(key, lanesTable) {
@@ -91,10 +91,10 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		}
 	}
 	for _, key := range []string{
-		"calibrate", "pmtu", "verbose", "tcp-insecure", "reorder",
-		"fec.enabled", "fec.harq", "cc.enabled", "obfs.enabled", // cc.compete is legacy: read and not used, not even checked
+		"calibrate", "pmtu", "verbose", "reorder",
+		"fec.enabled", "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
 		"route.china-direct", "apps.enabled", "names.enabled", "names.auto", "names.remember",
-		"streams.tcp", "streams.udp", "gateway.enabled",
+		"streams.tcp", "streams.udp", "streams.http3", "gateway.enabled",
 	} {
 		if _, err := docBool(d, key); err != nil {
 			return err
@@ -118,7 +118,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		Win: win, MaxWire: mtu, Policy: pol,
 		FEC:  relay.FECConfig{Enabled: d.Bool("fec.enabled", false), MaxGen: fecGen, MinRedundancy: fecMin, ResidualTarget: fecTarget, HARQ: d.Bool("fec.harq", true)},
 		CC:   d.Bool("cc.enabled", false),
-		Obfs: d.Bool("obfs.enabled", false), ObfsPrefix: d.Str("obfs.prefix", "none"),
+		Obfs: d.Bool("obfs.enabled", false), ObfsPrefix: d.Str("obfs.prefix", ""),
 		Look: configLook(d), LookName: configLookName(d),
 		Transport: relayTransportForYamabiko(tp),
 	}
@@ -126,31 +126,16 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		return fmt.Errorf("look = %q needs look-name, the server name to ask for", cfg.Look)
 	}
 	// A look is the browser's way of opening a connection over the transport in
-	// use: QUIC over UDP, TLS over TCP. With transport = "auto" it is named for
-	// the UDP attempt, and the TCP fallback takes the TLS one.
+	// use: QUIC over UDP, TLS under TCP headers.
 	if want := lookFor(tp); cfg.Look != "" && cfg.Look != want {
-		if want == "" {
-			return fmt.Errorf("look = %q: transport = %q has no look", cfg.Look, tp)
-		}
 		return fmt.Errorf("look = %q is not the look of transport = %q, which is %q", cfg.Look, tp, want)
-	}
-	if cfg.Look != "" && strings.TrimSpace(d.Str("tcp-sni", "")) != "" {
-		return fmt.Errorf("tcp-sni wraps the stream in a TLS of its own; with a look, the name to ask for goes in look-name alone")
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if d.Str("via-password", "") != "" {
-		if tp == yamabikoTransportTCP {
-			return fmt.Errorf("via-password: 官方加密链中转不能配 transport = \"tcp\" (链走 UDP)")
-		}
-	}
 	nodes, err := nodesFromDoc(d)
 	if err != nil {
 		return err
-	}
-	if d.Str("via-password", "") != "" && len(nodes) > 0 {
-		return fmt.Errorf("via-password 只用于 exits 形态, nodes 节点请在链接里写 via=")
 	}
 	for _, n := range nodes {
 		nb := shapeNode(cfg, n, cfg.PSK)
@@ -158,7 +143,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 			return fmt.Errorf("node %q config: %w", n.Name, err)
 		}
 	}
-	if len(nodes) == 0 && configPassword(d) == "" {
+	if len(nodes) == 0 && configPassword(d) == "" && !noExit(d) {
 		return fmt.Errorf("password required (TSUBASA_PASSWORD env or password in config)")
 	}
 
@@ -206,12 +191,6 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		return fmt.Errorf("tun-addr has an IPv6 address (%v), which the adapter has only where IPv6 goes through the tunnel: route.ipv6 = %q", tun6, routeIPv6Tunnel)
 	}
 	if _, err := parseRouteSplit(d.Str("route.split", "")); err != nil {
-		return err
-	}
-	if _, err := parseAndroidMode(d.Str("android.mode", "")); err != nil {
-		return err
-	}
-	if _, err := parseManualRules(d.Strs("android.rules")); err != nil {
 		return err
 	}
 	if _, err := dnsServers(d); err != nil {
@@ -294,6 +273,12 @@ func usableIPv4Host(pfx netip.Prefix) bool {
 }
 
 func validateEndpointList(d *conf.Doc) error {
+	if noExit(d) {
+		if active := configActive(d); active != "" {
+			return fmt.Errorf("active exit %q does not exist", active)
+		}
+		return nil
+	}
 	nodes, err := nodesFromDoc(d)
 	if err != nil {
 		return err
@@ -309,7 +294,7 @@ func validateEndpointList(d *conf.Doc) error {
 				return fmt.Errorf("node %q has no password and no global password is configured", n.Name)
 			}
 		}
-		if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+		if active := configActive(d); active != "" && !seen[active] {
 			return fmt.Errorf("active node %q does not exist", active)
 		}
 		if proxyListen(d) != "" {
@@ -336,7 +321,7 @@ func validateEndpointList(d *conf.Doc) error {
 			count++
 		}
 		if count > 0 {
-			if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+			if active := configActive(d); active != "" && !seen[active] {
 				return fmt.Errorf("active exit %q does not exist", active)
 			}
 			return nil
@@ -362,10 +347,28 @@ func validateEndpointList(d *conf.Doc) error {
 	if count == 0 {
 		return fmt.Errorf(`no exits configured (set exits=["name=host:port",...] or server="host:port")`)
 	}
-	if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+	if active := configActive(d); active != "" && !seen[active] {
 		return fmt.Errorf("active server %q does not exist", active)
 	}
 	return nil
+}
+
+// noExit says whether a configuration names no exit and may do without: one that has
+// this machine in a network of its owner's (mesh.dir), or says in so many words that
+// there is none (nodes = []), and has not just left it out.
+func noExit(d *conf.Doc) bool {
+	return proxyListen(d) == "" && len(d.Strs("nodes"))+len(d.Strs("exits"))+len(d.Strs("server")) == 0 &&
+		(d.Str("mesh.dir", "") != "" || d.Has("nodes") || d.Has("exits"))
+}
+
+// configActive is the exit of the config that a run starts on, "" for its first: the
+// one it names, unless that is a machine of the network (meshexit.go), of which the
+// config cannot say whether there is one.
+func configActive(d *conf.Doc) string {
+	if active := strings.TrimSpace(d.Str("active", "")); !goesInside(active) {
+		return active
+	}
+	return ""
 }
 
 func validateHostPort(addr string) error {
@@ -458,15 +461,11 @@ func validateMTURange(key string, mtu int) error {
 }
 
 // lookFor is the look a transport takes: "quic" where a session opens over UDP,
-// "tls" where it opens over TCP or under TCP headers. A transport that begins
-// over UDP and may change is named for UDP, and takes the TLS look when it
-// changes.
+// "tls" where it opens under TCP headers. A transport that begins over UDP and may
+// change is named for UDP, and takes the TLS look when it changes.
 func lookFor(tp string) string {
-	switch tp {
-	case yamabikoTransportUDP, yamabikoTransportAutoTCP, yamabikoTransportFakeTCPAuto:
-		return "quic"
-	case yamabikoTransportTCP, yamabikoTransportFakeTCP:
+	if tp == yamabikoTransportFakeTCP {
 		return "tls"
 	}
-	return ""
+	return "quic"
 }

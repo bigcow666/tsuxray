@@ -4,7 +4,6 @@ package yamabiko
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -20,9 +19,8 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/metrics"
+	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 )
 
 // TUN packet/byte counters for the shell's monitor, counted where the
@@ -30,8 +28,8 @@ import (
 // read from the StartTunnel flowDevice, which the Android TUN path
 // never uses, so the monitor showed zero under full traffic.
 var tunCounters struct {
-	inPkts, inBytes atomic.Uint64
-	_               [48]byte // keep the read and write counters off one cache line
+	inPkts, inBytes   atomic.Uint64
+	_                 [48]byte // keep the read and write counters off one cache line
 	outPkts, outBytes atomic.Uint64
 }
 
@@ -55,6 +53,16 @@ func TunPacketStats() (inPkts, inBytes, outPkts, outBytes uint64) {
 
 // tunIO is the running adapter, for flushing its write counts.
 var tunIO atomic.Pointer[androidPacketIO]
+
+var tunRouter atomic.Pointer[androidRouter]
+
+// TunDropped is the Android router's true dropped-packet count.
+func TunDropped() uint64 {
+	if r := tunRouter.Load(); r != nil {
+		return r.nDrop.Load()
+	}
+	return 0
+}
 
 // RunAndroidTun runs the client on an Android VpnService adapter: fd is
 // the established TUN descriptor, carrying raw IP packets both ways, and
@@ -183,6 +191,13 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
+	// One QUIC switch, no second key: streams.http3=false refuses
+	// tunnel QUIC here by ICMP (stronger than VN, see androidroute);
+	// true lets it tunnel. Missing key defaults true (allow): the
+	// app's reject switch writes this key, default off.
+	router.rejectQUIC = !doc.Bool("streams.http3", true)
+	tunRouter.Store(router)
+	defer tunRouter.CompareAndSwap(router, nil)
 	// The adapter's own networks (tun-addr, either address whatever host
 	// part the node was given): what is for them goes as packets through
 	// the tunnel, never direct and never as a stream the exit would dial
@@ -216,6 +231,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	var streamEngine *netstack.Engine
 	if doc.Bool("streams.tcp", true) || doc.Bool("streams.udp", false) {
 		streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
+		streams.http3, streams.toApps = doc.Bool("streams.http3", true), out // VN backstop; router ICMP-refuses first when false
 		streamEngine, err = netstack.New(mtu, streams, out)
 		if err != nil {
 			directEngine.Close()
@@ -303,9 +319,9 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 			streamEngine.Close()
 		}
 		io.Close()
-		log.Printf("yamabiko: android TUN stopped — %d packets direct, %d tunnelled, %d dropped, %d addresses learned direct, DNS %d direct/%d tunnel, %d QUIC refused",
+		log.Printf("yamabiko: android TUN stopped — %d packets direct, %d tunnelled, %d dropped, %d addresses learned direct, DNS %d direct/%d tunnel",
 			router.nDirect.Load(), router.nTunnel.Load(), router.nDrop.Load(), router.nLearned.Load(),
-			router.nDNSDirect.Load(), router.nDNSTunnel.Load(), router.nQUICRefused.Load())
+			router.nDNSDirect.Load(), router.nDNSTunnel.Load())
 	}
 	// Loopback is shared with every application on Android, so both
 	// local planes take the app's control-token (when it wrote one) as a
@@ -378,8 +394,10 @@ func androidDirectRanges(doc *conf.Doc) *ipRanges {
 
 // startAndroidClient builds and starts the tunnel client on a mux port,
 // the way the desktop and proxy modes do: the active node, or the exits
-// by transport, auto trying UDP for eight seconds before the TCP stream.
-// It returns once the tunnel is established.
+// (through the official chain where via-password is set). Transports are
+// the official 312 ones (udp, faketcp, faketcp-auto); a config asking
+// for the gone TCP channel (tcp, auto) is read as UDP by prepare, which
+// logs it (oldTransport). It returns once the tunnel is established.
 func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg relay.Config, mux *tunMux) (relay.Transport, error) {
 	keepalive := doc.Dur("keepalive", 15*time.Second)
 	port := mux.Port()
@@ -392,94 +410,35 @@ func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg r
 		if err != nil {
 			return nil, fmt.Errorf("node %q address %q: %w", pre.activeNode.Name, nb.Addr, err)
 		}
-		client := nodeClient(nb, addr, port, doc.Bool("tcp-insecure", false), keepalive)
-		log.Printf("yamabiko: node %q via %s (tcp=%v obfs=%v)", pre.activeNode.Name, nb.Addr, nb.UseTCP, nb.Cfg.Obfs)
-		if err := client.Start(ctx); err != nil {
-			return nil, err
-		}
-		return client, nil
-	}
-	if len(pre.via) > 0 {
-		if len(pre.addrs) == 0 {
-			return nil, errors.New("no exits configured (via-password 需要 exits 写第一台中转地址)")
-		}
-		client := exitsClient(port, pre.addrs, cfg, keepalive, pre.via)
-		log.Printf("yamabiko: 官方加密链中转 -> %s (服务器地址是第一台中转)", pre.addrs[0])
+		client := nodeClient(nb, addr, port, keepalive)
+		log.Printf("yamabiko: node %q via %s (transport=%s obfs=%v)", pre.activeNode.Name, nb.Addr, pre.activeNode.Transport, nb.Cfg.Obfs)
 		if err := client.Start(ctx); err != nil {
 			return nil, err
 		}
 		return client, nil
 	}
 	if len(pre.addrs) == 0 {
+		if len(pre.via) > 0 {
+			return nil, errors.New("no exits configured (via-password 需要 exits 写第一台中转地址)")
+		}
 		return nil, errors.New("no exits configured (set exits=[\"name=host:port\",...] or server=\"host:port\")")
 	}
-	tlsConf := func() *tls.Config {
-		if sni := strings.TrimSpace(doc.Str("tcp-sni", "")); sni != "" {
-			return streamconn.ClientTLSConfig(sni, doc.Bool("tcp-insecure", false))
-		}
-		return nil
+	if w := relay.ObfsWarning(cfg.Obfs || cfg.Look != "", pre.addrs[0].String()); w != "" {
+		log.Printf("yamabiko: %s", w)
 	}
-	switch pre.tp {
-	case yamabikoTransportTCP:
-		tc := tlsConf()
-		client := relay.NewStreamPacketClient(port, relay.StreamDialerControl(pre.addrs[0].String(), tc, cfg.Control), cfg)
-		log.Printf("yamabiko: transport=tcp (tls=%v) -> %s", tc != nil, pre.addrs[0])
-		if err := client.Start(ctx); err != nil {
-			return nil, err
-		}
-		return client, nil
-	case yamabikoTransportAutoTCP:
-		// udpCancel ends the UDP try on the fall-back paths only: on
-		// success the client's context is the run's, by parentage.
-		udpCtx, udpCancel := context.WithCancel(ctx)
-		udpCli := relay.NewPacketClient(port, pre.addrs, cfg, keepalive)
-		udpDone := make(chan error, 1)
-		go func() { udpDone <- udpCli.Start(udpCtx) }()
-		select {
-		case err := <-udpDone:
-			if err != nil {
-				udpCancel()
-				return nil, err
-			}
-			log.Printf("yamabiko: transport=auto -> UDP established (%s)", pre.addrs[0])
-			context.AfterFunc(ctx, udpCancel) // the run's end is the client's
-			return udpCli, nil
-		case <-ctx.Done():
-			udpCancel()
-			<-udpDone
-			udpCli.Wait()
-			return nil, ctx.Err()
-		case <-time.After(8 * time.Second):
-			udpCancel()
-			<-udpDone
-			udpCli.Wait()
-			mux.Retire(port)
-			tcpPort := mux.Port()
-			mux.Activate(tcpPort)
-			tc := tlsConf()
-			sc := relay.NewStreamPacketClient(tcpPort, relay.StreamDialerControl(pre.addrs[0].String(), tc, cfg.Control), cfg)
-			if err := sc.Start(ctx); err != nil {
-				return nil, err
-			}
-			log.Printf("yamabiko: transport=auto -> UDP timed out, using TCP (tls=%v) -> %s", tc != nil, pre.addrs[0])
-			return sc, nil
-		}
-	default: // udp, faketcp, faketcp-auto
-		if w := relay.ObfsWarning(cfg.Obfs || cfg.Look != "", pre.addrs[0].String()); w != "" {
-			log.Printf("yamabiko: %s", w)
-		}
-		if w := relay.FakeTCPWarning(cfg.Transport, cfg.Obfs, cfg.ObfsPrefix, cfg.Look, pre.addrs[0].String()); w != "" {
-			log.Printf("yamabiko: %s", w)
-		}
-		if pre.tp == yamabikoTransportFakeTCP || pre.tp == yamabikoTransportFakeTCPAuto {
-			log.Printf("yamabiko: transport=%s -> %s", pre.tp, pre.addrs[0])
-		}
-		client := relay.NewPacketClient(port, pre.addrs, cfg, keepalive)
-		if err := client.Start(ctx); err != nil {
-			return nil, err
-		}
-		return client, nil
+	if w := relay.PrefixWarning(cfg.Transport, cfg.Obfs, cfg.ObfsPrefix, cfg.Look, pre.addrs[0].String()); w != "" {
+		log.Printf("yamabiko: %s", w)
 	}
+	if len(pre.via) > 0 {
+		log.Printf("yamabiko: 官方加密链中转 -> %s (服务器地址是第一台中转)", pre.addrs[0])
+	} else if pre.tp == yamabikoTransportFakeTCP || pre.tp == yamabikoTransportFakeTCPAuto {
+		log.Printf("yamabiko: transport=%s -> %s", pre.tp, pre.addrs[0])
+	}
+	client := exitsClient(port, pre.addrs, cfg, keepalive, pre.via)
+	if err := client.Start(ctx); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 // protectControl is the net.Dialer.Control shape of protect: run on a
@@ -631,7 +590,7 @@ type androidPacketIO struct {
 	// reader's own, out* is under wmu.
 	inLocalPkts, inLocalBytes   uint64
 	outLocalPkts, outLocalBytes uint64
-	panics      atomic.Uint64 // recovered packet-path panics, for log throttling
+	panics                      atomic.Uint64 // recovered packet-path panics, for log throttling
 
 	// Deadlines are armed at most once a second, not once a packet:
 	// setting one is a clock read and a poller timer moved, and at

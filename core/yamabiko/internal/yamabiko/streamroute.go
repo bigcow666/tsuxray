@@ -27,8 +27,8 @@ import (
 //
 // UDP flows go the same way when the exit takes datagrams (relay.OpenUDP): the
 // engine ends each flow here and the exit keeps a socket to its destination;
-// the datagrams between share the stream connection's congestion control and
-// repairs, and are not sent again. DNS (port 53) stays in the tunnel, where
+// the datagrams between share the stream connection's rate control and have
+// repairs of their own (stream/brief.go). DNS (port 53) stays in the tunnel, where
 // the names desk reads the answers.
 //
 // A connection is placed when its first packet (for TCP, a SYN) is seen and
@@ -45,15 +45,18 @@ type streamRouter struct {
 	// tunnel for its whole life.
 	everStreams atomic.Bool
 	engine      injector
-	// synth, when set (aggressive prototype: Android TUN MTU 9000,
-	// no via chain), terminates eligible IPv4 TCP stream flows
-	// itself instead of the netstack engine. Nil everywhere else:
-	// desktop, via, fallback MTU and ordinary shapes keep gVisor.
-	synth *tcpSynth
-	tcp   bool         // TCP goes as streams
-	udp   bool         // UDP goes as datagrams on streams
-	own   netip.Prefix // the adapter's network: what is for it goes as packets, from this end's own address
-	own6  netip.Prefix // and its IPv6 one, where IPv6 is carried
+	// synth, when set (Android TUN MTU 9000, no via chain),
+	// terminates eligible IPv4 TCP stream flows itself instead
+	// of the netstack engine. Nil everywhere else: desktop,
+	// via, fallback MTU and ordinary shapes keep gVisor.
+	synth  *tcpSynth
+	tcp    bool // TCP goes as streams
+	udp    bool // UDP goes as datagrams on streams
+	http3  bool // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
+	toApps func([]byte) error
+	own    netip.Prefix // the adapter's network: what is for it goes as packets, from this end's own address
+	own6   netip.Prefix // and its IPv6 one, where IPv6 is carried
+	fit    fit          // what a datagram has to fit, where the adapter takes larger (within 0: it does not)
 	// stray says of a source that nothing can be answered to it through the
 	// tunnel: an address of this machine's other interfaces. nil where other
 	// machines' traffic comes in too.
@@ -103,9 +106,10 @@ const (
 	flowIdle    = 30 * time.Minute // a connection silent this long is forgotten
 	flowClosing = time.Minute      // and one that has sent FIN or RST, after this
 	// A UDP flow's placement must outlive the engine's relay of it
-	// (netstack udpRelayIdle, five minutes): forgetting the placement
-	// first lets the next packet be re-placed — possibly the other way
-	// — while the old relay still exists, splitting the flow.
+	// (netstack udpRelayIdle, five minutes on Android): forgetting
+	// the placement first lets the next packet be re-placed —
+	// possibly the other way — while the old relay still exists,
+	// splitting the flow.
 	udpIdle   = 6 * time.Minute
 	flowSweep = 30 * time.Second
 )
@@ -218,6 +222,16 @@ func (r *streamRouter) available(udp bool, dst netip.Addr) bool {
 	return false
 }
 
+// unreached says whether the exit a connection to dst goes by has had no session yet.
+func (r *streamRouter) unreached(dst netip.Addr) bool {
+	b := r.opener.Load()
+	if b == nil {
+		return false
+	}
+	u, ok := b.streamOpener.(interface{ unreached(netip.Addr) bool })
+	return ok && u.unreached(dst)
+}
+
 // DialContext opens a stream for a connection the engine terminated, or for
 // datagrams for a UDP flow it did.
 func (r *streamRouter) DialContext(_ context.Context, network, addr string) (net.Conn, error) {
@@ -281,14 +295,20 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 			}
 			return true // a connection from before: it stays in the tunnel
 		}
-		f = &flowState{stream: r.available(k.udp, k.dst.Addr())}
-		// 激进节能 TUN MTU 9000: 首包就超包模式安全界的 UDP
-		// 不走 datagram stream (SendDatagram 超 MaxPacket 会
-		// 静默丢), 整流改包模式由 sizing FRAG 切分重组, 不
-		// 黑洞。后续小包同流一致走包模式, NAT 不分裂。
-		if f.stream && k.udp && len(pkt) > packetModeMTU {
-			f.stream = false
+		if k.udp && !r.http3 && r.toApps != nil && r.available(false, k.dst.Addr()) {
+			if no := noHTTP3(pkt); no != nil {
+				r.mu.Unlock()
+				_ = r.toApps(no)
+				return false
+			}
 		}
+		stream := r.available(k.udp, k.dst.Addr())
+		if !stream && r.unreached(k.dst.Addr()) &&
+			!(r.tcp && r.synthEligible(pkt, k)) {
+			r.mu.Unlock()
+			return true // lost, there being nobody to carry it: it is placed when it is sent again
+		}
+		f = &flowState{stream: stream}
 		// tryAccept under r.mu: the decision and the placement
 		// are one step, so a following packet of this tuple
 		// cannot race into the engine while acceptance is in
@@ -347,99 +367,14 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 	if synth {
 		return false // consumed by tryAccept above
 	}
-	if !stream {
-		// 包模式 TCP: SYN MSS 钳到旧 MTU 界 (见 clampMSS),
-		// 防对端按 8960 发段、服务端 TUN 1380 靠 ICMP PMTUD。
-		clampMSS(pkt)
-		return true
+	if !stream || k.udp && r.fit.within > 0 && r.fit.refuse(pkt) {
+		return !stream
 	}
 	r.engine.Inject(pkt)
 	return false
 }
 
 func (r *streamRouter) RouteInbound([]byte) bool { return true }
-
-// packetModeMTU is the old adapter MTU: what one packet-mode datagram
-// crosses the tunnel and the far TUN in without fragmentation or an
-// ICMP PMTU dance. The aggressive adapter MTU is 9000 (phone-internal
-// aggregation for stream/direct TCP); packet-mode traffic is clamped
-// back to this bound where a clamp exists (TCP MSS, UDP placement).
-const packetModeMTU = 1380
-
-// clampMSS lowers the MSS option of a packet-mode TCP SYN or SYN-ACK
-// to fit packetModeMTU, in place, fixing the TCP checksum. Stream and
-// direct flows never see it: their stack ends here and the 9000 MSS
-// is the point. A SYN without an MSS option already defaults to 536
-// (RFC 9293) and needs nothing. Malformed options are left alone:
-// the far end drops the packet as it would have anyway.
-func clampMSS(pkt []byte) {
-	if len(pkt) < 1 {
-		return
-	}
-	var off, limit int
-	switch pkt[0] >> 4 {
-	case 4:
-		if len(pkt) < 20 || pkt[9] != 6 {
-			return
-		}
-		ihl := int(pkt[0]&0x0f) * 4
-		if ihl < 20 || binary.BigEndian.Uint16(pkt[6:8])&0x1fff != 0 {
-			return
-		}
-		off, limit = ihl, packetModeMTU-40
-	case 6:
-		if len(pkt) < 40 || pkt[6] != 6 {
-			return
-		}
-		off, limit = 40, packetModeMTU-60
-	default:
-		return
-	}
-	if len(pkt) < off+20 {
-		return
-	}
-	tcp := pkt[off:]
-	if tcp[13]&tcpSYN == 0 {
-		return
-	}
-	hlen := int(tcp[12]>>4) * 4
-	if hlen < 20 || len(tcp) < hlen {
-		return
-	}
-	opts := tcp[20:hlen]
-	for i := 0; i < len(opts); {
-		switch opts[i] {
-		case 0: // end of options
-			return
-		case 1: // nop
-			i++
-		default:
-			if i+1 >= len(opts) || int(opts[i+1]) < 2 ||
-				i+int(opts[i+1]) > len(opts) {
-				return
-			}
-			if opts[i] == 2 && opts[i+1] == 4 {
-				mss := int(binary.BigEndian.Uint16(opts[i+2:]))
-				if mss > limit {
-					binary.BigEndian.PutUint16(opts[i+2:],
-						uint16(limit))
-					// Incremental checksum (RFC 1624):
-					// HC' = ~(~HC + ~old + new).
-					old := uint32(mss)
-					sum := uint32(^binary.BigEndian.Uint16(tcp[16:])) +
-						^old&0xffff + uint32(limit)
-					for sum>>16 != 0 {
-						sum = (sum & 0xffff) + (sum >> 16)
-					}
-					binary.BigEndian.PutUint16(tcp[16:],
-						^uint16(sum))
-				}
-				return
-			}
-			i += int(opts[i+1])
-		}
-	}
-}
 
 func (r *streamRouter) sweepLocked(now time.Time) {
 	r.lastSweep = now

@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/netstack"
+	"github.com/AFK-in-RL/tsubasa/procmatch"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
-	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
 )
 
 // flowsView is what is under way just now, for the panel (GET /flows). It has

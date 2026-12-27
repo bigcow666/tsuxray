@@ -126,6 +126,7 @@ func testRouter(mode androidMode, blockIPv6 bool) (*androidRouter, *recordingInj
 	r := newAndroidRouter(mode, ipv6, ranges, manual, suffixSet{"example.cn": true},
 		func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
 	r.direct = direct
+	r.rejectQUIC = true // streams.http3=false, the app switch on
 	return r, direct, &back
 }
 
@@ -599,6 +600,142 @@ func TestAndroidQUICRefusal(t *testing.T) {
 	if dr.RouteOutbound(quic("198.51.100.9", 40006)) || len(ddirect.pkts) != 1 || len(*dback) != 0 {
 		t.Error("direct: QUIC was not simply direct")
 	}
+
+	// Switch off (streams.http3=true, the default): QUIC tunnels, no ICMP refusal.
+	off, _, oback := testRouter(androidSplit, true)
+	off.rejectQUIC = false
+	if !off.RouteOutbound(quic("198.51.100.9", 40007)) || len(*oback) != 0 {
+		t.Error("off: QUIC was not tunnelled")
+	}
+}
+
+// The refusal is narrow: only a tunnel-bound UDP packet whose
+// destination port is 443. Everything else keeps its old placement —
+// other UDP ports, TCP 443, a source port of 443, non-UDP protocols,
+// fragments and truncated headers the port cannot be read from, and
+// placements that never reach the tunnel (manual direct, private).
+func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
+	r, direct, back := testRouter(androidSplit, true)
+	foreign := "198.51.100.9"
+	tunnelled := map[string][]byte{
+		"UDP 8443":       udpPacket(tunSrc, foreign, 41001, 8443, []byte("x")),
+		"UDP 123":        udpPacket(tunSrc, foreign, 41002, 123, []byte("x")),
+		"UDP 853":        udpPacket(tunSrc, foreign, 41003, 853, []byte("x")),
+		"sport 443":      udpPacket(tunSrc, foreign, 443, 8443, []byte("x")),
+		"TCP 443 SYN":    tcpPacket(tunSrc, foreign, 41004, 443, tcpSYN),
+		"ICMP echo":      ipv4Packet(1, tunSrc, foreign, []byte{8, 0, 0, 0, 0, 1, 0, 1}),
+		"truncated UDP":  ipv4Packet(17, tunSrc, foreign, []byte{0x01, 0xbb}),
+		"non-first frag": nil, // built below
+		"v6 ext-header":  nil, // built below; port unreadable, tunnels
+	}
+	frag := udpPacket(tunSrc, foreign, 41005, 443, []byte("x"))
+	binary.BigEndian.PutUint16(frag[6:], 0x2001) // MF, offset 1: no UDP header here
+	tunnelled["non-first frag"] = frag
+	// IPv6 hop-by-hop extension header in front of a UDP/443 header:
+	// udpFlow does not walk extension headers, so no refusal (a miss,
+	// never a false refusal).
+	ext := make([]byte, 8+8)
+	ext[0] = 17 // next header: UDP
+	binary.BigEndian.PutUint16(ext[8:], 41006)
+	binary.BigEndian.PutUint16(ext[10:], 443)
+	tunnelled["v6 ext-header"] = ipv6Packet(0, "fd09::3", "2606:4700:4700::1111", ext)
+	for name, pkt := range tunnelled {
+		if name == "v6 ext-header" {
+			continue // route.ipv6=block here; exercised in the v6 block below
+		}
+		if !r.RouteOutbound(pkt) {
+			t.Errorf("%s: was not tunnelled", name)
+		}
+	}
+	if len(*back) != 0 || len(direct.pkts) != 0 || r.nQUICRefused.Load() != 0 {
+		t.Errorf("false positives: %d refusals, %d direct, counter %d; want 0,0,0",
+			len(*back), len(direct.pkts), r.nQUICRefused.Load())
+	}
+
+	// Manual direct beats the refusal: foreign QUIC placed direct by
+	// rule goes direct, unrefused. Manual proxy in direct mode is
+	// tunnel-bound, so its QUIC is refused like any tunnel QUIC.
+	manual, err := parseManualRules([]string{
+		"cidr,198.51.100.0/24,direct",
+		"cidr,192.0.2.0/24,proxy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkManual := func(mode androidMode) (*androidRouter, *recordingInjector, *[][]byte) {
+		d := &recordingInjector{}
+		var b [][]byte
+		mr := newAndroidRouter(mode, routeIPv6Tunnel, newIPRanges(nil), manual, nil,
+			func(pkt []byte) error { b = append(b, append([]byte(nil), pkt...)); return nil })
+		mr.direct, mr.rejectQUIC = d, true
+		mr.own6 = netip.MustParsePrefix("fd09::/64")
+		return mr, d, &b
+	}
+	mr, mdirect, mback := mkManual(androidSplit)
+	if mr.RouteOutbound(udpPacket(tunSrc, foreign, 41007, 443, []byte("x"))) ||
+		len(mdirect.pkts) != 1 || len(*mback) != 0 {
+		t.Error("manual direct: QUIC was not simply direct")
+	}
+	mr, _, mback = mkManual(androidDirect)
+	if mr.RouteOutbound(udpPacket(tunSrc, "192.0.2.9", 41008, 443, []byte("x"))) || len(*mback) != 1 {
+		t.Error("manual proxy in direct mode: tunnel QUIC was not refused")
+	}
+
+	// Rate limit exhausted: the packet is still dropped, never
+	// tunnelled; only the ICMP replies stop.
+	rr, _, rback := testRouter(androidGlobal, true)
+	for i := 0; i < refusalBurst+5; i++ {
+		if rr.RouteOutbound(udpPacket(tunSrc, foreign, uint16(42000+i), 443, []byte("x"))) {
+			t.Fatalf("rate limit: packet %d was tunnelled", i)
+		}
+	}
+	if len(*rback) != refusalBurst || rr.nQUICRefused.Load() != refusalBurst+5 {
+		t.Errorf("rate limit: %d ICMP, counter %d; want %d, %d",
+			len(*rback), rr.nQUICRefused.Load(), refusalBurst, refusalBurst+5)
+	}
+	// No writeBack (adapter gone): still refused, no panic, no tunnel.
+	nr, _, _ := testRouter(androidGlobal, true)
+	nr.writeBack = nil
+	if nr.RouteOutbound(udpPacket(tunSrc, foreign, 41009, 443, []byte("x"))) {
+		t.Error("nil writeBack: QUIC was tunnelled")
+	}
+
+	// IPv6 under route.ipv6=tunnel: private and the adapter's own
+	// network tunnel/direct unrefused, other ports and TCP tunnel,
+	// switch off tunnels QUIC; only global UDP/443 is refused.
+	udp6 := func(dst string, dport uint16) []byte {
+		u := make([]byte, 8)
+		binary.BigEndian.PutUint16(u[0:], 41010)
+		binary.BigEndian.PutUint16(u[2:], dport)
+		return ipv6Packet(17, "fd09::3", dst, u)
+	}
+	vr, vdirect, vback := mkManual(androidSplit)
+	if !vr.RouteOutbound(udp6("2606:4700:4700::1111", 8443)) {
+		t.Error("v6 UDP 8443: was not tunnelled")
+	}
+	if !vr.RouteOutbound(tcp6Packet("fd09::3", "2606:4700:4700::1111", 41011, 443, tcpSYN)) {
+		t.Error("v6 TCP 443 SYN: was not tunnelled")
+	}
+	if !vr.RouteOutbound(udp6("fd09::1", 443)) {
+		t.Error("v6 own-network QUIC: was refused, want tunnelled unrefused")
+	}
+	if vr.RouteOutbound(udp6("fd00::1", 443)) || len(vdirect.pkts) != 1 {
+		t.Error("v6 private QUIC: did not go direct unrefused")
+	}
+	if !vr.RouteOutbound(tunnelled["v6 ext-header"]) {
+		t.Error("v6 extension-header UDP: was refused, want tunnelled (port unreadable)")
+	}
+	if len(*vback) != 0 || vr.nQUICRefused.Load() != 0 {
+		t.Errorf("v6 false positives: %d refusals, counter %d; want 0,0", len(*vback), vr.nQUICRefused.Load())
+	}
+	if vr.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*vback) != 1 ||
+		(*vback)[0][6] != 58 || (*vback)[0][40] != 1 || (*vback)[0][41] != 4 {
+		t.Error("v6 global QUIC: was not refused with ICMPv6 port-unreachable (type 1 code 4)")
+	}
+	vr.rejectQUIC = false
+	if !vr.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*vback) != 1 {
+		t.Error("v6 switch off: QUIC was not tunnelled")
+	}
 }
 
 // A private IPv6 destination goes direct whatever route.ipv6 says; a
@@ -1035,6 +1172,7 @@ func TestAndroidIPv6Tunnel(t *testing.T) {
 		r := newAndroidRouter(mode, routeIPv6Tunnel, newIPRanges(nil), manual, nil,
 			func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
 		r.direct = direct
+		r.rejectQUIC = true
 		r.own4 = netip.MustParsePrefix("10.9.0.0/24")
 		r.own6 = netip.MustParsePrefix("fd09::/64")
 		return r, direct, &back

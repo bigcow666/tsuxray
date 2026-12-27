@@ -30,9 +30,7 @@ type fieldDefaults struct {
 // control plane serves it as JSON (GET /config/fields) so the GUI can render a
 // per-feature form, and accepts it back (POST /config/fields) to compose the
 // TOML. The password is never sent out (HasPassword says whether there is one);
-// one sent in sets it, and none keeps the file's. The control token is
-// carried unexported so a rewrite preserves it without the form ever
-// seeing it.
+// one sent in sets it, and none keeps the file's.
 type cfgFields struct {
 	Exits []string `json:"exits"`
 	Nodes []string `json:"nodes"` // structured per-node URIs (tsubasa://…)
@@ -57,8 +55,6 @@ type cfgFields struct {
 	MaxRate     string         `json:"max_rate"`    // the uplink's speed, as 30M: what the streams yamabiko sends keep under
 	ConnWindow  string         `json:"conn_window"` // as 32M: how far downloads run ahead of what is read, all together
 	Transport   string         `json:"transport"`
-	TCPSNI      string         `json:"tcp_sni"`
-	TCPInsecure bool           `json:"tcp_insecure"`
 	Mode        string         `json:"mode"` // adapter or proxy; empty: a proxy where socks_listen is set
 	SocksListen string         `json:"socks_listen"`
 	Window      string         `json:"window"`
@@ -124,6 +120,7 @@ type cfgFields struct {
 	// stays absent, as for the names desk.
 	StreamsTCP *bool             `json:"streams_tcp,omitempty"`
 	StreamsUDP *bool             `json:"streams_udp,omitempty"`
+	StreamsH3  *bool             `json:"streams_http3,omitempty"`
 	SocksAllow []string          `json:"socks_allow,omitempty"`
 	SocksNoKey []string          `json:"socks_no_key,omitempty"`
 	SocksKeys  map[string]string `json:"socks_keys,omitempty"`
@@ -132,11 +129,14 @@ type cfgFields struct {
 	// [gateway]: absent stays absent.
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
+	MeshDir        string   `json:"mesh_dir,omitempty"`
+	MeshFind       *bool    `json:"mesh_find,omitempty"`
 	// [android]: the Android TUN split; absent stays absent, so the
 	// defaults (split, no manual rules) hold.
-	AndroidMode  string   `json:"android_mode,omitempty"`
-	AndroidRules []string `json:"android_rules,omitempty"`
-	AndroidSmart string   `json:"android_smart_domains,omitempty"`
+	AndroidMode   string   `json:"android_mode,omitempty"`
+	AndroidRules  []string `json:"android_rules,omitempty"`
+	AndroidSmart  string   `json:"android_smart_domains,omitempty"`
+	AndroidDirect string   `json:"android_direct_domains,omitempty"`
 	// The subscription the nodes were last fetched from: its address, when
 	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
 	// update replaces; nodes added by hand are not among them and stay.
@@ -146,7 +146,9 @@ type cfgFields struct {
 	// controlToken is the control-token key, preserved across a rewrite
 	// and never served: unexported, so neither direction of the JSON
 	// form carries it.
-	controlToken string
+	controlToken   string
+	viaPassword    string // preserved, never served
+	diag, failover string // old keys read-not-used, preserved across rewrite
 }
 
 // fieldsFromDoc reads a parsed config into the structured field set.
@@ -188,9 +190,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		MTU:            d.Int("mtu", 1452),
 		MaxRate:        d.Str("max-rate", ""),
 		ConnWindow:     d.Str("conn-window", ""),
-		Transport:      d.Str("transport", "udp"),
-		TCPSNI:         d.Str("tcp-sni", ""),
-		TCPInsecure:    d.Bool("tcp-insecure", false),
+		Transport:      configTransport(d),
 		Mode:           d.Str("mode", ""),
 		SocksListen:    d.Str("socks-listen", ""),
 		Window:         d.Str("window", "auto"),
@@ -209,7 +209,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		FECHARQ:        d.Bool("fec.harq", true),
 		CCEnabled:      d.Bool("cc.enabled", false),
 		ObfsEnabled:    d.Bool("obfs.enabled", false),
-		ObfsPrefix:     d.Str("obfs.prefix", "none"),
+		ObfsPrefix:     d.Str("obfs.prefix", ""),
 		Look:           lookField(d),
 		LookName:       strings.TrimSpace(d.Str("look-name", "")),
 		Domestic:       home,
@@ -239,19 +239,26 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		NamesStale:     d.Str("names.serve-stale", ""),
 		StreamsTCP:     boolField(d, "streams.tcp"),
 		StreamsUDP:     boolField(d, "streams.udp"),
+		StreamsH3:      boolField(d, "streams.http3"),
 		SocksAllow:     strsField(d, "socks.allow"),
 		SocksNoKey:     strsField(d, "socks.no-key"),
 		GatewayEnabled: boolField(d, "gateway.enabled"),
 		GatewayLAN:     strsField(d, "gateway.lan"),
+		MeshDir:        d.Str("mesh.dir", ""),
+		MeshFind:       boolField(d, "mesh.find"),
 		AndroidMode:    d.Str("android.mode", ""),
 		AndroidRules:   strsField(d, "android.rules"),
 		AndroidSmart:   d.Str("android.smart-domains", ""),
+		AndroidDirect:  d.Str("android.direct-domains", ""),
 		SubURL:         d.Str("subscription.url", ""),
 		SubUpdated:     d.Str("subscription.updated", ""),
 		SubNodes:       d.Strs("subscription.nodes"),
 		SocksKeys:      socksKeys(d),
 		Lanes:          lanesField(d),
 		controlToken:   d.Str("control-token", ""),
+		viaPassword:    d.Str("via-password", ""),
+		diag:           d.Str("diag", ""),
+		failover:       d.Str("failover", ""),
 	}
 }
 
@@ -344,6 +351,20 @@ func dnsField(d *conf.Doc) []string {
 	return append([]string{}, defaultDNS...)
 }
 
+// editFields changes the configuration by its fields. The caller holds the config
+// lock.
+func editFields(cfgPath string, change func(*cfgFields) error) error {
+	d, err := conf.ParseFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	f := fieldsFromDoc(d)
+	if err := change(&f); err != nil {
+		return err
+	}
+	return writeCheckedConfig(cfgPath, composeTOML(f, d.Str("password", "")))
+}
+
 // composeTOML renders the field set as a yamabiko.toml. password (read from the
 // existing file) is re-emitted so editing via the form never drops it.
 func composeTOML(f cfgFields, password string) string {
@@ -365,7 +386,7 @@ func composeTOML(f cfgFields, password string) string {
 	if len(f.Exits) > 0 {
 		fmt.Fprintf(&b, "exits  = %s\n", arr(f.Exits))
 	}
-	if len(f.Nodes) > 0 {
+	if len(f.Nodes) > 0 || len(f.Exits) == 0 { // an empty list says that there is to be no exit
 		fmt.Fprintf(&b, "nodes  = %s\n", arr(f.Nodes))
 	}
 	if f.Active != "" {
@@ -386,12 +407,6 @@ func composeTOML(f cfgFields, password string) string {
 		tp = "udp"
 	}
 	fmt.Fprintf(&b, "transport = %s\n", q(tp))
-	if f.TCPSNI != "" {
-		fmt.Fprintf(&b, "tcp-sni = %s\n", q(f.TCPSNI))
-	}
-	if f.TCPInsecure {
-		fmt.Fprintf(&b, "tcp-insecure = true\n")
-	}
 	if look := strings.ToLower(strings.TrimSpace(f.Look)); look != "" && look != "none" {
 		fmt.Fprintf(&b, "look = %s\n", q(look))
 	}
@@ -445,13 +460,25 @@ func composeTOML(f cfgFields, password string) string {
 	if f.controlToken != "" {
 		fmt.Fprintf(&b, "control-token = %s\n", q(f.controlToken))
 	}
+	if f.viaPassword != "" {
+		fmt.Fprintf(&b, "via-password = %s\n", q(f.viaPassword))
+	}
+	if f.diag != "" {
+		fmt.Fprintf(&b, "diag = %s\n", q(f.diag))
+	}
+	if f.failover != "" {
+		fmt.Fprintf(&b, "failover = %s\n", q(f.failover))
+	}
 	fmt.Fprintf(&b, "\n[fec]\nenabled = %v\ngen = %d\nmin = %d\n", f.FECEnabled, f.FECGen, f.FECMin)
 	if f.FECTarget != 0 { // unset stays unset, so the default applies
 		fmt.Fprintf(&b, "target = %v\n", f.FECTarget)
 	}
 	fmt.Fprintf(&b, "harq = %v\n", f.FECHARQ) // on unless turned off, so an off must be written out
 	fmt.Fprintf(&b, "\n[cc]\nenabled = %v\n", f.CCEnabled)
-	fmt.Fprintf(&b, "\n[obfs]\nenabled = %v\nprefix = %s\n", f.ObfsEnabled, q(f.ObfsPrefix))
+	fmt.Fprintf(&b, "\n[obfs]\nenabled = %v\n", f.ObfsEnabled)
+	if f.ObfsPrefix != "" { // unset it goes by the wire
+		fmt.Fprintf(&b, "prefix = %s\n", q(f.ObfsPrefix))
+	}
 	fmt.Fprintf(&b, "\n[route]\n")
 	if home := strings.ToLower(strings.TrimSpace(f.Domestic)); home != "" { // left out, it is the default
 		fmt.Fprintf(&b, "domestic = %s\n", q(home))
@@ -501,13 +528,16 @@ func composeTOML(f cfgFields, password string) string {
 			fmt.Fprintf(&b, "serve-stale = %s\n", q(v))
 		}
 	}
-	if f.StreamsTCP != nil || f.StreamsUDP != nil {
+	if f.StreamsTCP != nil || f.StreamsUDP != nil || f.StreamsH3 != nil {
 		b.WriteString("\n[streams]\n")
 		if f.StreamsTCP != nil {
 			fmt.Fprintf(&b, "tcp = %v\n", *f.StreamsTCP)
 		}
 		if f.StreamsUDP != nil {
 			fmt.Fprintf(&b, "udp = %v\n", *f.StreamsUDP)
+		}
+		if f.StreamsH3 != nil {
+			fmt.Fprintf(&b, "http3 = %v\n", *f.StreamsH3)
 		}
 	}
 	if f.SocksAllow != nil || f.SocksNoKey != nil {
@@ -528,7 +558,16 @@ func composeTOML(f cfgFields, password string) string {
 			fmt.Fprintf(&b, "lan = %s\n", arr(f.GatewayLAN))
 		}
 	}
-	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" {
+	if f.MeshDir != "" || f.MeshFind != nil {
+		b.WriteString("\n[mesh]\n")
+	}
+	if f.MeshFind != nil {
+		fmt.Fprintf(&b, "find = %v\n", *f.MeshFind)
+	}
+	if f.MeshDir != "" {
+		fmt.Fprintf(&b, "dir = %s\n", q(f.MeshDir))
+	}
+	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" || strings.TrimSpace(f.AndroidDirect) != "" {
 		b.WriteString("\n[android]\n")
 		if v := strings.TrimSpace(f.AndroidMode); v != "" {
 			fmt.Fprintf(&b, "mode = %s\n", q(v))
@@ -538,6 +577,9 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if v := strings.TrimSpace(f.AndroidSmart); v != "" {
 			fmt.Fprintf(&b, "smart-domains = %s\n", q(v))
+		}
+		if v := strings.TrimSpace(f.AndroidDirect); v != "" {
+			fmt.Fprintf(&b, "direct-domains = %s\n", q(v))
 		}
 	}
 	if len(f.Lanes) > 0 {

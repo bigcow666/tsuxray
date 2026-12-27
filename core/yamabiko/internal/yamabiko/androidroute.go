@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/AFK-in-RL/tsubasa/nat"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
+	"github.com/AFK-in-RL/yamabiko/internal/nat"
 )
 
 // The Android TUN router: the PacketRouter of RunAndroidTun. The desktop
@@ -81,11 +81,17 @@ import (
 // core started is only as direct as its address is.
 //
 // QUIC (UDP to port 443) bound for the tunnel is refused here with an ICMP
-// port-unreachable in split and global mode, so the application falls back
-// to TCP at once: tunnelled QUIC rides the stream layer badly and its
-// congestion control fights the tunnel's. QUIC placed direct — a domestic
-// or learned address in split mode, a private address anywhere, and
-// everything in direct mode — is untouched.
+// port-unreachable in split and global mode when streams.http3 is false
+// (the app's reject-QUIC switch, default off; androidtun reads the
+// key, missing = allow), so the
+// application falls back to TCP at once: tunnelled
+// QUIC rides the stream layer badly and its congestion control fights the
+// tunnel's. This is stronger than the official Version Negotiation in
+// streamroute (http3.go), which answers only a >=1200-byte QUIC Initial
+// and only where the streams engine runs; the ICMP refusal covers every
+// tunnel-bound UDP/443 packet, Initial or not. QUIC placed direct — a
+// domestic or learned address in split mode, a private address anywhere,
+// and everything in direct mode — is untouched.
 //
 // IPv6 follows route.ipv6. A private IPv6 destination — loopback,
 // link-local, a unique-local (ULA) address — goes to the direct engine:
@@ -421,6 +427,7 @@ type androidRouter struct {
 	own4, own6 netip.Prefix
 	direct     injector           // the direct engine
 	streams    *streamRouter      // nil: tunnelled TCP stays packets
+	rejectQUIC bool               // streams.http3=false: ICMP-refuse tunnel QUIC
 	writeBack  func([]byte) error // to the adapter: IPv6 refusals
 	ranges     *ipRanges
 	manual     *manualRules
@@ -457,16 +464,16 @@ type androidRouter struct {
 	refuseHeldBlock  int
 	refuseHeldOrphan int
 
-	nDirect, nTunnel, nDrop, nLearned    atomic.Uint64
+	nDirect, nTunnel, nDrop, nLearned atomic.Uint64
 	// Single-flow fast path: the download's ACK stream is one tuple
 	// repeated; remembering its proxy verdict skips the orphan,
 	// DNS-steer and placement passes (3 parses, 2 map+lock, 3 clock
 	// reads) per ACK. Refreshed through the full path every 10s so
 	// flow last-seen/sweep semantics are unchanged. Guarded by mu;
 	// only plain ACK/data packets take it, never SYN/FIN/RST.
-	fastKey   flowKey
-	fastAt    time.Time
-	fastValid bool
+	fastKey                              flowKey
+	fastAt                               time.Time
+	fastValid                            bool
 	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
 }
 
@@ -926,7 +933,7 @@ func (r *androidRouter) sweepSteers() {
 // whether it did. A private destination is never refused: it is this
 // network's own, wherever the mode would have sent it.
 func (r *androidRouter) refuseQUIC(pkt []byte, dst netip.Addr) bool {
-	if privateRanges.contains(dst) {
+	if !r.rejectQUIC || privateRanges.contains(dst) {
 		return false
 	}
 	if dport, _, ok := udpDstPort(pkt); !ok || dport != 443 {
@@ -1040,12 +1047,14 @@ func (r *androidRouter) route6(pkt []byte) bool {
 // rule and QUIC refusal as tunnelled IPv4: a TCP packet with no SYN for
 // a connection this router never saw is a previous run's pooled socket
 // and is reset at once; UDP to port 443 is refused so the application
-// falls back to TCP. A SYN records the flow, as injectDirect6 does.
+// falls back to TCP, a private destination never (as IPv4: the adapter's
+// own network and a manual-proxy private address tunnel unrefused). A SYN
+// records the flow, as injectDirect6 does.
 func (r *androidRouter) tunnel6(pkt []byte, dst netip.Addr) bool {
 	if r.orphan6(pkt, dst, names.Proxy) {
 		return false
 	}
-	if dport, _, ok := udpDstPort(pkt); ok && dport == 443 {
+	if dport, _, ok := udpDstPort(pkt); ok && dport == 443 && r.rejectQUIC && !isPrivate6(dst) {
 		r.nDrop.Add(1)
 		r.nQUICRefused.Add(1)
 		r.logRefusal("QUIC", dst)

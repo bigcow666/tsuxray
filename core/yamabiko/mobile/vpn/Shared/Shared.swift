@@ -9,12 +9,6 @@ enum Shared {
   /// (MobileDeriveKeys), which the extension must not derive itself.
   static let configKey = "config"
   static let keysKey = "keys"
-
-  /// What the Go runtime in the extension is told to keep within, in
-  /// megabytes. The system stops a packet tunnel extension that passes its
-  /// allowance, which developers report as about 50 MB; this figure is a
-  /// guess some way under that and has not been tried on a device.
-  static let memoryLimitMB = 36
 }
 
 /// What the application asks its extension (handleAppMessage), as JSON.

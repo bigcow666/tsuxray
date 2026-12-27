@@ -38,11 +38,6 @@ tun-addr = "10.9.0.2/24"
 	if err := validateYamabikoDoc(mustDoc(t, base+`conn-window = "64M"`+"\n")); err != nil {
 		t.Fatalf("conn-window should validate: %v", err)
 	}
-	// Settings 310 removed (cc.compete, and the old client's failover/diag)
-	// are read and not used: a file that still has them starts as before.
-	if err := validateYamabikoDoc(mustDoc(t, base+"failover = \"5s\"\ndiag = true\n[cc]\ncompete = true\n")); err != nil {
-		t.Fatalf("a config with removed settings should validate: %v", err)
-	}
 	for _, bad := range []string{"64", "128K", "1.5M", "-1M"} {
 		if err := validateYamabikoDoc(mustDoc(t, base+`conn-window = "`+bad+`"`+"\n")); err == nil {
 			t.Fatalf("a conn-window of %q validated", bad)
@@ -330,10 +325,10 @@ tun-addr = "10.9.0.2/24"
 `
 	for name, extra := range map[string]string{
 		"the look with its name":                                       "look = \"quic\"\nlook-name = \"www.example.org\"\n",
-		"the TLS look over tcp":                                        "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\n",
+		"the TLS look of the TCP channel, read as UDP's":               "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\ntcp-sni = \"www.example.org\"\ntcp-insecure = \"yes\"\n",
 		"the TLS look under TCP headers":                               "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n",
 		"the look named for UDP where TCP headers are the fallback":    "look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp-auto\"\n",
-		"the look named for UDP where TCP is the fallback":             "look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"auto\"\n",
+		"the look named for UDP where the TCP channel was next":        "look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"auto\"\n",
 		"no look, written none":                                        "look = \"none\"\n",
 		"a name kept without the look, as a form keeps what was typed": "look = \"none\"\nlook-name = \"www.example.org\"\n",
 	} {
@@ -343,10 +338,8 @@ tun-addr = "10.9.0.2/24"
 	}
 	for name, tc := range map[string]struct{ extra, want string }{
 		"the look without a name":         {"look = \"quic\"\n", "look-name"},
-		"the QUIC look over tcp":          {"look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\n", `which is "tls"`},
-		"the TLS look over udp":           {"look = \"tls\"\nlook-name = \"www.example.org\"\n", `which is "quic"`},
+		"the TLS look with UDP first":     {"look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp-auto\"\n", `which is "quic"`},
 		"the QUIC look under TCP headers": {"look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n", `which is "tls"`},
-		"a look and a TLS of its own":     {"look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\ntcp-sni = \"www.example.org\"\n", "tcp-sni"},
 		"the look and the obfuscation":    {"look = \"quic\"\nlook-name = \"www.example.org\"\n[obfs]\nenabled = true\n", "obfuscation"},
 		"a look that is not one":          {"look = \"http\"\nlook-name = \"www.example.org\"\n", "look"},
 	} {

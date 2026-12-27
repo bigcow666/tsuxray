@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/ferry"
 )
 
 // SOCKS5 UDP ASSOCIATE (RFC 1928, section 7). The client asks over its TCP
@@ -27,13 +29,9 @@ import (
 // (FRAG not 0) are dropped, as most proxies do.
 
 const (
-	// A destination quiet this long is let go. Five minutes, as the
-	// netstack relay keeps: rarer-speaking long-lived UDP (calls on
-	// hold, push) was cut at two and had to reconnect. Held targets
-	// are bounded by udpMaxTargets per association.
-	udpIdle       = 5 * time.Minute
-	udpMaxTargets = 256 // destinations one association may have at once
-	udpQueue      = 64  // datagrams waiting for a destination's connection
+	udpIdle       = 2 * time.Minute // a destination quiet this long is let go
+	udpMaxTargets = 256             // destinations one association may have at once
+	udpQueue      = 64              // datagrams waiting for a destination's connection
 )
 
 // udpAssociate answers a UDP ASSOCIATE and relays until the TCP connection
@@ -51,6 +49,7 @@ func (s *Server) udpAssociate(ctx context.Context, c net.Conn, br *bufio.Reader,
 		return
 	}
 	defer pc.Close()
+	ferry.MakeRoom(pc)
 	bnd := pc.LocalAddr().(*net.UDPAddr)
 	rep := appendSocksAddr([]byte{0x05, 0x00, 0x00}, addrString(bnd.IP), bnd.Port)
 	if _, err := c.Write(rep); err != nil {

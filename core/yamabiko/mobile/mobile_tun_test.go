@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -31,10 +32,39 @@ func TestStartTunUseStop(t *testing.T) {
 	const password = "a test password, not used anywhere else"
 	t.Setenv("TSUBASA_PASSWORD", "")
 
+	// 312 removed the single-TCP tunnel; this test now needs UDP loopback.
+	// Some sandboxes block UDP entirely: probe and skip honestly there.
+	{
+		echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Skipf("no UDP loopback: %v", err)
+		}
+		go func() {
+			b := make([]byte, 64)
+			n, a, e := echo.ReadFromUDP(b)
+			if e == nil {
+				_, _ = echo.WriteToUDP(b[:n], a)
+			}
+		}()
+		c, err := net.DialUDP("udp", nil, echo.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			echo.Close()
+			t.Skipf("no UDP loopback: %v", err)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c.Write([]byte("ping"))
+		b := make([]byte, 64)
+		_, err = c.Read(b)
+		c.Close()
+		echo.Close()
+		if err != nil {
+			t.Skipf("UDP loopback blocked in this sandbox: %v", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// A stream (TCP) exit: this sandbox cannot send UDP at all.
-	srvLn, err := net.Listen("tcp", "127.0.0.1:0")
+	srvLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +74,7 @@ func TestStartTunUseStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sink.Close()
-	go relay.NewStreamServer(srvLn, sink.LocalAddr().(*net.UDPAddr), relay.Config{
+	go relay.NewServer(srvLn, sink.LocalAddr().(*net.UDPAddr), relay.Config{
 		PSK: crypto.DerivePSK(password), Win: sizing.Window{}, MaxWire: 1452, Policy: sizing.Auto, Streams: true,
 	}).Run(ctx)
 
@@ -55,8 +85,8 @@ func TestStartTunUseStop(t *testing.T) {
 	defer unix.Close(pair[0])
 	defer unix.Close(pair[1])
 	fd := int64(pair[1])
-	config := fmt.Sprintf("exits = [\"test=%s\"]\npassword = %q\ntun-addr = \"172.19.0.1/30\"\ntransport = \"tcp\"\nwindow = \"none\"\ncalibrate = false\n\n[android]\nmode = \"split\"\n",
-		srvLn.Addr(), password)
+	config := fmt.Sprintf("exits = [\"test=%s\"]\npassword = %q\ntun-addr = \"172.19.0.1/30\"\ntransport = \"udp\"\nwindow = \"none\"\ncalibrate = false\n\n[android]\nmode = \"split\"\n",
+		srvLn.LocalAddr(), password)
 	p := &fakeProtector{}
 
 	if TunRunning() || Running() {
@@ -87,7 +117,7 @@ func TestStartTunUseStop(t *testing.T) {
 	if err := Start(config); err == nil {
 		t.Fatal("Start while the TUN runs returned no error")
 	}
-	if l := Logs(); !strings.Contains(l, "transport=tcp") ||
+	if l := Logs(); !strings.Contains(l, "transport=udp") ||
 		!strings.Contains(l, "android TUN up") {
 		t.Fatalf("the log kept for the application does not say the TUN came up:\n%s", l)
 	}

@@ -32,11 +32,27 @@ func TestRunAndroidTun(t *testing.T) {
 	const password = "a test password, not used anywhere else"
 	t.Setenv("TSUBASA_PASSWORD", "")
 
+
+	// 312 removed the single-TCP tunnel; this test now needs UDP loopback.
+	// Some sandboxes block UDP entirely: probe and skip honestly there.
+	{
+		echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil { t.Skipf("no UDP loopback: %v", err) }
+		go func() { b := make([]byte, 64); n, a, e := echo.ReadFromUDP(b); if e == nil { _, _ = echo.WriteToUDP(b[:n], a) } }()
+		c, err := net.DialUDP("udp", nil, echo.LocalAddr().(*net.UDPAddr))
+		if err != nil { echo.Close(); t.Skipf("no UDP loopback: %v", err) }
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c.Write([]byte("ping"))
+		b := make([]byte, 64)
+		_, err = c.Read(b)
+		c.Close(); echo.Close()
+		if err != nil { t.Skipf("UDP loopback blocked in this sandbox: %v", err) }
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// A stream (TCP) exit: this sandbox cannot send UDP at all, and the
 	// auto transport's fall back to TCP is part of what is under test.
-	srvLn, err := net.Listen("tcp", "127.0.0.1:0")
+	srvLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +62,7 @@ func TestRunAndroidTun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sink.Close()
-	go relay.NewStreamServer(srvLn, sink.LocalAddr().(*net.UDPAddr), relay.Config{
+	go relay.NewServer(srvLn, sink.LocalAddr().(*net.UDPAddr), relay.Config{
 		PSK: crypto.DerivePSK(password), Win: sizing.Window{}, MaxWire: 1452, Policy: sizing.Auto, Streams: true,
 	}).Run(ctx)
 
@@ -106,8 +122,8 @@ func TestRunAndroidTun(t *testing.T) {
 	}
 	// The application's config as it stands today: socks-listen still in
 	// it, no android section. Both must be taken in stride.
-	config := fmt.Sprintf("exits = [\"test=%s\"]\npassword = %q\nsocks-listen = \"127.0.0.1:1\"\ntun-addr = \"172.19.0.1/30\"\ntransport = \"auto\"\npaths = 4\ncontrol = %q\nwindow = \"none\"\ncalibrate = false\nverbose = true\n\n[streams]\ntcp = true\n\n[route]\ndirect = [%q]\n",
-		srvLn.Addr(), password, control, own+"/32")
+	config := fmt.Sprintf("exits = [\"test=%s\"]\npassword = %q\nsocks-listen = \"127.0.0.1:1\"\ntun-addr = \"172.19.0.1/30\"\ntransport = \"udp\"\npaths = 4\ncontrol = %q\nwindow = \"none\"\ncalibrate = false\nverbose = true\n\n[streams]\ntcp = true\n\n[route]\ndirect = [%q]\n",
+		srvLn.LocalAddr(), password, control, own+"/32")
 
 	runCtx, stopRun := context.WithCancel(context.Background())
 	ready := make(chan struct{}, 1)

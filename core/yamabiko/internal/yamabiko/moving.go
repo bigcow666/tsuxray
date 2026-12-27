@@ -3,11 +3,12 @@
 package yamabiko
 
 import (
+	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -18,7 +19,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
 	"github.com/AFK-in-RL/tsubasa/subscribe"
 )
 
@@ -32,21 +32,40 @@ type movingParts struct {
 	active    string
 	exitNames []string
 	addrs     []*net.UDPAddr // the exits, in order
-	pinned    []*net.UDPAddr // outside the tunnel since the start
+	servers   *addrSet       // outside the tunnel since the start; and those that are kept there since
 	keepalive time.Duration
-	via       []byte // exits 形态官方加密链链密钥, 空=直连
-	hosts     func() *netcfg.HostRoutes // the names desk's single-address routes, if it runs
+	via       []byte                    // exits 形态官方加密链链密钥 (via-password), 空=直连
+	hosts     func() *netcfg.HostRoutes // routes for single addresses, which the names desk has too
 	devName   string
 	// systemAdapter: the adapter is the system's, as a phone's VPN service
 	// has it. The system keeps this program's own sockets outside it, so a
 	// server needs no route to stay outside, and this program has none to give.
 	systemAdapter bool
+	known         map[string]*net.UDPAddr // the nodes' servers as they were resolved at the start: with such an adapter, whose names these are to be asked of
 }
 
-// newMovingTunnel wraps the first client so that the run can move: between
+// addrSet is a set of addresses, kept and asked at once by several.
+type addrSet struct{ sync.Map }
+
+func newAddrSet(list []*net.UDPAddr) *addrSet {
+	s := new(addrSet)
+	for _, a := range list {
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			s.Store(ip.Unmap(), true)
+		}
+	}
+	return s
+}
+
+func (s *addrSet) has(a netip.Addr) bool {
+	_, ok := s.Load(a)
+	return ok
+}
+
+// newMovingTunnel is a client that can move while the run lasts: between
 // the exits (one password and transport), or between the nodes (each its
 // own), as the config has them.
-func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, port *tunPort, cancel context.CancelFunc, p movingParts) *liveClient {
+func newMovingTunnel(ctx context.Context, mux *tunMux, p movingParts) *liveClient {
 	names := slices.Clone(p.exitNames)
 	if p.haveNode {
 		names = names[:0]
@@ -54,17 +73,10 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 			names = append(names, n.Name)
 		}
 	}
-	l := newLiveClient(ctx, mux, names, p.haveNode, first, port, cancel, p.active)
-	insecure := p.doc.Bool("tcp-insecure", false)
+	l := newLiveClient(ctx, mux, names, p.haveNode, p.active)
+	l.chosen = !p.haveNode || strings.TrimSpace(p.doc.Str("active", "")) != "" // the exits try one another by themselves
 
 	var pinMu sync.Mutex
-	pinned := map[netip.Addr]bool{}
-	for _, a := range p.pinned {
-		if ip, ok := netip.AddrFromSlice(a.IP); ok {
-			pinned[ip.Unmap()] = true
-		}
-	}
-	var own *netcfg.HostRoutes // when the names desk keeps none
 	pin := func(a *net.UDPAddr) error {
 		ip, ok := netip.AddrFromSlice(a.IP)
 		if !ok {
@@ -73,40 +85,37 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 		ip = ip.Unmap()
 		pinMu.Lock()
 		defer pinMu.Unlock()
-		if pinned[ip] || p.systemAdapter {
+		if p.systemAdapter || p.servers.has(ip) || netcfg.Near(p.devName, ip) {
 			return nil
 		}
 		if !ip.Is4() {
 			return fmt.Errorf("%v was not resolvable at the start, and an IPv6 server can only be kept outside the tunnel then: restart to use it", ip)
 		}
-		h := p.hosts()
-		if h == nil {
-			if own == nil {
-				var err error
-				if own, err = netcfg.NewHostRoutes(p.devName); err != nil {
-					return err
-				}
-				context.AfterFunc(ctx, own.Close)
-			}
-			h = own
-		}
-		if err := h.Set(ip, false); err != nil {
+		if err := p.hosts().Set(ip, false); err != nil && !errors.Is(err, netcfg.ErrHostRouteTaken) { // one that is there leads outside too
 			return err
 		}
-		pinned[ip] = true
+		p.servers.Store(ip, true)
 		return nil
 	}
+	l.pin = pin
 
 	if p.haveNode {
-		l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
-			nodes := p.nodes
-			if p.cfgPath != "" { // as the config says now: a subscription may have changed it
+		nodesNow := func() []subscribe.Node { // as the config says now: a subscription may have changed it
+			if p.cfgPath != "" {
 				if d, err := conf.ParseFile(p.cfgPath); err == nil {
 					if ns, err := nodesFromDoc(d); err == nil {
-						nodes = ns
+						return ns
 					}
 				}
 			}
+			return p.nodes
+		}
+		l.links = func() map[netip.AddrPort][]string {
+			nodes := nodesNow()
+			return linksOf(nodes, resolveNodes(ctx, nodes))
+		}
+		l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
+			nodes := nodesNow()
 			i := slices.IndexFunc(nodes, func(n subscribe.Node) bool { return n.Name == name })
 			if i < 0 {
 				return nil, 0, errors.New("no such node in the config")
@@ -115,9 +124,12 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 			if err := nb.Cfg.Validate(); err != nil {
 				return nil, 0, err
 			}
-			a, err := net.ResolveUDPAddr("udp", nb.Addr)
-			if err != nil {
-				return nil, 0, err
+			a := p.known[nb.Addr]
+			if a == nil {
+				var err error
+				if a, err = net.ResolveUDPAddr("udp", nb.Addr); err != nil {
+					return nil, 0, err
+				}
 			}
 			if err := pin(a); err != nil {
 				return nil, 0, err
@@ -125,10 +137,25 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 			if err := wireOutside(nb.Cfg.Control, a, p.devName); err != nil {
 				return nil, 0, err
 			}
+			nb.Cfg.Also = slices.DeleteFunc(nb.Cfg.Also, func(a netip.AddrPort) bool {
+				err := pin(net.UDPAddrFromAddrPort(a))
+				if err != nil {
+					log.Printf("yamabiko: node %q goes without its way by %v: %v", name, a, err)
+				}
+				return err != nil
+			})
 			log.Printf("yamabiko: reaching node %q via %s (transport=%s obfs=%v)", name, a, nodes[i].Transport, nb.Cfg.Obfs)
-			return nodeClient(nb, a, port, insecure, p.keepalive), slices.Index(names, name), nil
+			return nodeClient(nb, a, port, p.keepalive), slices.Index(names, name), nil
 		}
 		return l
+	}
+	l.links = func() map[netip.AddrPort][]string {
+		at := map[netip.AddrPort][]string{}
+		for i, a := range p.addrs {
+			to := netip.AddrPortFrom(a.AddrPort().Addr().Unmap(), uint16(a.Port))
+			at[to] = append(at[to], names[i])
+		}
+		return at
 	}
 	l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
 		i := slices.Index(p.exitNames, name)
@@ -141,33 +168,34 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 		if err := wireOutside(p.cfg.Control, rot[0], p.devName); err != nil {
 			return nil, 0, err
 		}
-		if _, ok := first.(*relay.StreamClient); ok {
-			var tlsConf *tls.Config
-			if sni := strings.TrimSpace(p.doc.Str("tcp-sni", "")); sni != "" {
-				tlsConf = streamconn.ClientTLSConfig(sni, insecure)
-			}
-			return relay.NewStreamPacketClient(port, relay.StreamDialerControl(rot[0].String(), tlsConf, p.cfg.Control), p.cfg), i, nil
-		}
 		return exitsClient(port, rot, p.cfg, p.keepalive, p.via), i, nil
 	}
 	return l
 }
 
-// nodeClient is the client for a node at a resolved address.
-func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, insecure bool, keepalive time.Duration) relay.Transport {
-	if nb.UseTCP {
-		var tlsConf *tls.Config
-		if nb.SNI != "" {
-			tlsConf = streamconn.ClientTLSConfig(nb.SNI, insecure)
+// linksOf is the nodes by the addresses their links go to, their servers resolved. A link by way
+// of relays goes to the first of those, and says nothing of where its server is.
+func linksOf(nodes []subscribe.Node, servers map[string]*net.UDPAddr) map[netip.AddrPort][]string {
+	at := map[netip.AddrPort][]string{}
+	for _, n := range nodes {
+		a := servers[n.Server]
+		if a == nil || n.Via != "" {
+			continue
 		}
-		// The resolved address, which the routes keep outside the tunnel:
-		// resolving the name again on a reconnect could give one they do not.
-		return relay.NewStreamPacketClient(port, relay.StreamDialerControl(a.String(), tlsConf, nb.Cfg.Control), nb.Cfg)
+		for _, w := range append(n.Ways(), a.AddrPort()) {
+			to := netip.AddrPortFrom(w.Addr().Unmap(), cmp.Or(w.Port(), uint16(a.Port)))
+			at[to] = append(at[to], n.Name)
+		}
 	}
+	return at
+}
+
+// nodeClient is the client for a node at a resolved address.
+func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, keepalive time.Duration) relay.Transport {
 	if w := relay.ObfsWarning(nb.Cfg.Obfs || nb.Cfg.Look != "", a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)
 	}
-	if w := relay.FakeTCPWarning(nb.Cfg.Transport, nb.Cfg.Obfs, nb.Cfg.ObfsPrefix, nb.Cfg.Look, a.String()); w != "" {
+	if w := relay.PrefixWarning(nb.Cfg.Transport, nb.Cfg.Obfs, nb.Cfg.ObfsPrefix, nb.Cfg.Look, a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)
 	}
 	if nb.Via != nil {
@@ -194,19 +222,16 @@ func exitsClient(port relay.PacketIO, addrs []*net.UDPAddr, cfg relay.Config, ke
 	return relay.NewPacketClient(port, addrs, cfg, keepalive)
 }
 
-// resolveNodes resolves every node but the active one (resolved already), in
-// three seconds at most: those that do not resolve now are kept outside the
-// tunnel by a single-address route if the run moves to them.
-func resolveNodes(ctx context.Context, nodes []subscribe.Node, active string) []*net.UDPAddr {
+// resolveNodes resolves the nodes' servers, in three seconds at most: those
+// that do not resolve now are kept outside the tunnel by a single-address
+// route if the run moves to them.
+func resolveNodes(ctx context.Context, nodes []subscribe.Node) map[string]*net.UDPAddr {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var mu sync.Mutex
-	var out []*net.UDPAddr
+	out := map[string]*net.UDPAddr{}
 	var wg sync.WaitGroup
 	for _, n := range nodes {
-		if n.Name == active {
-			continue
-		}
 		wg.Add(1)
 		go func(server string) {
 			defer wg.Done()
@@ -230,10 +255,28 @@ func resolveNodes(ctx context.Context, nodes []subscribe.Node, active string) []
 				return
 			}
 			mu.Lock()
-			out = append(out, a)
+			out[server] = a
 			mu.Unlock()
 		}(n.Server)
 	}
 	wg.Wait()
+	return out
+}
+
+var ipv6WayOut = netcfg.IPv6WayOut // a test's
+
+// nodeAddrs is the addresses of the nodes' servers that resolve now, and of the further
+// ways to them (also= in a link): of IPv6 where this host has it by another interface than
+// tunName. Elsewhere no route can be made to one, and one such node kept all from starting.
+func nodeAddrs(ctx context.Context, nodes []subscribe.Node, tunName string) []*net.UDPAddr {
+	out := slices.Collect(maps.Values(resolveNodes(ctx, nodes)))
+	for _, n := range nodes {
+		for _, w := range n.Ways() {
+			out = append(out, net.UDPAddrFromAddrPort(w))
+		}
+	}
+	if _, six := ipv6WayOut(tunName); !six {
+		out = slices.DeleteFunc(out, func(a *net.UDPAddr) bool { return a.IP.To4() == nil })
+	}
 	return out
 }

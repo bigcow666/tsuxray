@@ -17,8 +17,8 @@ tunnel is what the trial's own screen fetches.
 Beside the trial, `tunnel.go` and `vpn/` are yamabiko as the system's VPN
 service on iOS, so that every application's traffic goes through the tunnel
 and goes on in the background. The Go side is tested here; the application
-and its extension are compiled by the continuous build, and have **run on one
-phone, for a short while**. See [vpn/README.md](vpn/README.md).
+and its extension are compiled by the continuous build, and are **in use on one
+phone**. See [vpn/README.md](vpn/README.md).
 
 ## Building
 
@@ -84,11 +84,12 @@ identity that the phone trusts. Two ordinary ways:
   signs with that membership's key and sends the build to TestFlight. That job
   is not written yet; it needs the account first.
 
-CI's `ios` job builds the application for every commit, not signed
-(`yamabiko-trial-unsigned.ipa`, kept with the run). It is for the holder of
-such an identity to sign; unsigned, a phone does not install it. The release
-page carried it once and no longer does: the VPN application's package took
-its place there (see [vpn/README.md](vpn/README.md)).
+CI's `ios` job builds the application when something in `mobile/` changes, or
+when asked to, not signed (`yamabiko-trial-unsigned.ipa`, kept with the run).
+It is for the holder of such an identity to sign; unsigned, a phone does not
+install it. The release page carried it once and no longer does: the VPN
+application's package took its place there (see
+[vpn/README.md](vpn/README.md)).
 
 ## The configuration
 
