@@ -51,7 +51,7 @@ class Fake {
       theme: buildTheme(const Look(0, false)),
       home: Scaffold(
           body: DevicesView(
-        load: () async => keys,
+        load: ([_]) async => keys,
         add: (n) async {
           if (names.contains(n)) {
             throw 'there is a key named "$n" already: revoke it first to make '
@@ -406,8 +406,8 @@ void main() {
     addTearDown(api.close);
 
     expect((await api.socksKeys()).keys.single.name, 'phone');
-    await api.socksKeys('POST', 'tv & more');
-    await api.socksKeys('DELETE', 'tv');
+    await api.setKey('tv & more', revoke: false);
+    await api.setKey('tv', revoke: true);
     expect(await api.socksQr('tv & more', 1), [137, 80, 78, 71]);
     expect(seen, [
       'GET /socks/keys {}',
@@ -416,7 +416,7 @@ void main() {
       'GET /socks/qr {"name":"tv & more","i":"1"}',
     ]);
     // A refusal is thrown as the core worded it.
-    await expectLater(api.socksKeys('POST', 'bad name'),
+    await expectLater(api.setKey('bad name', revoke: false),
         throwsA("a key's name is letters, digits, - and _"));
   });
 }

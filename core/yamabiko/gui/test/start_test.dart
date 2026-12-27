@@ -2,12 +2,14 @@
 
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yamabiko_gui/core.dart';
 import 'package:yamabiko_gui/firststart.dart';
+import 'package:yamabiko_gui/joining.dart';
 import 'package:yamabiko_gui/logs.dart';
 import 'package:yamabiko_gui/main.dart';
 import 'package:yamabiko_gui/rail.dart';
@@ -38,9 +40,13 @@ class Starter extends CoreLauncher {
   @override
   Future<String> version() async => '310.40';
   @override
-  Future<void> start() async => _do('start');
+  Future<CoreLauncher> start() async {
+    _do('start');
+    return this;
+  }
+
   @override
-  Future<CoreLauncher> install({String? from}) async {
+  Future<CoreLauncher> install({String? from, bool withSystem = true}) async {
     _do('install $from');
     return Starter(did, service: true, up: up);
   }
@@ -61,6 +67,7 @@ class Starter extends CoreLauncher {
 
 void main() {
   late List<String> did;
+  final asked = <Object?>[]; // to come in by
   late Map<String, dynamic> status;
   late bool alive;
   late Api api;
@@ -74,6 +81,10 @@ void main() {
         return http.Response(jsonEncode(status), 200);
       }
       if (r.method == 'POST') did.add('POST ${r.url.path}?${r.url.query}');
+      if (r.url.path == '/mesh/join') asked.add(jsonDecode(r.body));
+      if (r.url.path.startsWith('/mesh')) {
+        return http.Response('{"state": "off"}', 200);
+      }
       return http.Response('[]', 200);
     }));
     addTearDown(api.close);
@@ -118,6 +129,58 @@ void main() {
     expect(find.byType(FirstStart), findsNothing);
     expect(find.byType(StationSign), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'an invitation is taken as soon as there is a yamabiko to take it',
+      (tester) async {
+    final was = systemName;
+    systemName = 'study.lan';
+    addTearDown(() => systemName = was);
+    for (final pasted in [' tsubasa-share:AAAA \n', null]) {
+      did.clear();
+      asked.clear();
+      alive = false;
+      await open(tester, Starter(did, first: true, up: () => alive = true));
+      if (pasted != null) {
+        await tester.enterText(
+            find.byKey(const ValueKey('first-link')), pasted);
+        await tester.pump();
+      }
+      final by =
+          find.byKey(ValueKey(pasted == null ? 'first-none' : 'first-begin'));
+      await tester.ensureVisible(by);
+      await tester.tap(by);
+      await settle(tester);
+      // It begins without a server either way, on the page of one's machines.
+      expect(did.first, 'begin  jp true');
+      expect(find.byType(Beginning), findsOneWidget);
+      expect(asked, [
+        if (pasted != null) {'line': 'tsubasa-share:AAAA', 'name': 'study'}
+      ]);
+      // Another page and back: a line is taken once.
+      await tester.tap(find.byType(TopTab).at(0));
+      await settle(tester);
+      await tester.tap(find.byType(TopTab).at(1));
+      await settle(tester);
+      expect(asked, hasLength(pasted == null ? 0 : 1));
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('on a Mac it starts with the system only where that is chosen',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    await open(tester, Starter(did, first: true, up: () => alive = true));
+    expect(find.text('Start with macOS'), findsOneWidget);
+    await tester.enterText(
+        find.byKey(const ValueKey('first-link')), 'tsubasa://pw@a:1');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('first-begin')));
+    await settle(tester);
+    expect(did, ['begin tsubasa://pw@a:1 jp false']);
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('where it cannot start with the system, none is offered',
@@ -197,7 +260,7 @@ void main() {
         theme: buildTheme(const Look(0, false)),
         home: Scaffold(
             body: LogsView(
-                read: (after) async => gone
+                read: (after, {wait = false}) async => gone
                     ? throw 'refused'
                     : LogPage(1, [if (after < 1) const LogLine(1, 'up again')]),
                 onDisk: () async => ['panic: as a bug would']))));

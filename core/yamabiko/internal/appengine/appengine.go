@@ -15,7 +15,6 @@ package appengine
 import (
 	"net/netip"
 	"sync/atomic"
-	"time"
 
 	"github.com/AFK-in-RL/yamabiko/internal/approute"
 )
@@ -80,13 +79,6 @@ func (e *Engine) RouteInbound(pkt []byte) bool {
 		e.dns.Reply(pkt)
 	}
 	return true
-}
-
-// Maintain expires idle DNS state; call it periodically.
-func (e *Engine) Maintain(maxIdle time.Duration) {
-	if e.dns != nil {
-		e.dns.Cleanup(maxIdle)
-	}
 }
 
 // Snapshot returns current counters for the control plane.

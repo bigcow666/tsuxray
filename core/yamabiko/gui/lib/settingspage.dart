@@ -5,12 +5,14 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'editing.dart';
 import 'l10n.dart';
+import 'machines.dart';
 import 'main.dart';
 import 'namespage.dart' show wayWord;
 import 'rail.dart';
@@ -44,6 +46,7 @@ Pair? addressRule(String line) {
 (String number, String unit)? durationParts(String written) {
   final m =
       RegExp(r'^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$').firstMatch(written.trim());
+  if (written.trim() == '0') return ('0', 's');
   if (m == null || written.trim().isEmpty) return null;
   final parts = [
     for (final (i, unit) in const [(1, 'h'), (2, 'm'), (3, 's')])
@@ -87,7 +90,7 @@ String? nodeProblem(Map<String, dynamic> n) {
     return tr('The address is host:port, as in example.org:443.');
   }
   if (look.isNotEmpty && '${n['sni'] ?? ''}'.trim().isEmpty) {
-    return tr('Name the site, as the server has it.');
+    return tr('Name the site to visit.');
   }
   return null;
 }
@@ -102,8 +105,16 @@ Map<String, String> disguises() => {
 
 /// The name a visit to a site goes by over [transport]: QUIC where it opens
 /// over UDP, TLS where it opens under TCP headers.
-String lookOver(String transport) =>
-    const {'tcp', 'faketcp'}.contains(transport) ? 'tls' : 'quic';
+String lookOver(String transport) => transport == 'faketcp' ? 'tls' : 'quic';
+
+/// Whether fake-TCP goes by a driver here, which has to be fetched.
+bool fakeTcpByDriver = Platform.isWindows;
+
+/// What choosing [transport] takes on this system; null for nothing.
+String? takenBy(String transport) => fakeTcpByDriver && transport != 'udp'
+    ? tr('It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s '
+        'anti-cheat may refuse its driver.')
+    : null;
 
 class SettingsView extends StatefulWidget {
   final Api api;
@@ -291,8 +302,11 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       out.remove('password');
     }
     // A name that is none of what yamabiko can start on is let go, and the
-    // first is started on.
-    if (!_startable.contains('${out['active'] ?? ''}')) out['active'] = '';
+    // first is started on. A machine of the network is not for the form to know.
+    final active = '${out['active'] ?? ''}';
+    if (!_startable.contains(active) && insideExit(active) == null) {
+      out['active'] = '';
+    }
     final lanes = <String, String>{};
     for (final l in _lanes) {
       if (l.a.trim().isEmpty && l.b.trim().isEmpty) continue;
@@ -412,7 +426,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             ..remove('defaults')),
           read: _parted(_given),
           edited: _parted(out)));
-      final note = await widget.api.saveFields(sent);
+      final note = await widget.api.saveFields(sent, anew: true);
       // What the next save is compared with, should it not be read again.
       _given = sent;
       _asRead = _said;
@@ -440,7 +454,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     setState(() => _saving = true);
     try {
       final note = await send();
-      widget.onSaved?.call();
+      if (!widget.api.afar) widget.onSaved?.call();
       if (!mounted) return;
       _tell(note.isEmpty ? tr('saved') : note, ok: true);
       if (reload) await _load(keepNote: true);
@@ -603,28 +617,31 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         padding: const EdgeInsets.fromLTRB(28, 18, 28, 16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
-            SegmentedButton<bool>(
-              segments: [
-                ButtonSegment(
-                    value: false,
-                    label: Text(tr('Form')),
-                    icon: const Icon(Icons.tune)),
-                ButtonSegment(
-                    value: true,
-                    label: Text(tr('Raw TOML')),
-                    icon: const Icon(Icons.code)),
-              ],
-              selected: {_rawMode},
-              onSelectionChanged: (_saving || _rawLoading)
-                  ? null
-                  : (s) {
-                      // Each side is read again, but for one with changes
-                      // of its own.
-                      setState(() => _rawMode = s.first);
-                      if (_rawMode && !_rawEdited) _enterRaw();
-                      if (!_rawMode && !_formEdited) _load();
-                    },
-            ),
+            // The file as it is written is not for another machine: one that
+            // does not come up with it would be out of reach.
+            if (!widget.api.afar)
+              SegmentedButton<bool>(
+                segments: [
+                  ButtonSegment(
+                      value: false,
+                      label: Text(tr('Form')),
+                      icon: const Icon(Icons.tune)),
+                  ButtonSegment(
+                      value: true,
+                      label: Text(tr('Raw TOML')),
+                      icon: const Icon(Icons.code)),
+                ],
+                selected: {_rawMode},
+                onSelectionChanged: (_saving || _rawLoading)
+                    ? null
+                    : (s) {
+                        // Each side is read again, but for one with changes
+                        // of its own.
+                        setState(() => _rawMode = s.first);
+                        if (_rawMode && !_rawEdited) _enterRaw();
+                        if (!_rawMode && !_formEdited) _load();
+                      },
+              ),
             const Spacer(),
             MediaQuery.sizeOf(context).width < 700
                 ? IconButton(
@@ -705,23 +722,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     if (_loading && _loads == 0) {
       return const Center(child: CircularProgressIndicator());
     }
-    // The form's fields are of a size with the words beside them, and a
-    // field's hint is faint enough not to be taken for what it holds.
-    final theme = Theme.of(context);
-    final field = theme.textTheme.bodyLarge?.copyWith(fontSize: 14);
-    return Theme(
-      data: theme.copyWith(
-        textTheme:
-            theme.textTheme.copyWith(bodyLarge: field, titleMedium: field),
-        inputDecorationTheme: theme.inputDecorationTheme.copyWith(
-          isDense: true,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-          hintStyle: TextStyle(fontSize: 14, color: context.inkFaint),
-        ),
-      ),
-      child: _sections(),
-    );
+    return FormTheme(child: _sections());
   }
 
   Widget _sections() {
@@ -969,7 +970,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   String get _startsOn {
     final active = '${_f['active'] ?? ''}'.trim();
     final names = _startable;
-    if (names.contains(active)) return active;
+    if (names.contains(active) || insideExit(active) != null) return active;
     return names.isEmpty ? '' : names.first;
   }
 
@@ -1327,7 +1328,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                           })
                             DropdownMenuItem(
                                 value: n,
-                                child: Text(n, overflow: TextOverflow.ellipsis))
+                                child: Text(const Exits().words(n),
+                                    overflow: TextOverflow.ellipsis))
                         ],
                         onChanged: (v) => setState(() => l.b = v ?? l.b),
                       ),
@@ -1484,6 +1486,15 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 hint: '192.168.1.50'),
           ]),
         ] else ...[
+          Group(title: tr('My machines'), children: [
+            _switch(
+                'mesh_find',
+                tr('Find each other without a server'),
+                tr('Where no machine can be reached directly, their addresses '
+                    'are exchanged, encrypted, through the public table of '
+                    'BitTorrent (DHT).'),
+                whenAbsent: true),
+          ]),
           Group(title: tr('The adapter'), children: [
             _text(
                 'tun_addr',
@@ -1535,8 +1546,14 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               _switch(
                   'streams_udp',
                   tr('UDP as datagrams on streams'),
-                  tr('Sent once, where the tunnel\'s repair would recover a '
-                      'lost packet: off unless the exit needs it.')),
+                  tr('For games and calls: on a path that loses, more of them '
+                      'arrive, and sooner. Needs an exit newer than 310.34; '
+                      'leave it off with an older one.')),
+              _switch(
+                  'streams_http3',
+                  tr('Let HTTP/3 through'),
+                  tr('Off, browsers use TCP, which is faster through the '
+                      'tunnel.')),
             ]),
       ];
 
@@ -1545,6 +1562,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     final disguise = '${_f['look'] ?? 'none'}' != 'none'
         ? 'look'
         : (_f['obfs_enabled'] == true ? 'obfs' : 'none');
+    final looks = _hasServers
+        ? _nodes.every((n) => '${n['look'] ?? ''}'.isNotEmpty)
+        : disguise == 'look';
     void dress(String as, String over) => setState(() {
           _f['transport'] = over;
           _f['look'] = as == 'look' ? lookOver(over) : 'none';
@@ -1567,7 +1587,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         Group(title: tr('Transport and disguise'), children: [
           Setting(
               label: tr('Transport'),
-              help: tr('UDP unless the path does not pass it.'),
+              help: takenBy(transport) ??
+                  tr('UDP unless the path does not pass it.'),
               control: _dropdown(
                   transport,
                   {
@@ -1577,34 +1598,22 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   },
                   (v) => dress(disguise, v),
                   key: ValueKey('set:transport#$_loads'))),
-          if (transport == 'tcp' || transport == 'auto') ...[
-            _text(
-                'tcp_sni',
-                tr('TLS server name'),
-                tr('Named, the TCP stream is wrapped in TLS that asks for '
-                    'it. Empty, plain TCP.'),
-                hint: 'www.example.com'),
-            _switch('tcp_insecure', tr('Accept any certificate'),
-                tr('For a server with a certificate it signed itself.')),
-          ],
           Setting(
               label: tr('Disguise'),
-              help: tr('The same on both ends. A public server needs one.'),
+              help: tr('A server from 312.25 on follows it.'),
               control: _dropdown(
                   disguise, disguises(), (v) => dress(v, transport),
                   key: ValueKey('set:disguise#$_loads'))),
-          if (disguise == 'obfs')
-            _choice(
-                'obfs_prefix',
-                tr('Each datagram begins'),
-                null,
-                {
-                  'none': tr('With nothing fixed'),
-                  'tls': tr('As a TLS record')
-                },
-                whenAbsent: 'none'),
+          // Only where a file says it: as it is, the connection decides.
+          if (disguise == 'obfs' && '${_f['obfs_prefix'] ?? ''}'.isNotEmpty)
+            _choice('obfs_prefix', tr('Each datagram begins'), null, {
+              '': tr('As suits the connection'),
+              'none': tr('With nothing fixed'),
+              'tls': tr('As a TLS record')
+            }),
           if (disguise == 'look')
-            _text('look_name', tr('Site'), tr('As the server has it.'),
+            _text('look_name', tr('Site'),
+                tr('A real one with HTTP/3 that opens without the tunnel.'),
                 hint: 'www.example.org'),
         ]),
       Group(title: tr('Paths and sessions'), children: [
@@ -1612,12 +1621,14 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             'paths',
             tr('Paths'),
             tr('Each has its own source port, which routers may send another '
-                'way; those that lose least are used. UDP only.')),
+                'way. Traffic takes all that add speed.')),
         _duration(
             'hop',
             tr('A new session about every'),
             tr('From fresh source ports, with a handshake of its own; '
-                'connections go on across it. Empty: never.')),
+                'connections go on across it. Empty: 15 minutes for one that '
+                'looks like a visit to a site, never for another. 0: never.'),
+            whenEmpty: looks ? '15m' : ''),
         _duration('keepalive', tr('Keepalive every'),
             tr('What an idle session sends so that the path keeps it.')),
         _number('mtu', tr('Largest datagram'), null, unit: 'B'),
@@ -1632,9 +1643,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             'conn_window',
             tr('Connection window'),
             tr('The most yamabiko holds that applications have not read yet, '
-                'as 32M (K, M, G). One download has up to a quarter; more is '
-                'faster over a long, fast path. Empty: 32M, or less under a '
-                'memory limit.'),
+                'as 32M (K, M, G). One download has up to half; more is faster '
+                'over a long, fast path. Empty: 32M, or less under a memory '
+                'limit.'),
             hint: '32M'),
       ]),
       Group(title: tr('Sizes the path drops'), children: [
@@ -1759,6 +1770,32 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   'never.')),
         ]),
       ];
+}
+
+/// What a form is drawn in: its fields are of a size with the words beside
+/// them, and a field's hint is faint enough not to be taken for what it holds.
+class FormTheme extends StatelessWidget {
+  final Widget child;
+  const FormTheme({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final field = theme.textTheme.bodyLarge?.copyWith(fontSize: 14);
+    return Theme(
+      data: theme.copyWith(
+        textTheme:
+            theme.textTheme.copyWith(bodyLarge: field, titleMedium: field),
+        inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+          isDense: true,
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          hintStyle: TextStyle(fontSize: 14, color: context.inkFaint),
+        ),
+      ),
+      child: child,
+    );
+  }
 }
 
 /// A group of settings under a heading: what they have in common said once,
@@ -1953,12 +1990,14 @@ class ListEditor extends StatefulWidget {
   final List<String> items;
   final String hint;
   final String? whenEmpty;
+  final double width; // of the field
   final ValueChanged<List<String>> onChanged;
   const ListEditor(
       {super.key,
       required this.items,
       this.hint = '',
       this.whenEmpty,
+      this.width = 240,
       required this.onChanged});
 
   @override
@@ -2011,7 +2050,7 @@ class _ListEditorState extends State<ListEditor> {
               ),
             Row(mainAxisSize: MainAxisSize.min, children: [
               SizedBox(
-                width: 240,
+                width: widget.width,
                 child: TextField(
                   controller: _new,
                   decoration:
@@ -2174,12 +2213,12 @@ class _NodeDialogState extends State<NodeDialog> {
                     isExpanded: true,
                     initialValue: transport,
                     decoration: InputDecoration(
-                        isDense: true, labelText: tr('Transport')),
+                        isDense: true,
+                        labelText: tr('Transport'),
+                        helperText: takenBy(transport),
+                        helperMaxLines: 3),
                     items: [
                       const DropdownMenuItem(value: 'udp', child: Text('UDP')),
-                      if (transport == 'tcp') // retired: shown where it is set
-                        const DropdownMenuItem(
-                            value: 'tcp', child: Text('TCP')),
                       DropdownMenuItem(
                           value: 'faketcp', child: Text(tr('Fake-TCP'))),
                       DropdownMenuItem(
@@ -2202,8 +2241,7 @@ class _NodeDialogState extends State<NodeDialog> {
                     decoration: InputDecoration(
                         isDense: true,
                         labelText: tr('Disguise'),
-                        helperText: tr(
-                            'The same on both ends. A public server needs one.')),
+                        helperText: tr('A server from 312.25 on follows it.')),
                     items: [
                       for (final d in disguises().entries)
                         DropdownMenuItem(value: d.key, child: Text(d.value)),
@@ -2214,12 +2252,8 @@ class _NodeDialogState extends State<NodeDialog> {
                 if (_disguise == 'look')
                   _field('sni', tr('Site'),
                       hint: 'www.example.org',
-                      helper: tr('As the server has it.'))
-                else if (transport == 'tcp')
-                  _field('sni', tr('TLS server name'),
-                      hint: 'www.example.com',
-                      helper: tr('Named, the TCP stream is wrapped in TLS that '
-                          'asks for it. Empty, plain TCP.')),
+                      helper: tr(
+                          'A real one with HTTP/3 that opens without the tunnel.')),
                 if (_problem != null)
                   Text(_problem!,
                       key: const ValueKey('node-problem'),

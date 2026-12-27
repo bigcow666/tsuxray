@@ -99,7 +99,7 @@ void main() {
       'exits': ['a', 'b'],
     });
     expect(status.active, 'a');
-    expect(status.exits, ['a', 'b']);
+    expect(status.exits.all, ['a', 'b']);
     expect(status.stats, isEmpty);
     expect(status.hops, isEmpty);
   });

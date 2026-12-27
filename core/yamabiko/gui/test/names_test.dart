@@ -83,7 +83,7 @@ class Fake {
       theme: buildTheme(const Look(0, false)),
       home: Scaffold(
           body: NamesView(
-        report: () async => rep,
+        report: ([_]) async => rep,
         tryName: (n) async {
           tried.add(n);
           return n.endsWith('example.com')

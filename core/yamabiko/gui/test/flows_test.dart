@@ -24,7 +24,7 @@ class FakeFlows {
       theme: buildTheme(const Look(0, false)),
       home: Scaffold(
           body: FlowsView(
-              read: () async =>
+              read: ([_]) async =>
                   FlowPage.fromJson({'at_ms': at, 'flows': flows}),
               cut: (name) async => did.add('cut $name'),
               sorted: () async => sorted,

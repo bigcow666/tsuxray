@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:yamabiko_gui/machines.dart';
 import 'package:yamabiko_gui/main.dart';
 import 'package:yamabiko_gui/namespage.dart';
 import 'package:yamabiko_gui/rail.dart';
@@ -88,7 +89,7 @@ void main() {
                     child: RepaintBoundary(
                         key: const Key('lanes'),
                         child: LaneBoard(lanes,
-                            exits: const ['tokyo', 'osaka', 'kobe'],
+                            exits: const Exits(['tokyo', 'osaka', 'kobe']),
                             busy: busy,
                             onSet: (l, e) => set.add((l, e))))))));
     await tester.pumpWidget(board());

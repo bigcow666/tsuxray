@@ -24,6 +24,13 @@ import 'start_test.dart' show Starter;
 // there; the tests that draw them are skipped otherwise.
 const String previewDir = String.fromEnvironment('PREVIEW');
 
+/// The release this is, as a core of it says it.
+final String release = () {
+  final v = RegExp(r'version: (\d+)\.(\d+)\.')
+      .firstMatch(File('pubspec.yaml').readAsStringSync())!;
+  return '${v[1]}.${v[2]!.padLeft(2, '0')}';
+}();
+
 const exits = [
   'sendai=203.0.113.10:443',
   'tokyo=203.0.113.7:443',
@@ -170,7 +177,7 @@ Map<String, dynamic> flowsJson(int n) => {
 Map<String, dynamic> statusJson({bool tracks = false, bool hops = false}) => {
       'active': exits[1],
       'exits': exits,
-      'version': '310.34',
+      'version': release,
       'stats': {
         'rtt_ms': 56.2,
         'min_rtt_ms': 53.0,
@@ -398,8 +405,6 @@ const fieldsJson = <String, dynamic>{
   'look_name': '',
   'paths': 4,
   'transport': 'udp',
-  'tcp_sni': '',
-  'tcp_insecure': false,
   'policy': 'auto',
   'window': 'auto',
   'calibrate': true,
@@ -454,6 +459,42 @@ void bigWindow(WidgetTester tester, [Size size = const Size(1180, 860)]) {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
+/// The fonts the pictures are drawn with.
+Future<void> loadFonts() async {
+  final root = Platform.environment['FLUTTER_ROOT'];
+  if (root == null) {
+    return;
+  }
+  Future<void> load(String family, List<String> files) async {
+    final loader = FontLoader(family);
+    for (final f in files) {
+      final file = File(f);
+      if (!file.existsSync()) {
+        continue;
+      }
+      loader.addFont(file.readAsBytes().then((b) => ByteData.view(b.buffer)));
+    }
+    await loader.load();
+  }
+
+  final fonts = '$root/bin/cache/artifacts/material_fonts';
+  await load('Roboto', [
+    '$fonts/Roboto-Regular.ttf',
+    '$fonts/Roboto-Medium.ttf',
+    '$fonts/Roboto-Bold.ttf',
+    '$fonts/Roboto-Black.ttf'
+  ]);
+  await load('MaterialIcons', ['$fonts/MaterialIcons-Regular.otf']);
+  // Every family asked for before the one that has a sign: one without a
+  // font here is drawn in the tests' own, whose few signs include 中.
+  const windows = r'C:\Windows\Fonts';
+  await load('Segoe UI', ['$windows/segoeui.ttf', '$windows/segoeuib.ttf']);
+  await load('Yu Gothic UI', ['$windows/YuGothR.ttc', '$windows/YuGothB.ttc']);
+  await load(
+      'Microsoft YaHei UI', ['$windows/msyh.ttc', '$windows/msyhbd.ttc']);
+  await load('Consolas', ['$windows/consola.ttf']);
+}
+
 Widget board(Widget child, {Look l = const Look(0, false)}) =>
     MaterialApp(theme: buildTheme(l), home: Scaffold(body: child));
 
@@ -489,9 +530,7 @@ void main() {
     bigWindow(tester);
     // The panel's own is what pubspec.yaml has, written as a release is.
     await tester.runAsync(loadPanelVersion);
-    final own = RegExp(r'version: (\d+)\.(\d+)\.')
-        .firstMatch(File('pubspec.yaml').readAsStringSync())!;
-    expect(panelVersion, '${own[1]}.${own[2]!.padLeft(2, '0')}');
+    expect(panelVersion, release);
     addTearDown(() => panelVersion = '');
     panelVersion = '310.07';
 
@@ -510,8 +549,8 @@ void main() {
         tester.widget<Text>(find.byKey(const ValueKey('version'))).data!;
     expect(shown(), '310.07'); // nothing has answered yet
     await tester.pump(const Duration(milliseconds: 60));
-    expect(shown(), '310.34');
-    expect(find.byTooltip('yamabiko 310.34 · panel 310.07'), findsOneWidget);
+    expect(shown(), release);
+    expect(find.byTooltip('yamabiko $release · panel 310.07'), findsOneWidget);
     up = false;
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(seconds: 1));
@@ -703,6 +742,11 @@ void main() {
     expect(c(true, NodeCheck.slowMs).service, Service.delayed);
     expect(c(false, 0).service, Service.suspended);
     expect(c(false, 0).detail, 'no answer');
+    // One under TCP headers is asked over UDP, where it need not answer.
+    final under =
+        NodeCheck.fromJson({'name': 'n', 'ok': false, 'transport': 'faketcp'});
+    expect(under.service, Service.unknown);
+    expect(under.detail, 'not checked');
   });
 
   testWidgets(
@@ -720,7 +764,7 @@ void main() {
     )));
     final name =
         tester.widget<Text>(find.byKey(const ValueKey('station-name')));
-    expect(name.data, 'tokyo');
+    expect(name.textSpan!.toPlainText(), 'tokyo');
     expect(find.text('203.0.113.7:443'), findsOneWidget);
     expect(find.text('YB'), findsOneWidget);
     expect(find.text('02'), findsOneWidget);
@@ -930,42 +974,7 @@ void main() {
   });
 
   group('pictures', () {
-    setUpAll(() async {
-      final root = Platform.environment['FLUTTER_ROOT'];
-      if (root == null) {
-        return;
-      }
-      Future<void> load(String family, List<String> files) async {
-        final loader = FontLoader(family);
-        for (final f in files) {
-          final file = File(f);
-          if (!file.existsSync()) {
-            continue;
-          }
-          loader
-              .addFont(file.readAsBytes().then((b) => ByteData.view(b.buffer)));
-        }
-        await loader.load();
-      }
-
-      final fonts = '$root/bin/cache/artifacts/material_fonts';
-      await load('Roboto', [
-        '$fonts/Roboto-Regular.ttf',
-        '$fonts/Roboto-Medium.ttf',
-        '$fonts/Roboto-Bold.ttf',
-        '$fonts/Roboto-Black.ttf'
-      ]);
-      await load('MaterialIcons', ['$fonts/MaterialIcons-Regular.otf']);
-      // Every family asked for before the one that has a sign: one without a
-      // font here is drawn in the tests' own, whose few signs include 中.
-      const windows = r'C:\Windows\Fonts';
-      await load('Segoe UI', ['$windows/segoeui.ttf', '$windows/segoeuib.ttf']);
-      await load(
-          'Yu Gothic UI', ['$windows/YuGothR.ttc', '$windows/YuGothB.ttc']);
-      await load(
-          'Microsoft YaHei UI', ['$windows/msyh.ttc', '$windows/msyhbd.ttc']);
-      await load('Consolas', ['$windows/consola.ttf']);
-    });
+    setUpAll(loadFonts);
 
     Future<void> picture(WidgetTester tester, String name, Look l,
         {int tab = 0,
@@ -974,6 +983,7 @@ void main() {
         CoreLauncher? launcher,
         bool alive = true,
         (String, String)? waiting,
+        List<Widget> over = const [],
         Future<void> Function(WidgetTester)? then}) async {
       bigWindow(tester, size);
       var polls = 0;
@@ -1120,15 +1130,18 @@ void main() {
       final key = GlobalKey();
       await tester.pumpWidget(RepaintBoundary(
           key: key,
-          child: MaterialApp(
-              debugShowCheckedModeBanner: false,
-              theme: buildTheme(l),
-              home: HomeShell(
-                  api: api,
-                  now: () => at,
-                  window: window,
-                  launcher: launcher,
-                  findLauncher: false))));
+          child: Stack(textDirection: TextDirection.ltr, children: [
+            MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: buildTheme(l),
+                home: HomeShell(
+                    api: api,
+                    now: () => at,
+                    window: window,
+                    launcher: launcher,
+                    findLauncher: false)),
+            ...over
+          ])));
       await tester.pump();
       // Pictures are decoded off the test's clock: have the logo ready.
       await tester.runAsync(() => precacheImage(
@@ -1200,13 +1213,41 @@ void main() {
               startDrag: () {},
               maximized: ValueNotifier<bool>(false)));
     });
+    // And on a Mac, with the system's buttons where its window puts them.
+    for (final night in [false, true]) {
+      testWidgets('service, on a Mac${night ? ', by night' : ''}', (t) async {
+        lang.value = Lang.zh;
+        addTearDown(() => lang.value = Lang.en);
+        await picture(t, 'service-mac${night ? '-night' : ''}', Look(0, night),
+            size: const Size(1280, 720),
+            window: WindowControls(
+                minimize: () {},
+                toggleMaximize: () {},
+                close: () {},
+                startDrag: () {},
+                maximized: ValueNotifier<bool>(false),
+                lights: ValueNotifier<bool>(true)),
+            over: [
+              for (final (i, c)
+                  in const [0xFFFF5F57, 0xFFFEBC2E, 0xFF28C840].indexed)
+                Positioned(
+                    left: 20.0 + 20 * i,
+                    top: 34,
+                    child: Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                            color: Color(c), shape: BoxShape.circle)))
+            ]);
+      });
+    }
     for (final l in [Lang.en, Lang.zh, Lang.ja]) {
       testWidgets('a first start, in ${l.name}', (t) async {
         lang.value = l;
         addTearDown(() => lang.value = Lang.en);
         await picture(t, 'first-${l.name}', const Look(0, false),
             size: const Size(1180, 640),
-            launcher: Starter([], first: true, able: false),
+            launcher: Starter([], first: true),
             alive: false);
       });
     }
@@ -1231,11 +1272,11 @@ void main() {
     testWidgets('service, another line',
         (t) => picture(t, 'service-tsubasa', const Look(1, false)));
     testWidgets(
-        'apps', (t) => picture(t, 'apps', const Look(0, false), tab: 1));
+        'apps', (t) => picture(t, 'apps', const Look(0, false), tab: 2));
     testWidgets(
         'names',
         (t) => picture(t, 'names', const Look(0, false),
-            tab: 2, size: const Size(1180, 1180)));
+            tab: 3, size: const Size(1180, 1180)));
     Future<void> openBrowser(WidgetTester t) async {
       for (var i = 0; i < 3; i++) {
         await t.pump(const Duration(seconds: 1));
@@ -1248,14 +1289,14 @@ void main() {
     testWidgets(
         'connections',
         (t) => picture(t, 'connections', const Look(0, false),
-            tab: 3, then: openBrowser));
+            tab: 4, then: openBrowser));
     testWidgets('connections, by night, in zh', (t) async {
       lang.value = Lang.zh;
       addTearDown(() => lang.value = Lang.en);
       await picture(t, 'connections-night-zh', const Look(1, true),
-          tab: 3, then: openBrowser);
+          tab: 4, then: openBrowser);
     });
-    testWidgets('log', (t) => picture(t, 'log', const Look(0, false), tab: 4));
+    testWidgets('log', (t) => picture(t, 'log', const Look(0, false), tab: 5));
     // The devices page, with one key's card open on its code.
     Future<void> openPhone(WidgetTester t) async {
       await t.tap(find.text('phone'));
@@ -1270,13 +1311,23 @@ void main() {
     testWidgets(
         'devices',
         (t) => picture(t, 'devices', const Look(0, false),
-            tab: 5, then: openPhone));
+            tab: 6, then: openPhone));
     testWidgets(
         'devices, by night',
         (t) => picture(t, 'devices-night', const Look(0, true),
-            tab: 5, then: openPhone));
+            tab: 6, then: openPhone));
     testWidgets('settings',
-        (t) => picture(t, 'settings', const Look(0, false), tab: 6));
+        (t) => picture(t, 'settings', const Look(0, false), tab: 7));
+    testWidgets('settings, paths and sessions, in zh', (t) async {
+      lang.value = Lang.zh;
+      addTearDown(() => lang.value = Lang.en);
+      await picture(t, 'settings-wire-zh', const Look(0, false),
+          tab: 7, size: const Size(1180, 1100), then: (t) async {
+        await t.tap(find.byKey(const ValueKey('to:wire')));
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 300));
+      });
+    });
     // Every section of the form, each as tall as it runs.
     for (final (section, height) in [
       ('routing', 1500.0),
@@ -1289,7 +1340,7 @@ void main() {
       testWidgets(
           'settings, $section',
           (t) => picture(t, 'settings-$section', const Look(0, false),
-                  tab: 6, size: Size(1180, height), then: (t) async {
+                  tab: 7, size: Size(1180, height), then: (t) async {
                 await t.tap(find.byKey(ValueKey('to:$section')));
                 await t.pump();
                 await t.pump(const Duration(milliseconds: 300));
@@ -1298,9 +1349,9 @@ void main() {
     testWidgets(
         'settings, on a narrow window',
         (t) => picture(t, 'settings-narrow', const Look(0, false),
-            tab: 6, size: const Size(900, 900)));
+            tab: 7, size: const Size(900, 900)));
     testWidgets('settings, by night',
-        (t) => picture(t, 'settings-night', const Look(0, true), tab: 6));
+        (t) => picture(t, 'settings-night', const Look(0, true), tab: 7));
   },
       skip: previewDir.isEmpty
           ? 'pass --dart-define=PREVIEW=<directory> to draw them'

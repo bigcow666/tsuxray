@@ -77,8 +77,6 @@ Map<String, dynamic> fields() => {
       'look_name': '',
       'paths': 4,
       'transport': 'udp',
-      'tcp_sni': '',
-      'tcp_insecure': false,
       'policy': 'auto',
       'window': 'auto',
       'calibrate': true,
@@ -194,6 +192,7 @@ void main() {
     expect(durationParts('1h0m0s'), ('1', 'h'));
     expect(durationParts('15m0s'), ('15', 'm'));
     expect(durationParts('0s'), ('0', 's'));
+    expect(durationParts('0'), ('0', 's'));
     expect(durationParts('1h30m'), isNull);
     expect(durationParts('soon'), isNull);
     expect(durationParts(''), isNull);
@@ -224,8 +223,7 @@ void main() {
           reason: server);
     }
     expect(nodeProblem(node({'server': '[2001:db8::1]:443'})), isNull);
-    expect(nodeProblem(node({'look': 'quic'})),
-        'Name the site, as the server has it.');
+    expect(nodeProblem(node({'look': 'quic'})), 'Name the site to visit.');
     expect(nodeProblem(node({'look': 'quic', 'sni': 'a.example'})), isNull);
   });
 
@@ -337,6 +335,7 @@ void main() {
       'route_refresh',
       'streams_tcp',
       'streams_udp',
+      'streams_http3',
       'gateway_enabled',
       'gateway_lan',
       'socks_allow',
@@ -381,8 +380,13 @@ void main() {
     await tester.enterText(find.byKey(const ValueKey('node-name')), 'omiya');
     await tester.enterText(find.byKey(const ValueKey('node-password')), 'pw3');
     // Dressed as a visit to a site, which over fake-TCP is TLS, it needs one.
+    // On Windows it is said, once it is chosen, that fake-TCP goes by a driver.
+    fakeTcpByDriver = true;
+    addTearDown(() => fakeTcpByDriver = Platform.isWindows);
+    expect(find.textContaining('WinDivert'), findsNothing);
     await choose(
         tester, find.byKey(const ValueKey('node-transport')), 'Fake-TCP');
+    expect(find.textContaining('WinDivert'), findsOneWidget);
     await choose(
         tester,
         find.byWidgetPredicate((w) =>
@@ -391,7 +395,7 @@ void main() {
         'As a visit to a site');
     await tester.tap(find.byKey(const ValueKey('node-done')));
     await tester.pumpAndSettle();
-    expect(find.text('Name the site, as the server has it.'), findsOneWidget);
+    expect(find.text('Name the site to visit.'), findsOneWidget);
     await tester.enterText(
         find.byKey(const ValueKey('node-sni')), 'www.example.com');
     await tester.tap(find.byKey(const ValueKey('node-done')));
@@ -457,10 +461,19 @@ void main() {
       ..['nodes'] = <String>[]
       ..['exits'] = ['a=198.51.100.1:15300']
       ..['active'] = 'a'
+      ..['hop'] = ''
       ..remove('lanes'));
+    // What holds for a new session where nothing is set goes by the disguise.
+    String? unset() => tester
+        .widget<TextField>(find
+            .descendant(of: setting('hop'), matching: find.byType(TextField))
+            .first)
+        .decoration!
+        .hintText;
     await f.open(tester);
     await tester.tap(find.byKey(const ValueKey('to:wire')));
     await tester.pumpAndSettle();
+    expect(unset(), isNull);
     for (final (transport, look) in [
       ('UDP, or fake-TCP where it is faster', 'quic'),
       ('Fake-TCP', 'tls'),
@@ -469,6 +482,7 @@ void main() {
       // What was saved is read again, and here it is what it was at first.
       await choose(tester, setting('disguise'), 'As a visit to a site');
       await tester.enterText(setting('look_name'), 'www.example.org');
+      expect(unset(), '15');
       await choose(tester, setting('transport'), transport);
       final sent = (await f.save(tester))!;
       expect((
@@ -483,15 +497,36 @@ void main() {
     }
     await choose(tester, setting('disguise'), 'As a visit to a site');
     await choose(tester, setting('disguise'), 'Obfuscation');
+    expect(unset(), isNull);
+    await tester.enterText(
+        find
+            .descendant(
+                of: setting('hop'), matching: find.byType(TextFormField))
+            .first,
+        '0'); // never, whatever it looks like
     final sent = (await f.save(tester))!;
     expect((sent['look'], sent['obfs_enabled']), ('none', true));
+    expect(sent['hop'], '0m');
 
-    // With servers these would do nothing, and are not there to be set.
+    // With servers these would do nothing, and are not there to be set; a new
+    // session goes by the look of each.
     await tester.pumpWidget(const SizedBox());
-    final g = Form(fields());
+    final servers = fields()..['hop'] = '';
+    final specs = servers['node_specs'] as List;
+    for (final n in specs) {
+      (n as Map)['look'] = 'quic';
+    }
+    final g = Form(servers);
     await g.open(tester);
     await tester.tap(find.byKey(const ValueKey('to:wire')));
     await tester.pumpAndSettle();
+    expect(unset(), '15');
+    await tester.pumpWidget(const SizedBox());
+    (specs.last as Map)['look'] = '';
+    await g.open(tester);
+    await tester.tap(find.byKey(const ValueKey('to:wire')));
+    await tester.pumpAndSettle();
+    expect(unset(), isNull);
     expect(setting('disguise'), findsNothing);
     expect(setting('transport'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('to-servers')));
@@ -759,6 +794,11 @@ void main() {
     await tester.tap(find.text('Reload'));
     await tester.pumpAndSettle();
     expect((await f.save(tester))!['active'], '');
+    // A machine of the network is none of them, and stays all the same.
+    f.given = fields()..['active'] = 'rome>oslo.internal';
+    await tester.tap(find.text('Reload'));
+    await tester.pumpAndSettle();
+    expect((await f.save(tester))!['active'], 'rome>oslo.internal');
     f.given = fields();
     await tester.tap(find.text('Reload'));
     await tester.pumpAndSettle();
@@ -919,7 +959,9 @@ void main() {
     var written = file.readAsStringSync();
     expect(written, contains('nodes  = ["$link"]'));
     expect(written, contains('tun-addr = "10.9.0.2/24"'));
-    expect(written, isNot(contains('socks-listen')));
+    // The proxy's address stays, for a turn back.
+    expect(written, contains('mode = "adapter"'));
+    expect(written, contains('socks-listen'));
     expect(written, contains('password = "$secret"'));
     // The exit that was started on is not a server: the first server is.
     expect(written, isNot(contains('active')));

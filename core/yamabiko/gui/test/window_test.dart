@@ -3,10 +3,12 @@
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:tray_manager/tray_manager.dart';
 import 'package:yamabiko_gui/l10n.dart';
 import 'package:yamabiko_gui/main.dart';
 import 'package:yamabiko_gui/rail.dart';
@@ -17,6 +19,9 @@ import 'board_test.dart' show bigWindow, statusJson;
 
 /// A window that only writes down what it was asked.
 class FakeWindow {
+  /// Its own buttons, where the system gives it some.
+  final ValueNotifier<bool>? lights;
+  FakeWindow([this.lights]);
   final asked = <String>[];
   final maximized = ValueNotifier<bool>(false);
   late final controls = WindowControls(
@@ -28,6 +33,7 @@ class FakeWindow {
     close: () => asked.add('close'),
     startDrag: () => asked.add('drag'),
     maximized: maximized,
+    lights: lights,
   );
 }
 
@@ -43,9 +49,10 @@ void main() {
 
   // The test's font is wider than the panel's: 1600 across leaves the bar
   // the free space a window of the usual size has.
-  Future<FakeWindow> open(WidgetTester tester, {bool framed = false}) async {
+  Future<FakeWindow> open(WidgetTester tester,
+      {bool framed = false, ValueNotifier<bool>? lights}) async {
     bigWindow(tester, const Size(1600, 860));
-    final w = FakeWindow();
+    final w = FakeWindow(lights);
     final api = quietApi();
     addTearDown(api.close);
     await tester.pumpWidget(LangScope(
@@ -138,6 +145,49 @@ void main() {
     expect(w.asked, isEmpty);
     await tester.tapAt(const Offset(600, 500), buttons: kPrimaryButton);
     await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'on a Mac the bar has room for the system\'s buttons, and no others',
+      (tester) async {
+    final lights = ValueNotifier<bool>(true);
+    final w = await open(tester, lights: lights);
+    expect(find.byType(CaptionButtons), findsNothing);
+    final logo = find.byKey(const ValueKey('logo'));
+    // Three of 14 with 9 between them, from 20 on, and in the middle of the bar.
+    expect(tester.getTopLeft(logo).dx, greaterThanOrEqualTo(80 + 10));
+    expect(tester.getCenter(logo).dy, 40);
+    expect(tester.getRect(find.byTooltip('Line colour')).right,
+        greaterThan(tester.view.physicalSize.width - 30),
+        reason: 'nothing is kept free at the other end');
+    await tester.dragFrom(tester.getCenter(logo), const Offset(40, 10));
+    await tester.dragFrom(const Offset(5, 40), const Offset(40, 10));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(w.asked, ['drag', 'drag']);
+    // With a screen to itself the window has none.
+    lights.value = false;
+    await tester.pump();
+    expect(tester.getTopLeft(logo).dx, 22);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('to quit ends the panel, which to close its window does not',
+      (tester) async {
+    final asked = <String>[];
+    const channel = MethodChannel('window_manager');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel,
+        (c) async {
+      asked.add(c.method);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null));
+    await open(tester);
+    (tester.state(find.byType(HomeShell)) as TrayListener)
+        .onTrayMenuItemClick(MenuItem(key: 'quit'));
+    await tester.pump();
+    expect(asked, ['destroy']);
     await tester.pumpWidget(const SizedBox());
   });
 

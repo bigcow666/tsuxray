@@ -8,6 +8,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:yamabiko_gui/machines.dart';
 import 'package:yamabiko_gui/main.dart';
 import 'package:yamabiko_gui/rail.dart';
 import 'package:yamabiko_gui/theme.dart';
@@ -35,7 +36,12 @@ void main() {
     });
     expect(s.finishing, {'tokyo': 2});
     expect(s.moved?['took_ms'], 344);
-    expect(Status.fromJson({'active': 'a', 'exits': ['a']}).finishing, isEmpty);
+    expect(
+        Status.fromJson({
+          'active': 'a',
+          'exits': ['a']
+        }).finishing,
+        isEmpty);
   });
 
   test('a core that can only move on a restart says so, and that is told apart',
@@ -62,14 +68,14 @@ void main() {
   testWidgets('the sign shows a move under way, and what is finishing',
       (tester) async {
     await tester.pumpWidget(sign(const StationSign(
-        exits: ['tokyo', 'osaka', 'sendai'],
+        exits: Exits(['tokyo', 'osaka', 'sendai']),
         active: 'tokyo',
         pending: 'osaka')));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Changing to osaka …'), findsOneWidget);
 
     await tester.pumpWidget(sign(const StationSign(
-        exits: ['tokyo', 'osaka', 'sendai'],
+        exits: Exits(['tokyo', 'osaka', 'sendai']),
         active: 'osaka',
         finishing: {'tokyo': 2})));
     await tester.pump(const Duration(milliseconds: 600));
@@ -78,7 +84,7 @@ void main() {
     expect(find.text('osaka'), findsWidgets);
 
     await tester.pumpWidget(sign(const StationSign(
-        exits: ['tokyo', 'osaka', 'sendai'], active: 'osaka')));
+        exits: Exits(['tokyo', 'osaka', 'sendai']), active: 'osaka')));
     await tester.pump(const Duration(milliseconds: 600));
     expect(find.textContaining('finishing'), findsNothing);
   });
@@ -98,13 +104,13 @@ void main() {
             ..writeAsBytesSync(bytes!.buffer.asUint8List());
         });
     await tester.pumpWidget(sign(const StationSign(
-        exits: ['tokyo', 'osaka', 'sendai'],
+        exits: Exits(['tokyo', 'osaka', 'sendai']),
         active: 'tokyo',
         pending: 'osaka')));
     await tester.pump(const Duration(milliseconds: 700));
     await shoot('move-under-way');
     await tester.pumpWidget(sign(const StationSign(
-        exits: ['tokyo', 'osaka', 'sendai'],
+        exits: Exits(['tokyo', 'osaka', 'sendai']),
         active: 'osaka',
         finishing: {'tokyo': 2})));
     await tester.pump(const Duration(milliseconds: 200));
@@ -113,5 +119,6 @@ void main() {
     await shoot('move-done');
     await tester.pumpWidget(const SizedBox());
   },
-      skip: previewDir.isEmpty); // pass --dart-define=PREVIEW=<directory> to draw them
+      skip: previewDir
+          .isEmpty); // pass --dart-define=PREVIEW=<directory> to draw them
 }

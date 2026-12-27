@@ -101,7 +101,7 @@ void main() {
 
       final tabs = find.byType(TopTab);
       final count = tester.widgetList(tabs).length;
-      expect(count, 7);
+      expect(count, 8);
       List<Rect> places() =>
           [for (var i = 0; i < count; i++) tester.getRect(tabs.at(i))];
       List<double> icons() => [

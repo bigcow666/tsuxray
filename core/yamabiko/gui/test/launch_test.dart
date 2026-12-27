@@ -131,7 +131,7 @@ void main() {
         panelExecutable: '/Applications/Yamabiko.app/Contents/MacOS/Yamabiko',
         windows: false,
         mac: true,
-        exists: (p) => true)!;
+        exists: (p) => !p.startsWith('/Library/'))!;
     expect(l.core, '/Applications/Yamabiko.app/Contents/Helpers/yamabiko');
     expect(l.config,
         '/Users/me/Library/Application Support/yamabiko/yamabiko.toml');
@@ -146,40 +146,73 @@ void main() {
         '/opt/yamabiko/yamabiko.toml');
   });
 
-  test('on a Mac the rights are asked through osascript', () {
+  test('on a Mac a service comes before what is beside the panel', () {
+    CoreLauncher at(bool Function(String) exists) => CoreLauncher.find(
+        environment: {'HOME': '/Users/me'},
+        panelExecutable: '/Applications/Yamabiko.app/Contents/MacOS/Yamabiko',
+        windows: false,
+        mac: true,
+        exists: exists)!;
+    final its = at((p) => true);
+    expect((
+      its.core,
+      its.config,
+      its.service
+    ), (
+      '/Applications/Yamabiko.app/Contents/Helpers/yamabiko',
+      '/Library/Application Support/yamabiko/yamabiko.toml',
+      true
+    ));
+    expect(its.control(),
+        'unix:/Library/Application Support/yamabiko/yamabiko.sock');
+    expect(at((p) => p != '/Library/PrivilegedHelperTools/yamabiko').service,
+        isFalse,
+        reason: 'a configuration left by a service that was taken away');
+  });
+
+  test('on a Mac the rights are asked through osascript, for one command', () {
     const l = CoreLauncher(
         "/Applications/It's \"here\"/Yamabiko.app/Contents/Helpers/yamabiko",
         '/Users/me/Library/Application Support/yamabiko/yamabiko.toml');
-    final (exe, args) = l.command(windows: false, mac: true, withRights: true);
+    final (exe, args) =
+        l.serviceCommand(['-install', '-config', l.config], user: '501');
     expect(exe, 'osascript');
     expect(args, [
       '-e',
       // ignore: lines_longer_than_80_chars
-      'do shell script "\'/Applications/It\'\\\\\'\'s \\"here\\"/Yamabiko.app/Contents/Helpers/yamabiko\' -config \'/Users/me/Library/Application Support/yamabiko/yamabiko.toml\' -log \'/Users/me/Library/Application Support/yamabiko/yamabiko.log\' > /dev/null 2>&1 &" with administrator privileges'
+      'do shell script "\'/Applications/It\'\\\\\'\'s \\"here\\"/Yamabiko.app/Contents/Helpers/yamabiko\' \'-install\' \'-config\' \'/Users/me/Library/Application Support/yamabiko/yamabiko.toml\' \'-for\' \'501\'" with administrator privileges'
     ]);
-    final (plain, given) =
-        l.command(windows: false, mac: true, withRights: false);
-    expect(plain, l.core);
-    expect(given, ['-config', l.config, '-log', l.log]);
   });
 
-  test('what the shell is told starts yamabiko with its configuration',
+  test('what osascript says of a failure is said without what is around it',
+      () {
+    expect(
+        CoreLauncher.whyNot(
+            '0:215: execution error: 2026/12/27 12:00:00 yamabiko: PACKET MODE\r'
+            '2026/12/27 12:00:01 yamabiko: the service does not stop: launchctl (1)\n'),
+        'the service does not stop: launchctl');
+    expect(
+        CoreLauncher.whyNot('0:90: execution error: User canceled. (-128)\n'),
+        'User canceled.');
+    expect(CoreLauncher.whyNot(''), '');
+  });
+
+  test('the part of a Mac\'s service that is always there starts yamabiko',
       () async {
-    // In yamabiko's place, a program that writes down what it was given, in
-    // a folder whose name has a space and a quote in it.
-    final core = File("${dir.path}/yamabiko")
-      ..writeAsStringSync(
-          '#!/bin/sh\nprintf "%s\\n" "\$@" > "\$(dirname "\$0")/given.txt"\n');
-    await Process.run('chmod', ['+x', core.path]);
-    final l = CoreLauncher(core.path, "${dir.path}/yamabiko.toml");
-    final r = await Process.run('/bin/sh', ['-c', l.shellLine()]);
-    expect(r.exitCode, 0, reason: '${r.stderr}');
-    final given = File("${dir.path}/given.txt");
-    for (var i = 0; i < 40 && !given.existsSync(); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-    }
-    expect(given.existsSync(), isTrue, reason: 'yamabiko was not started');
-    expect(given.readAsStringSync().trim(),
-        '-config\n${l.config}\n-log\n${l.log}');
+    // In its place, one that says twice that yamabiko still runs.
+    final at = InternetAddress('${dir.path}/keeper.sock',
+        type: InternetAddressType.unix);
+    final server = await HttpServer.bind(at, 0);
+    final asked = <String>[];
+    server.listen((r) {
+      asked.add('${r.method} ${r.uri.path}');
+      r.response
+        ..statusCode = asked.length < 3 ? 409 : 204
+        ..close();
+    });
+    expect(await CoreLauncher.askKeeper(at.address), isTrue);
+    expect(asked, ['POST /start', 'POST /start', 'POST /start']);
+    await server.close(force: true);
+    expect(await CoreLauncher.askKeeper(at.address), isFalse);
   }, skip: Platform.isWindows);
 }

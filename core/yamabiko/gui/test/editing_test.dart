@@ -75,6 +75,7 @@ class Panel {
   }
 
   Future<void> go(WidgetTester tester, int tab) async {
+    await tester.ensureVisible(find.byType(TopTab).at(tab));
     await tester.tap(find.byType(TopTab).at(tab));
     await settle(tester);
   }
@@ -125,15 +126,15 @@ void main() {
       'over nothing that was saved there', (tester) async {
     final p = Panel();
     await p.open(tester);
-    await p.go(tester, 6);
+    await p.go(tester, 7);
     await tester.tap(find.byKey(const ValueKey('to:wire')));
     await p.settle(tester);
     await tester.enterText(setting('max_rate'), '30M');
 
     // On the names page, meanwhile, a rule is added and saved.
-    await p.go(tester, 2);
-    expect([for (var i = 0; i < 7; i++) p.marked(tester, i)],
-        [false, false, false, false, false, false, true]);
+    await p.go(tester, 3);
+    expect([for (var i = 0; i < 8; i++) p.marked(tester, i)],
+        [false, false, false, false, false, false, false, true]);
     await tester.enterText(
         find.byKey(const ValueKey('try-name')), 'added.example');
     await tester.pump();
@@ -147,9 +148,9 @@ void main() {
     expect(p.fields['max_rate'], isNull);
 
     // The settings are where they were left. Ctrl+S saves them.
-    await p.go(tester, 6);
+    await p.go(tester, 7);
     expect(find.text('30M'), findsWidgets);
-    expect(p.marked(tester, 2), isFalse);
+    expect(p.marked(tester, 3), isFalse);
     await tester.tap(setting('max_rate'));
     await tester.sendKeyDownEvent(commandKey);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
@@ -161,10 +162,25 @@ void main() {
 
     // With nothing to save the page is let go, and read again.
     await p.go(tester, 0);
-    expect(p.marked(tester, 6), isFalse);
+    expect(p.marked(tester, 7), isFalse);
     final reads = p.reads;
-    await p.go(tester, 6);
+    await p.go(tester, 7);
     expect(p.reads, reads + 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a page that could not be read has nothing to save',
+      (tester) async {
+    final p = Panel()..failRead = 1;
+    p.fields['apps_direct'] = ['steam.exe'];
+    await p.open(tester);
+    await p.go(tester, 2);
+    expect(find.textContaining('load failed'), findsOneWidget);
+    // So it is let go, and read again by who comes back to it.
+    await p.go(tester, 0);
+    expect(p.marked(tester, 2), isFalse);
+    await p.go(tester, 2);
+    expect(find.text('steam.exe'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -173,14 +189,14 @@ void main() {
       'what was saved since it was read', (tester) async {
     final p = Panel();
     await p.open(tester);
-    await p.go(tester, 6);
+    await p.go(tester, 7);
     await tester.tap(find.text('Raw TOML'));
     await p.settle(tester);
     final text = find.byWidgetPredicate((w) => w is TextField && w.expands);
     await tester.enterText(text, 'paths = 8\n');
     await p.go(tester, 0);
-    expect(p.marked(tester, 6), isTrue);
-    await p.go(tester, 6);
+    expect(p.marked(tester, 7), isTrue);
+    await p.go(tester, 7);
     expect(tester.widget<TextField>(text).controller!.text, 'paths = 8\n');
 
     p.file = 'paths = 4\nmtu = 1400\n'; // saved elsewhere
@@ -196,7 +212,7 @@ void main() {
     await p.settle(tester);
     expect(p.file, 'paths = 8\nmtu = 1400\n');
     await p.go(tester, 0);
-    expect(p.marked(tester, 6), isFalse);
+    expect(p.marked(tester, 7), isFalse);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -204,7 +220,7 @@ void main() {
       (tester) async {
     final p = Panel()..fields['max_rate'] = '10M';
     await p.open(tester);
-    await p.go(tester, 6);
+    await p.go(tester, 7);
     await tester.tap(find.byKey(const ValueKey('to:wire')));
     await p.settle(tester);
     Future<void> save(String rate) async {
@@ -226,7 +242,7 @@ void main() {
       (tester) async {
     final p = Panel();
     await p.open(tester);
-    await p.go(tester, 1);
+    await p.go(tester, 2);
     await tester.tap(find.text('Add app'));
     await p.settle(tester);
     // game.exe is on the board already.
@@ -236,8 +252,8 @@ void main() {
     expect(find.text('steam.exe'), findsOneWidget);
     // Not saved yet: kept, and said on the tab.
     await p.go(tester, 0);
-    expect(p.marked(tester, 1), isTrue);
-    await p.go(tester, 1);
+    expect(p.marked(tester, 2), isTrue);
+    await p.go(tester, 2);
     expect(find.text('steam.exe'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Save'));
     await p.settle(tester);

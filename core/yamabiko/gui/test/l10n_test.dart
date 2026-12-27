@@ -305,7 +305,10 @@ g(tr(r'raw'));
       expect(find.text('Settings'), findsNothing);
       // What the core names is shown as it names it.
       expect(
-          tester.widget<Text>(find.byKey(const ValueKey('station-name'))).data,
+          tester
+              .widget<Text>(find.byKey(const ValueKey('station-name')))
+              .textSpan!
+              .toPlainText(),
           'tokyo');
       expect(find.text('56 ms'), findsOneWidget);
     }
@@ -319,20 +322,22 @@ g(tr(r'raw'));
     // em, as Japanese text has, so a page whose words no longer fit fails
     // here with an overflow.
     for (final (tab, text) in [
-      (1, 'アプリ別ルーティング'),
-      (2, '最近 7'),
-      (3, '接続不可 2'),
-      (4, 'ログを検索'),
-      (5, 'キーを作成'),
-      (6, 'パスワードを共有する出口'),
+      (1, '自分の端末'),
+      (2, 'アプリ別ルーティング'),
+      (3, '最近 7'),
+      (4, '接続不可 2'),
+      (5, 'ログを検索'),
+      (6, 'キーを作成'),
+      (7, 'パスワードを共有する出口'),
       (0, '運行状況'),
     ]) {
+      await tester.ensureVisible(find.byType(TopTab).at(tab));
       await tester.tap(find.byType(TopTab).at(tab));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text(text), findsOneWidget, reason: 'tab $tab');
-      if (tab == 6) await everySection(tester);
-      if (tab == 2) await theRules(tester);
+      if (tab == 7) await everySection(tester);
+      if (tab == 3) await theRules(tester);
     }
 
     // Every page in Chinese too.
@@ -342,20 +347,22 @@ g(tr(r'raw'));
     expect(pill('运行中'), findsOneWidget);
     expect(find.text('Service status'), findsNothing);
     for (final (tab, text) in [
-      (1, '按应用分流'),
-      (2, '最近 7'),
-      (3, '连不上 2'),
-      (4, '在日志中查找'),
-      (5, '生成密钥'),
-      (6, '共用一个密码的出口'),
+      (1, '我的机器'),
+      (2, '按应用分流'),
+      (3, '最近 7'),
+      (4, '无法连接 2'),
+      (5, '在日志中查找'),
+      (6, '生成密钥'),
+      (7, '共用一个密码的出口'),
       (0, '运行状况'),
     ]) {
+      await tester.ensureVisible(find.byType(TopTab).at(tab));
       await tester.tap(find.byType(TopTab).at(tab));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text(text), findsOneWidget, reason: 'tab $tab');
-      if (tab == 6) await everySection(tester);
-      if (tab == 2) await theRules(tester);
+      if (tab == 7) await everySection(tester);
+      if (tab == 3) await theRules(tester);
     }
 
     lang.value = Lang.en;
