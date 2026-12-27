@@ -14,6 +14,10 @@ import java.util.Map;
 
 /** 临时监控: 按需10秒采样, 空闲不轮询。进程/线程CPU(%单核)+tun流量。 */
 public final class Diagnostics {
+    /** 内部版本号: 10秒监控按钮与监控日志统一带它, 便于区分
+     *  同为 0.2.0.3 的本地包。改内部号时只改这一处。 */
+    public static final String INTERNAL_BUILD = "3847";
+
     private Diagnostics() {}
 
     private static long clockTicks() {
@@ -58,14 +62,17 @@ public final class Diagnostics {
                 if (p.length < 11) continue;
                 String name = p[0].replace(":", "");
                 if (!name.startsWith("tun")) continue;
-                out.put(name, new long[]{parse(p[1]), parse(p[2]), parse(p[9]), parse(p[10])});
+                long[] vals = {parse(p[1]), parse(p[2]), parse(p[9]), parse(p[10])};
+                boolean bad = false;
+                for (long x : vals) if (x < 0) bad = true;
+                if (!bad) out.put(name, vals); // 解析失败不装 0
             }
         } catch (Exception ignored) {}
         return out;
     }
 
     private static long parse(String s) {
-        try { return Long.parseLong(s); } catch (Exception e) { return 0L; }
+        try { return Long.parseLong(s); } catch (Exception e) { return -1L; }
     }
 
     public static String pct(long delta, double seconds) {
@@ -116,26 +123,30 @@ public final class Diagnostics {
     /** Mobile.packetStats 两次 JSON 的差值: 哪条 loop 在醒、TUN 实际流量。 */
     public static String statsDiff(String a, String b) {
         if (a == null || b == null) return "无计数";
-        String[] keys = {"ack_wakes", "fec_wakes", "pumpwire_reads",
-                "pumpwire_timeouts", "pumplocal_reads", "explore_looks",
-                "watch_looks", "failover_looks", "wayout_looks",
+        String[] keys = {"tend_wakes", "pumpwire_reads",
+                "pumpwire_timeouts", "pumplocal_reads", "pumplocal_timeouts",
+                "explore_looks", "watch_looks", "failover_looks", "wayout_looks",
                 "stream_turns", "stream_timer_turns", "stream_pkt_turns",
-                "stream_wake_turns", "keepalives",
+                "stream_wake_turns", "keepalives", "dropped",
                 "in_packets", "in_bytes", "out_packets", "out_bytes",
                 "gc_cycles", "total_alloc"};
         StringBuilder sb = new StringBuilder();
         for (String k : keys) {
-            long d = jsonLong(b, k) - jsonLong(a, k);
+            // 核心没给的键不显假 0: 任一侧缺失标 --。
+            Long va = jsonLongOrNull(a, k);
+            Long vb = jsonLongOrNull(b, k);
             if (sb.length() > 0) sb.append(' ');
-            sb.append(k).append('=').append(d);
+            sb.append(k).append('=')
+                    .append(va == null || vb == null
+                            ? "--" : String.valueOf(vb - va));
         }
         return sb.toString();
     }
 
-    private static long jsonLong(String json, String key) {
+    private static Long jsonLongOrNull(String json, String key) {
         String pat = "\"" + key + "\":";
         int i = json.indexOf(pat);
-        if (i < 0) return 0;
+        if (i < 0) return null;
         int j = i + pat.length();
         long v = 0;
         while (j < json.length() && Character.isDigit(json.charAt(j))) {

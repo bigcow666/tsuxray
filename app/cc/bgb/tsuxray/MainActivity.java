@@ -200,16 +200,18 @@ public class MainActivity extends Activity {
     // 64MB 档已删 (太小), 旧值迁移见 migrateMemLimitModes。
     private static final String[] MEM_LIMIT_MODES =
             {"不限制 (默认)", "128MB (低内存设备)", "256MB (宽松)"};
-    // fake-TCP 要 raw socket (CAP_NET_RAW/root), 安卓无 root 用不了,
-    // 选项去掉; 旧节点/旧链接的 faketcp 转 tcp、faketcp-auto 转
-    // auto (auto 回退真 TCP), 见 androidTransport。
-    private static final String[] TRANSPORTS = {"auto", "udp", "tcp"};
-    private static final String[] TRANSPORT_LABELS =
-            {"自动（UDP 优先）", "UDP", "TCP"};
-    // 节点伪装单选 (互斥, 四选一): 0 关闭 1 QUIC look 2 TLS look
-    // 3 obfs 混淆。look 与 obfs 官方不共用, 不再两个开关各开各的。
+    // 官版传输 udp/faketcp/faketcp-auto; tcp/auto 已删通道
+    // 迁移 udp (见 androidTransport)。节点伪装单选 (互斥):
+    // 0 关闭 1 QUIC look 2 obfs 混淆 3 TLS look。look 与 obfs
+    // 官方不共用; look×transport 联动见 validateLookTransport:
+    // quic 配 udp/faketcp-auto, tls 只配 faketcp。
     private static final String[] DISGUISE_LABELS =
-            {"关闭", "Chrome QUIC", "TLS", "obfs 混淆"};
+            {"关闭", "Chrome QUIC", "obfs 混淆", "TLS"};
+    // 官版传输: udp / faketcp / faketcp-auto (fake-TCP 需 root)。
+    private static final String[] TRANSPORT_VALUES =
+            {"udp", "faketcp", "faketcp-auto"};
+    private static final String[] TRANSPORT_LABELS =
+            {"UDP", "fake-TCP (需 root)", "fake-TCP 自动 (需 root)"};
     // 结构化节点表单的下拉选项 (值与 params 里存的一致)。
     private static final String[] NET_TYPES =
             {"tcp", "ws", "grpc", "httpupgrade", "xhttp", "kcp"};
@@ -247,8 +249,8 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (310.34)";
-    private static final String VER_TSUBASA = "tsubasa (310.34)";
+    private static final String VER_YAMABIKO = "yamabiko (313.05)";
+    private static final String VER_TSUBASA = "tsubasa (313.05)";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -291,9 +293,6 @@ public class MainActivity extends Activity {
     private String lastPathsSig = null;
     private JSONArray cachedPathsArr = null;
     private volatile String cachedPathsSig = "";
-    private LinearLayout udpSwitchRow;
-    private Button udpSwitchBtn;
-    private boolean manualUdpSwitchPending = false;
     private Button toggleButton;
     private LinearLayout toggleBar;
     // nodes
@@ -383,14 +382,40 @@ public class MainActivity extends Activity {
                 return t;
             });
     private long lastRx = -1, lastTx = -1, lastTime = 0;
+    // 3812 速度口径: 隧道节点用官版 bytes_up/down 差分。
+    private long lastTunUp = -1, lastTunDown = -1, lastTunTime = 0;
+    // 第一秒速度: 缓存最近真值, tick 不许用 null 抹空; 首个
+    // bytes 样本只做基线时靠 dl 未出数 700ms 快查算差分,
+    // 第一秒内出真实速度, 不等 5 秒 tick/control 门控。
+    private volatile String cachedSpeed = "↑--\n↓--";
+    private volatile long cachedSpeedAt = 0;
+    private volatile boolean speedWarmupScheduled = false;
     // 隧道延迟只靠 control stats (tsubasa 恒集成 TUN 无 SOCKS
     // 监听, 不做 SOCKS 探针兜底)。
     private volatile boolean controlRttValid = false;
-    // control 轮询降频: 速度 1 秒差分, control 每 3 秒查一次, 中间显示缓存。
+    // control 轮询: 稳态 5 秒; 主页 dl 三数未出 (--/无 dl 字段)
+    // 时 700ms 快查 (HomePollPolicy, 每段快查窗上限 15 秒防
+    // 耗电), 出数回 5 秒, 中间显示缓存。
     private long lastControlPollAt = 0;
-    private volatile String cachedLoss = "--";
-    private volatile String cachedRecovered = "--";
-    private volatile String cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
+    private volatile boolean homeDlShown = false;
+    private volatile long fastEpisodeStartAt = 0;
+    // control 在途去重: 第一秒补查/tick/连接补查叠加时只发
+    // 一条, 其余只回填缓存并记 pending, 完成后再补一条。
+    // 原无去重时单线程池串行排队, 每条最长 1.2 秒超时,
+    // 新鲜值被旧请求堵住, 主页数字长时间空白/--。
+    private volatile boolean controlInFlight = false;
+    private volatile boolean controlPollPending = false;
+    private volatile long cachedStatsAt = 0;
+    // 主页丢包缓存时刻: 最近一次有效窗口数时刻。空闲保留
+    // 显示不 --, 切节点/停止 resetStatsDisplay 清零。
+    private volatile long cachedLossAt = 0;
+    private volatile String cachedLoss = "0%";
+    private volatile String cachedRecovered = "0%";
+    private volatile String cachedResidual = "0%";
+    private volatile String cachedUplink = "0%";
+    private volatile long cachedUplinkAt = 0;
+    private volatile long homeTrafficAt = 0;
+    private volatile String cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
     private volatile String cachedRtt = "--";
     // 统计代次: 切节点/重启/停止时递增, 旧轮询线程结果作废,
     // 防旧会话统计覆盖新会话显示。
@@ -398,24 +423,41 @@ public class MainActivity extends Activity {
     private int lastStatsPort = -1;
     private long lastSwitchDoneAt = 0;
     private long lastSwitchGen = 0;
-    // 主页丢包渐进窗口: 连接后窗口 5 秒起步, 随连接时长
-    // 逐渐扩到 60 秒封顶, 之后 60 秒滑动窗。下行/已补回/残余/
-    // 上行/上行TCP 同一窗口; 每轨上/下仍 Go 瞬时衰减值不进窗口。
-    // 下行三项优先走一本账 dl_* 累计计数差分 (expected=
-    // direct+recovered+missing), 窗口 Δexpected 不足退累计直算
-    // (小样本真实比例); 无 dl 字段的下载版旧核心回退 FEC 旧口径,
-    // 窗口样本不足退官方衰减/累计直显。
+    // 主页下行满 10 秒窗差分 (dl 一本账全流量,
+    // streams 为主时数据报账不动, 故不用 PeerSent 记分卡)。
     private static final class LossStats {
         double down = Double.NaN, recovered = Double.NaN;
-        double residual = Double.NaN, uplink = Double.NaN, tcp = Double.NaN;
-        long windowSec = 5;
+        double residual = Double.NaN, uplink = Double.NaN;
+        long windowSec = 10;
+    }
+    // 分路下行 (3844 li 要每项 path 下行): 用核心
+    // recv_loss, 每轨入站线缆丢包真值 (对方在该轨封
+    // 的包含 stream, 未到达占比, 15 秒衰减, 正式版
+    // 3340 同源嫁接)。不用 src 账: recovered 记修复
+    // 包到达轨, 修复集中一轨冲 90% 假数 (3836)。
+    // 3847: 未用轨不显陈旧衰减值, 无样本不假 0, 显 --。
+    private static double upLossOf(JSONObject pa) {
+        return pa.has("loss") ? pa.optDouble("loss", 0) : Double.NaN;
+    }
+    private static double downLossOf(JSONObject pa) {
+        return pa.has("recv_loss") ? pa.optDouble("recv_loss", 0) : Double.NaN;
+    }
+    // 每轨上/下文字 (3847): 活跃轨有值钳 0..100 真数;
+    // 未用/已死轨显 -- 不挂陈旧值, 无样本显 -- 不假 0。
+    static String pathLossText(boolean active, double up, double down) {
+        if (!active) return "上-- 下--";
+        String u = Double.isNaN(up) ? "--"
+                : pctText(Math.max(0, Math.min(100, up * 100)));
+        String d = Double.isNaN(down) ? "--"
+                : pctText(Math.max(0, Math.min(100, down * 100)));
+        return "上" + u + " 下" + d;
     }
     private static final class LossSample {
-        long t, delivered, recovered, streamBase, sentTotal;
-        // 一本账累计计数 (新核心); hasDl=false 为旧核心样本。
-        long dlExpected, dlDirect, dlRecovered, dlMissing;
-        double lossPct, streamLossPct, uplink;
-        boolean hasLoss, hasStreamLoss, hasDl;
+        long t, delivered, recovered, sentTotal;
+        double lossPct, uplink;
+        boolean hasLoss;
+        long peerSent, fated, lost;
+        long dlExpected, dlRecovered, dlMissing;
     }
     private final List<LossSample> lossSamples = new ArrayList<>();
     private long lossWindowStartAt = 0;
@@ -451,6 +493,13 @@ public class MainActivity extends Activity {
     private boolean activityResumed = false;
     private final Runnable autoRestartRunnable = this::doAutoRestart;
     private final Runnable tickRunnable = this::tickLoop;
+    // pending 补查: 在途请求完成后再查一份新鲜值; 执行时复核
+    // 主页/前台, 后台或非主页直接丢弃不发请求。
+    private final Runnable controlPendingPoll = () -> {
+        if (curTab != 0 || !activityResumed) return;
+        lastControlPollAt = 0; // 补查绕过间隔门控
+        pollStatus();
+    };
 
     private static class AppItem {
         String name, pkg;
@@ -512,20 +561,8 @@ public class MainActivity extends Activity {
                 .putInt("memLimitMode", 0).apply();
     }
 
-    // FEC target 默认改为 0.001 (官方默认/均衡)。存量正好
-    // 0.0005 多为旧默认落盘, 一次性迁到 0.001; 标记置位后
-    // 不再动, 用户之后手动改回 0.0005 也不会被改走。
-    // 其他值不动。须在建设置页输入框前执行。
-    private void migrateFecTargetDefault() {
-        if (prefs.getBoolean("fecTargetMigrated001", false)) return;
-        SharedPreferences.Editor e = prefs.edit()
-                .putBoolean("fecTargetMigrated001", true);
-        if ("0.0005".equals(prefs.getString("fecTarget", null))) {
-            e.putString("fecTarget", "0.001");
-            LogBus.add("FEC target 已改为默认 0.001 (设置里可改回 0.0005)");
-        }
-        e.apply();
-    }
+    // FEC target 不自动迁移: 存量值 (含用户手动设的 0.0005)
+    // 原样保留, 不改用户设定参数; 无存量时默认 0.001。
 
     // 界面整体缩放系数: 设计宽 400dp 基准, 按实际屏宽等比
     // (边框圆角/描边/按钮/导航/字号一起缩放), 钳 0.88~1.12
@@ -543,7 +580,8 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.2 (3340正式包)");
+        LogBus.add("[版本] TsuXray 0.2.0.3 (" + Diagnostics.INTERNAL_BUILD
+                + " 本地包 · 核心 313.05)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -555,7 +593,6 @@ public class MainActivity extends Activity {
         migrateDnsDirectDefault();
         migrateSmartDnsDefaultOff();
         migrateMemLimitModes();
-        migrateFecTargetDefault();
         applyThemeColors();
         migrateLegacyCore();
         // 下载核心能力门控 (更新 App 后旧选择自动失效也靠这里):
@@ -748,7 +785,7 @@ public class MainActivity extends Activity {
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         headRow.setGravity(Gravity.CENTER_VERTICAL);
         headRow.setPadding(dp(4), 0, dp(4), dp(8));
-        TextView title = text("TsuXray 激进", 22, TXT, true);
+        TextView title = text("TsuXray", 22, TXT, true);
         title.setLetterSpacing(-0.01f);
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -756,7 +793,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("新版核心，服务端需用户自行同步升级到310.29以上", 12, ACCENT, true);
+        TextView coreNote = text("核心 313.05，服务端需用户自行同步升级到 313.05（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -797,32 +834,6 @@ public class MainActivity extends Activity {
         homeTransport = text("", 12, GOOD, true);
         ruleRow.addView(homeTransport);
         stateCard.addView(ruleRow);
-        // TCP 回退时才出现的手动重试 UDP 提示行 (重启重试, 现有连接会断几秒)。
-        udpSwitchRow = new LinearLayout(this);
-        udpSwitchRow.setOrientation(LinearLayout.HORIZONTAL);
-        udpSwitchRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams udpRowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        udpRowLp.topMargin = dp(6);
-        udpSwitchRow.setLayoutParams(udpRowLp);
-        TextView udpPrompt = text("当前 TCP 回退，是否切换到 UDP？", 14, TXT, false);
-        udpPrompt.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        udpSwitchRow.addView(udpPrompt);
-        udpSwitchBtn = new Button(this);
-        udpSwitchBtn.setText("切换到 UDP");
-        udpSwitchBtn.setTextSize(14 * uiScale);
-        udpSwitchBtn.setTextColor(TXT);
-        udpSwitchBtn.setBackground(rippleBg(CHIPBG, dp(16)));
-        udpSwitchBtn.setMinHeight(dp(38));
-        udpSwitchBtn.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        udpSwitchBtn.setOnClickListener(v -> manualSwitchToUdp());
-        udpSwitchRow.addView(udpSwitchBtn);
-        udpSwitchRow.setVisibility(View.GONE);
-        stateCard.addView(udpSwitchRow);
         Button switchBtn = new Button(this);
         switchBtn.setText("切换节点");
         switchBtn.setTextSize(14 * uiScale);
@@ -842,7 +853,7 @@ public class MainActivity extends Activity {
         // 10秒监控默认隐藏: 连点首页标题5次显示; 只存实例状态
         // 不落盘, 下次打开 App 依旧隐藏。
         final Button monitorBtn = new Button(this);
-        monitorBtn.setText("10秒监控");
+        monitorBtn.setText("10秒监控 · " + Diagnostics.INTERNAL_BUILD);
         monitorBtn.setTextSize(14 * uiScale);
         monitorBtn.setBackground(rippleBg(FIELD, dp(16)));
         monitorBtn.setTextColor(ACCENT);
@@ -878,13 +889,13 @@ public class MainActivity extends Activity {
         speedView.setMaxLines(2);
         speedView.setEllipsize(null);
         speedView.setTextSize(10 * uiScale); // 两行初始字号同 setSpeedText 首档, 首刷前也不裁 ↓
-        // 分开显示: 下行/已补回大格并排, 残余/上行/上行TCP
-        // 小字单列, 不合并线损。
+        // 分开显示: 下行/已补回大格并排, 残余/上行
+        // 小字单列, 不合并线损。上行只留线路丢包一个。
         TextView[] lossLabelOut = new TextView[1];
-        lossView = statCell(stats, "下行丢包", "--", lossLabelOut);
+        lossView = statCell(stats, "下行丢包", "0%", lossLabelOut);
         lossLabel = lossLabelOut[0];
         TextView[] recoveredLabelOut = new TextView[1];
-        recoveredView = statCell(stats, "已补回", "--", recoveredLabelOut);
+        recoveredView = statCell(stats, "已补回", "0%", recoveredLabelOut);
         recoveredLabel = recoveredLabelOut[0];
         TextView[] rttLabelOut = new TextView[1];
         rttView = statCell(stats, "延迟", "--", rttLabelOut);
@@ -895,15 +906,14 @@ public class MainActivity extends Activity {
         stats.setLayoutParams(stlp);
         page.addView(stats);
 
-        homeLossNote = text("上行丢包 -- · 残余 -- · 上行TCP丢包 --", 11, SUB, false);
+        homeLossNote = text("上行线路丢包 0% · 残余 0% · 全流量口径", 11, SUB, false);
         homeLossNote.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         homeLossNote.setSingleLine(true);
-        // 固定字号: AutoSize 每帧重做字号二分测量并可能改行高触发
-        // 整页 relayout, 是面板 RenderThread 偏高嫌疑; 小字行文本
-        // 长度基本固定, 10sp 不截断。
-        homeLossNote.setTextSize(10 * uiScale);
+        homeLossNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // 不用 AutoSize 字号 (正式版禁用, 面板线已关闭):
+        // 固定字号, 窄屏靠单行省略号不撑框。
         homeLossNote.setGravity(Gravity.CENTER);
         homeLossNote.setPadding(dp(4), 0, dp(4), dp(6));
         page.addView(homeLossNote);
@@ -931,7 +941,7 @@ public class MainActivity extends Activity {
         pathsActiveLabel = text("", 11, SUB, false);
         pathsHead.addView(pathsActiveLabel);
         pathsCard.addView(pathsHead);
-        TextView pathsNote = text("上/下为线路丢包 (未补偿, 瞬时)", 10, SUB, false);
+        TextView pathsNote = text("上/下为每轨线路丢包 (核心衰减值)", 10, SUB, false);
         pathsNote.setPadding(0, dp(1), 0, dp(2));
         pathsCard.addView(pathsNote);
         pathsRows = new LinearLayout(this);
@@ -966,8 +976,9 @@ public class MainActivity extends Activity {
         if (monitoring) return;
         monitoring = true;
         btn.setEnabled(false);
-        btn.setText("监控中10秒...");
-        LogBus.add("[监控] 开始: App主进程 + :tun核心进程 同采10秒");
+        btn.setText("监控中10秒... · " + Diagnostics.INTERNAL_BUILD);
+        LogBus.add("[监控] 内部版本" + Diagnostics.INTERNAL_BUILD
+                + " 开始: App主进程 + :tun核心进程 同采10秒");
         try {
             Intent i = new Intent(TunService.ACTION_MONITOR);
             i.setClass(this, TunService.class);
@@ -1005,7 +1016,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 monitoring = false;
                 btn.setEnabled(true);
-                btn.setText("10秒监控");
+                btn.setText("10秒监控 · " + Diagnostics.INTERNAL_BUILD);
             });
         }, "tsu-ui-monitor");
         t.setDaemon(true);
@@ -1432,7 +1443,8 @@ public class MainActivity extends Activity {
         coreCard.addView(memSpinner);
         coreCard.addView(label("FEC 残余丢包目标 · 全局默认 (默认 0.001 均衡, "
                 + "0.0005 强力, 0.0001 极致; 越小补越多、越费流量; "
-                + "节点里可单独覆盖)"));
+                + "节点里可单独覆盖; 只对 312 及以前服务端, "
+                + "313 服务端新 FEC 不吃此参数)"));
         fecTargetInput = input(prefs.getString("fecTarget", "0.001"), "0.001");
         fecTargetInput.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
@@ -3329,11 +3341,10 @@ public class MainActivity extends Activity {
         serverPort.setInputType(InputType.TYPE_CLASS_NUMBER);
         EditText password = input(old == null ? "" : old.optString("password", ""), "密码 / UUID");
 
-        // 隧道节点表单: FEC/混淆/传输, 新建默认开/开/auto。
+        // 隧道节点表单: FEC/传输/伪装。
         LinearLayout tunnelForm = new LinearLayout(this);
         tunnelForm.setOrientation(LinearLayout.VERTICAL);
         boolean initFec = old != null ? nodeFec(old) : true;
-        String initTransport = old != null ? nodeTransport(old) : "auto";
         Switch nodeFecSwitch = switchRow(tunnelForm, "FEC 纠错", initFec);
         styleEditSwitch(nodeFecSwitch);
         editDivider(tunnelForm);
@@ -3348,9 +3359,17 @@ public class MainActivity extends Activity {
         editNote(tunnelForm, "空=用全局默认 " + fecTargetText()
                 + " (官方默认 0.001); 填值只对本节点生效, "
                 + "如烂线路 0.0005 强力、"
-                + "0.0001 极致 (越小补越多、越费流量)。");
-        // 伪装单选互斥: 关闭/QUIC/TLS/obfs 四选一 (新建默认 Chrome
-        // QUIC, 伪装域名默认留空自己填)。look-name 只在选 QUIC/TLS 时露。
+                + "0.0001 极致 (越小补越多、越费流量); "
+                + "只对 312 及以前服务端, 313 服务端不吃此参数。");
+        // 伪装单选互斥: 关闭/QUIC/obfs/TLS 四选一 (新建默认
+        // Chrome QUIC)。look-name 选 QUIC/TLS 时露; 保存时
+        // validateLookTransport 拦 look×transport 不配组合。
+        Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
+                nodeTransportIndex(old));
+        styleEditSpinner(nodeTransportSpinner);
+        editRow(tunnelForm, "传输", nodeTransportSpinner);
+        editNote(tunnelForm, "fake-TCP 需 root, 非 root 安卓用不了; "
+                + "服务端须同步开启。");
         Spinner nodeDisguiseSpinner = spinner(DISGUISE_LABELS,
                 nodeDisguise(old));
         styleEditSpinner(nodeDisguiseSpinner);
@@ -3364,15 +3383,26 @@ public class MainActivity extends Activity {
         // 分隔线, 描述后再补一条。
         disguiseNameBox.removeViewAt(
                 disguiseNameBox.getChildCount() - 1);
-        editNote(tunnelForm, "四选一不能同开; QUIC/TLS 须服务端同步开启。");
+        editNote(tunnelForm, "不能同开; QUIC 配 UDP/fake-TCP自动, TLS 只配 fake-TCP; 须服务端同步开启。");
         editDivider(tunnelForm);
+        // 浏览器握手 hello=browser (313 官方链接参数): 开=
+        // 服务端按浏览器原样收 look 握手 (双钥匙), 省一遍
+        // 探测握手。默认关, 存量节点无字段=关; 只对 313
+        // 服务端有意义, 旧服务端开了也不认、照旧探测。
+        // 只配 QUIC/TLS 伪装生效, 关/obfs 时存着不生效。
+        Switch nodeHelloSwitch = switchRow(tunnelForm,
+                "浏览器握手 hello", old != null && nodeHello(old));
+        styleEditSwitch(nodeHelloSwitch);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "默认关; 只对 313 服务端, "
+                + "须配 QUIC/TLS 伪装才生效 (hello=browser)。");
         Runnable syncDisguiseName = () -> {
             int d = nodeDisguiseSpinner.getSelectedItemPosition();
-            disguiseNameBox.setVisibility(d == 1 || d == 2
+            disguiseNameBox.setVisibility(d == 1 || d == 3
                     ? View.VISIBLE : View.GONE);
         };
         syncDisguiseName.run();
-        // 伪装下拉监听在传输策略下拉建好后统一注册 (两边联动)。
+        // 伪装下拉只同步伪装域名显隐; 联动校验在保存时统一拦。
         Switch nodeCcSwitch = switchRow(tunnelForm,
                 "Copa 拥塞控制", old != null && nodeCc(old));
         styleEditSwitch(nodeCcSwitch);
@@ -3408,71 +3438,56 @@ public class MainActivity extends Activity {
             });
         }
         editNote(tunnelForm, "默认关; 开后 UDP 只发一次不进 FEC。");
-        Spinner nodeTransportSpinner = spinner(TRANSPORT_LABELS,
-                transportIndex(initTransport));
-        styleEditSpinner(nodeTransportSpinner);
-        editRow(tunnelForm, "传输策略", nodeTransportSpinner);
-        // 传输策略 <-> 握手伪装联动 (官方耦合): QUIC 只配 UDP 向
-        // (auto/udp), TLS 只配 TCP。fake-TCP 安卓要 root 已去掉。
-        // 切一边配错自动改另一边并 toast 说明, 不等保存报错才发现;
-        // obfs/关闭与传输无关不动。last* 记初始值, 打开编辑页的
-        // 初始回调 pos==last 直接忽略 (不弹不改); 程序 setSelection
-        // 前先更新 last*, 回调同样被忽略, 防监听循环。
-        final int[] lastDisguise = {nodeDisguise(old)};
-        final int[] lastTransport = {transportIndex(initTransport)};
+        // 拒绝 QUIC 单开关: 只映射官方 streams.http3 一个键, 不加
+        // 第二参数。开=http3 false, 核心 ICMP 拒绝隧道 UDP/443
+        // 逼 TCP (比官方 VN 强: VN 只回 >=1200B Initial); 关=http3
+        // true, QUIC 走隧道 (无 VN 无 ICMP)。默认开 (新建/存量无
+        // rejectQuic 字段都拒绝)。与 datagram 不冲突: 开时 QUIC
+        // 在路由层被拒、不进 datagram, 其它 UDP 照常; 关时
+        // datagram 开走 datagram、关走包模式 FEC。与握手伪装
+        // look=quic 无关。高级 TOML 写了 streams.http3 时粘贴
+        // 优先, 开关显示有效值、拨动明说不生效。
+        Switch nodeRejectQuicSwitch = switchRow(tunnelForm,
+                "拒绝 QUIC", old == null || nodeRejectQuic(old));
+        styleEditSwitch(nodeRejectQuicSwitch);
+        editDivider(tunnelForm);
+        if (idx >= 0) {
+            final boolean[] reverting = {false};
+            nodeRejectQuicSwitch.setOnCheckedChangeListener((v, on) -> {
+                if (reverting[0]) return;
+                try {
+                    JSONObject cur = nodes.optJSONObject(idx);
+                    if (cur == null) return;
+                    if (advTomlHasKey(cur, "streams.http3")) {
+                        reverting[0] = true;
+                        nodeRejectQuicSwitch.setChecked(!on);
+                        reverting[0] = false;
+                        toast("高级 TOML 已写 streams.http3, "
+                                + "以粘贴为准, 开关不生效");
+                        return;
+                    }
+                    cur.put("rejectQuic", on);
+                    saveNodes();
+                    toast("拒绝 QUIC " + (on ? "开" : "关")
+                            + (idx == nodeSel && CoreService.running
+                                    ? ", 自动重连生效" : ", 已保存"));
+                    if (idx == nodeSel)
+                        scheduleAutoRestart("编辑当前节点拒绝 QUIC");
+                } catch (Exception e) {
+                    toast("保存失败: " + e.getMessage());
+                }
+            });
+        }
+        editNote(tunnelForm, "默认开; 开=ICMP 拒绝隧道 QUIC 逼 TCP, "
+                + "关=QUIC 走隧道。");
         nodeDisguiseSpinner.setOnItemSelectedListener(
                 new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(
                             AdapterView<?> parent, View view, int pos,
                             long id) {
+                        // pos: 0 关闭 1 QUIC 2 obfs。只同步域名
+                        // 显隐, 不弹联动 toast、不改其它控件。
                         syncDisguiseName.run();
-                        if (pos == lastDisguise[0]) return;
-                        lastDisguise[0] = pos;
-                        int t = nodeTransportSpinner
-                                .getSelectedItemPosition();
-                        if (pos == 1 && t == 2) {
-                            lastTransport[0] = 0;
-                            nodeTransportSpinner.setSelection(0);
-                            toast("Chrome QUIC 须配 UDP 向传输, "
-                                    + "传输策略已自动改自动（UDP 优先）");
-                        } else if (pos == 2 && t != 2) {
-                            // 脚本默认 tcp-listen, TLS 联动改真 TCP。
-                            lastTransport[0] = 2;
-                            nodeTransportSpinner.setSelection(2);
-                            toast("TLS 伪装须配 TCP, "
-                                    + "传输策略已自动改 TCP");
-                        }
-                    }
-                    @Override public void onNothingSelected(
-                            AdapterView<?> parent) {}
-                });
-        nodeTransportSpinner.setOnItemSelectedListener(
-                new AdapterView.OnItemSelectedListener() {
-                    @Override public void onItemSelected(
-                            AdapterView<?> parent, View view, int pos,
-                            long id) {
-                        if (pos == lastTransport[0]) return;
-                        lastTransport[0] = pos;
-                        int d = nodeDisguiseSpinner
-                                .getSelectedItemPosition();
-                        if (pos == 2 && d == 1) {
-                            // QUIC 只配 UDP 向; 切 tcp 自动
-                            // 跳 TLS (同服务端 look 一套, TCP 形状);
-                            // 脚本默认 look quic 必应, obfs 手动选。
-                            lastDisguise[0] = 2;
-                            nodeDisguiseSpinner.setSelection(2);
-                            syncDisguiseName.run();
-                            toast(TRANSPORT_LABELS[pos]
-                                    + " 不能配 Chrome QUIC 伪装, "
-                                    + "已自动切换 TLS 伪装, 请确认伪装域名");
-                        } else if (pos != 2 && d == 2) {
-                            lastDisguise[0] = 1;
-                            nodeDisguiseSpinner.setSelection(1);
-                            syncDisguiseName.run();
-                            toast(TRANSPORT_LABELS[pos]
-                                    + " 须配 Chrome QUIC 伪装, "
-                                    + "已自动切换, 请确认伪装域名");
-                        }
                     }
                     @Override public void onNothingSelected(
                             AdapterView<?> parent) {}
@@ -3559,9 +3574,16 @@ public class MainActivity extends Activity {
                 + "服务器地址填中转机。链密码整条链同一个: 中转机、"
                 + "落地机、App 都填同一个; 连接密钥是落地机的。"
                 + "伪装须与中转/落地一致 (中转机、落地机、App "
-                + "同一种伪装与域名); 传输只能 UDP, 不能 TCP/auto/"
-                + "faketcp, 也不能配 TLS 伪装; 中转 MTU 自动"
+                + "同一种伪装与域名); 中转 MTU 自动"
                 + " (默认 1343, 改了 mtu 跟着变)。");
+        // also 多地址 (官版): 同服务器其它 IP, 路径也试; 空=不用。
+        EditText nodeAlsoEdit = input(old == null ? ""
+                : nodeAlso(old), "空=不用, 如 1.2.3.4,[::1]:443");
+        styleEditInput(nodeAlsoEdit);
+        editRow(tunnelForm, "also 多地址", nodeAlsoEdit);
+        editNote(tunnelForm, "同一服务器的其它 IP/IP:端口逗号分隔 "
+                + "(只认 IP 不认域名, 官版 also=); "
+                + "不能与中转同用。");
 
         // 常用参数 + 高级 TOML 粘贴: 高级表单堆已删, 常用只留
         // max-rate/hop (paths/伪装在上面隧道参数区下拉调);
@@ -3620,29 +3642,21 @@ public class MainActivity extends Activity {
                 try {
                     int rm = Math.min(2, Math.max(0,
                             prefs.getInt("ruleMode", 0)));
-                    // 预填跟当前表单走: 已填中转链密码时传输
-                    // 必须是 udp (预填 auto 保存会被 via 守卫拦,
-                    // 看着像 TOML 坑人); 伪装跟单选走。
+                    // 预填跟当前表单走: 传输/伪装跟单选。
                     int dNow = nodeDisguiseSpinner
                             .getSelectedItemPosition();
-                    boolean viaNow = !nodeViaEdit.getText()
-                            .toString().isEmpty();
-                    String tNow = viaNow ? "udp" : TRANSPORTS[
-                            nodeTransportSpinner
-                                    .getSelectedItemPosition()];
                     initial = old == null
                             ? "# 当前默认配置, 改完保存以这里为准\n"
-                                    + "transport = \"" + tNow + "\"\n"
+                                    + "transport = \"" + TRANSPORT_VALUES[nodeTransportSpinner.getSelectedItemPosition()] + "\"\n"
                                     + "paths = 4\n"
                                     + (dNow == 1 ? "look = \"quic\"\n"
-                                            : dNow == 2
-                                                    ? "look = \"tls\"\n"
-                                                    : "")
-                                    + (dNow == 1 || dNow == 2
+                                            : dNow == 3
+                                                    ? "look = \"tls\"\n" : "")
+                                    + (dNow == 1 || dNow == 3
                                             ? "# look-name = \"\"  # 伪装域名必填，自己填\n"
                                             : "")
                                     + "\n[fec]\nenabled = true\n\n[obfs]\n"
-                                    + "enabled = " + (dNow == 3)
+                                    + "enabled = " + (dNow == 2)
                                     + "\n"
                             : "# 当前生效配置 (密码/服务器等身份字段已省略, 保存时自动忽略)\n"
                                     + buildConfigToml(old,
@@ -3955,18 +3969,46 @@ public class MainActivity extends Activity {
                             // 不导出 (切类型带过来的也清)。
                             assembled.remove("via");
                             assembled.remove("via-password");
+                            assembled.remove("also");
+                            assembled.remove("hello");
                             n.put("params", assembled);
                         }
                         n.put("fec", nodeFecSwitch.isChecked());
                         // 伪装单选: 只有选 obfs 才 obfs 开, 其余恒关。
                         int disguise = nodeDisguiseSpinner
                                 .getSelectedItemPosition();
-                        n.put("obfs", disguise == 3);
+                        n.put("obfs", disguise == 2);
                         n.put("cc", nodeCcSwitch.isChecked());
                         n.put("streams", nodeStreamsSwitch.isChecked());
                         n.put("streamsUdp", nodeStreamsUdpSwitch.isChecked());
-                        n.put("transport", TRANSPORTS[
-                                nodeTransportSpinner.getSelectedItemPosition()]);
+                        n.put("rejectQuic", nodeRejectQuicSwitch.isChecked());
+                        n.put("transport", TRANSPORT_VALUES[
+                                nodeTransportSpinner
+                                        .getSelectedItemPosition()]);
+                        String alsoVal = nodeAlsoEdit.getText()
+                                .toString().trim();
+                        if ("tsubasa".equals(type))
+                            validateAlso(alsoVal, TRANSPORT_VALUES[
+                                    nodeTransportSpinner
+                                            .getSelectedItemPosition()],
+                                    !nodeViaEdit.getText().toString()
+                                            .isEmpty());
+                        // also 只对 tsubasa 节点落盘, 非隧道节点
+                        // 恒空不残留 (同 hello 口径)。
+                        n.put("also", "tsubasa".equals(type)
+                                ? alsoVal : "");
+                        // hello 只存 tsubasa 节点字段 (布尔);
+                        // 非 tsubasa 恒关不残留。look 关/obfs
+                        // 时也存, 切回伪装自动生效 (保存后
+                        // toast 明说当前不生效, 不静默)。
+                        n.put("hello", "tsubasa".equals(type)
+                                && nodeHelloSwitch.isChecked());
+                        JSONObject cleanParams = n.optJSONObject("params");
+                        if (cleanParams != null) {
+                            cleanParams.remove("also");
+                            cleanParams.remove("hello");
+                            n.put("params", cleanParams);
+                        }
                         String tunAddr = nodeTunAddrEdit.getText()
                                 .toString().trim();
                         if (!tunAddr.isEmpty())
@@ -3992,6 +4034,10 @@ public class MainActivity extends Activity {
                             Iterator<String> ak = oldAdv.keys();
                             while (ak.hasNext()) {
                                 String k = ak.next();
+                                // 旧 adv 死键迁移忽略不带入:
+                                // tcp-sni/tcp-insecure/cc.compete/
+                                // failover/diag/sni/transport。
+                                if (isDeadAdvKey(k)) continue;
                                 adv.put(k, oldAdv.optString(k, ""));
                             }
                         }
@@ -4002,14 +4048,15 @@ public class MainActivity extends Activity {
                             if (av.isEmpty()) adv.remove(e.getKey());
                             else adv.put(e.getKey(), av);
                         }
-                        // 伪装单选落盘: QUIC/TLS 写 look+look-name,
+                        // 伪装单选落盘: QUIC 写 look+look-name,
                         // 关闭/obfs 清 look (look-name 保留 typed 值,
-                        // 切回 QUIC/TLS 不用重填, 核心无 look 时忽略)。
-                        // TOML 粘贴写了 look 时生成配置仍粘贴优先。
+                        // 切回 QUIC 不用重填, 核心无 look 时忽略)。
+                        // TOML 粘贴写了 look 时生成配置仍粘贴优先
+                        // (粘贴 look=tls 保留, 联动校验统一拦不配组合)。
                         if ("tsubasa".equals(type)) {
-                            if (disguise == 1 || disguise == 2) {
-                                adv.put("look",
-                                        disguise == 1 ? "quic" : "tls");
+                            if (disguise == 1 || disguise == 3) {
+                                adv.put("look", disguise == 3
+                                        ? "tls" : "quic");
                                 String ln = nodeLookNameEdit.getText()
                                         .toString().trim();
                                 if (ln.isEmpty())
@@ -4088,25 +4135,18 @@ public class MainActivity extends Activity {
                         n.put("advMode", advTomlText.isEmpty()
                                 ? "form" : "both");
                         n.put("advToml", advTomlText);
-                        // via 统一校验 (保存): 按生效传输判
-                        // (高级 TOML transport 优先于下拉框),
-                        // via 非空只能 udp, TOML 写 tcp/auto/
-                        // faketcp 也拦, 不许绕过下拉框保存。
+                        // via/look 联动统一校验 (保存)。
                         validateViaTransport(n);
                         // look 与 obfs 不共用 (官方): look 开自动关 obfs。
                         // 粘贴优先: 先认粘贴里的 look/look-name。
+                        // look=tls 保留不迁移, 联动校验已在上方统一拦。
                         String look = advTomlTopValue(advTomlText, "look")
                                 .toLowerCase(Locale.ROOT);
                         if (look.isEmpty())
                             look = adv.optString("look", "").trim()
                                     .toLowerCase(Locale.ROOT);
+                        String lookWarn = null;
                         if (!look.isEmpty() && !"none".equals(look)) {
-                            if (!adv.optString("tcp-sni", "").trim()
-                                            .isEmpty()
-                                    || !advTomlTopValue(advTomlText,
-                                            "tcp-sni").isEmpty())
-                                throw new Exception("look 开时不能同时填 "
-                                        + "tcp-sni (伪装域名填 look-name)");
                             String lookName = advTomlTopValue(
                                     advTomlText, "look-name");
                             if (lookName.isEmpty()) lookName =
@@ -4114,31 +4154,12 @@ public class MainActivity extends Activity {
                             if (lookName.isEmpty())
                                 throw new Exception(
                                         "look 开时必须填 look-name");
-                            // 官方耦合: QUIC 只配 UDP 向传输, TLS 只配
-                            // TCP 向; 配错核心启动直接拒, 保存时就拦。
-                            String effTransport = androidTransport(
-                                    advTomlTopValue(
-                                            advTomlText, "transport")
-                                            .toLowerCase(Locale.ROOT));
-                            if (effTransport.isEmpty())
-                                effTransport = TRANSPORTS[
-                                        nodeTransportSpinner
-                                                .getSelectedItemPosition()];
-                            if ("quic".equals(look)
-                                    && !("auto".equals(effTransport)
-                                            || "udp".equals(effTransport)))
-                                throw new Exception("Chrome QUIC 伪装须传输策略 "
-                                        + "auto/udp, 当前 "
-                                        + effTransport);
-                            if ("tls".equals(look)
-                                    && !"tcp".equals(effTransport))
-                                throw new Exception("TLS 伪装须传输策略 "
-                                        + "tcp, 当前 "
-                                        + effTransport);
                             if (!"quic".equals(look)
                                     && !"tls".equals(look))
                                 throw new Exception("look 只支持 "
                                         + "quic/tls, 当前 " + look);
+                            // 黑名单只提醒不拦截 (li 定)。
+                            lookWarn = ViaGuard.lookNameWarning(lookName);
                             n.put("obfs", false);
                         }
                         if (old != null && srv.equals(old.optString("server", ""))
@@ -4160,6 +4181,12 @@ public class MainActivity extends Activity {
                         if (affectsCurrent) scheduleAutoRestart(
                                 idx >= 0 ? "编辑当前节点" : "新增并选中节点");
                         dlg.dismiss();
+                        if (lookWarn != null) toast(lookWarn);
+                        else if (n.optBoolean("hello", false)
+                                && !ViaGuard.helloEffective(true, look))
+                            toast("浏览器握手 hello 已保存, "
+                                    + "当前未开 QUIC/TLS 伪装, "
+                                    + "暂不生效");
                     } catch (Exception e) { toast("保存失败: " + e.getMessage()); }
                 });
         dlg.show();
@@ -4212,7 +4239,17 @@ public class MainActivity extends Activity {
             tabBtns[i].setTypeface(i == idx
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
-        if (idx == 0) refreshHome();
+        if (idx == 0) {
+            // 回主页第一秒立即查 + 开新快查窗, 未出数 700ms 续查。
+            lastControlPollAt = 0;
+            fastEpisodeStartAt = System.currentTimeMillis();
+            refreshHome(); paintHomeStatsCache(); pollStatus();
+            scheduleNextTick();
+        } else {
+            // 非主页停 tick/补查, 不在后台页空转轮询。
+            statusHandler.removeCallbacks(tickRunnable);
+            statusHandler.removeCallbacks(controlPendingPoll);
+        }
         if (idx == 1) rebuildNodeList();
         if (idx == 2) rebuildLogView();
         if (idx == 3) {
@@ -4238,6 +4275,7 @@ public class MainActivity extends Activity {
     private int lastSpeedTier = -1;
     private void setSpeedText(String t) {
         if (speedView == null) return;
+        if (t == null || t.trim().isEmpty()) t = "\u2191--\n\u2193--";
         int len = 0;
         if (t != null) {
             // 两行补齐等宽 (空格补在箭头后): 等宽字体下箭头与
@@ -4287,10 +4325,10 @@ public class MainActivity extends Activity {
 
     // 多路径轨道渲染: pathsJson 为 control paths 数组原文, 空/无数据整卡隐藏。
     // 只在 UI 线程调用; 内容没变不重建行, 避免每秒 tick 抖动。
-    // 显示签名: id/死活/活跃/rtt/上丢包/下丢包(0.1% 量化)/
+    // 显示签名: id/死活/活跃/rtt/上丢包(0.1% 量化)/
     // 条宽占比(2% 量化)。计数 sent/received 本身不显示,
     // 只影响条宽, 量化后签名不变就不重绘。
-    private static String pathsSignature(JSONArray arr) {
+    private String pathsSignature(JSONArray arr) {
         if (arr == null || arr.length() == 0) return "";
         long maxTotal = 1;
         for (int i = 0; i < arr.length(); i++) {
@@ -4311,10 +4349,11 @@ public class MainActivity extends Activity {
             sb.append(pa.optInt("id", i)).append(',')
               .append(pa.optBoolean("dead", false) ? 1 : 0)
               .append(pa.optBoolean("active", false) ? 1 : 0).append(',')
-              .append(pa.optLong("rtt_ms", 0) / 50).append(',') // rtt 50ms 档: 抖动不整表重刷
-              .append(pa.has("loss") ? Math.round(pa.optDouble("loss", 0) * 100) : -1).append(',')
-              .append(pa.has("recv_loss") ? Math.round(pa.optDouble("recv_loss", 0) * 100) : -1).append(',')
-              .append(Math.round(frac * 20)).append(';');
+              .append(Math.round(pa.optDouble("rtt_ms", 0) / 10)).append(',')
+              .append(pa.optBoolean("active_in", false) ? 1 : 0).append(',')
+              .append(Double.isNaN(upLossOf(pa)) ? -1 : Math.round(upLossOf(pa) * 100)).append(',')
+              .append(Double.isNaN(downLossOf(pa)) ? -1 : Math.round(downLossOf(pa) * 100)).append(',')
+              .append(Math.round(frac * 20)).append(';'); // 条宽5%档 (正式版)
         }
         return sb.toString();
     }
@@ -4325,7 +4364,12 @@ public class MainActivity extends Activity {
     private void renderPaths(JSONArray arr, String sig) {
         if (pathsCard == null || curTab != 0) return;
         String s2 = sig == null ? "" : sig;
-        if (s2.equals(lastPathsSig)) return;
+        // 签名同但卡片被隐藏/行被清时必须重渲, 否则轨道空白。
+        boolean consistent = arr == null || arr.length() == 0
+                ? pathsCard.getVisibility() == View.GONE
+                : pathsCard.getVisibility() == View.VISIBLE
+                        && pathsRows.getChildCount() == arr.length();
+        if (s2.equals(lastPathsSig) && consistent) return;
         lastPathsSig = s2;
         if (arr == null || arr.length() == 0) {
             setVisIfChanged(pathsCard, View.GONE);
@@ -4364,7 +4408,7 @@ public class MainActivity extends Activity {
                         + Math.max(0, pa.optLong("received", 0));
                 float frac = total <= 0 ? 0f
                         : Math.max(0.04f, (float) total / maxTotal);
-                frac = Math.round(frac * 20) / 20f; // 量化 5% 步进, 微变不重绘
+                frac = Math.round(frac * 20) / 20f; // 量化 5% 步进 (正式版)
                 FrameLayout bar = (FrameLayout) row.getChildAt(2);
                 View fill = bar.getChildAt(0);
                 // scaleX 是变换不是布局: 条宽变化只重绘, 不再
@@ -4376,19 +4420,13 @@ public class MainActivity extends Activity {
                     fill.setTag(active);
                     fill.setBackground(rounded(active ? GOOD : SUB, dp(3)));
                 }
-                long rttMs = pa.optLong("rtt_ms", 0);
+                double rttMs = pa.optDouble("rtt_ms", 0);
                 setTextIfChanged((TextView) row.getChildAt(3),
-                        rttMs >= 10 && rttMs <= 5000 ? (Math.round(rttMs / 50.0) * 50) + " ms" : "--");
-                String upLoss = pa.has("loss")
-                        ? pctText(Math.max(0, Math.min(100,
-                                pa.optDouble("loss", 0) * 100)))
-                        : "--";
-                String downLoss = pa.has("recv_loss")
-                        ? pctText(Math.max(0, Math.min(100,
-                                pa.optDouble("recv_loss", 0) * 100)))
-                        : "--";
+                        rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "--");
+                // 每轨上 (loss) / 下 (recv_loss) 线路丢包,
+                // 未用/无样本 -- (3847)。
                 setTextIfChanged((TextView) row.getChildAt(4),
-                        "上" + upLoss + " 下" + downLoss);
+                        pathLossText(active, upLossOf(pa), downLossOf(pa)));
                 continue;
             }
             LinearLayout row = new LinearLayout(this);
@@ -4425,29 +4463,19 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
             fill.setPivotX(0f);
-            fill.setScaleX(Math.round(frac * 50) / 50f);
+            fill.setScaleX(Math.round(frac * 20) / 20f);
             bar.addView(fill);
             row.addView(bar);
-            long rttMs = pa.optLong("rtt_ms", 0);
-            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? (Math.round(rttMs / 50.0) * 50) + " ms" : "--",
+            double rttMs = pa.optDouble("rtt_ms", 0);
+            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "--",
                     11, TXT, false);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
             rtt.setLayoutParams(new LinearLayout.LayoutParams(dp(54),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(rtt);
-            // 方向标注: 上=本轨上行丢包 (loss), 下=本轨下行丢包
-            // (recv_loss, Go 新增字段, 老核心缺失显示 --)。两者均为
-            // Go 瞬时衰减值 (τ≈15s) 原样显示。
-            String upLoss = pa.has("loss")
-                    ? pctText(Math.max(0, Math.min(100,
-                            pa.optDouble("loss", 0) * 100)))
-                    : "--";
-            String downLoss = pa.has("recv_loss")
-                    ? pctText(Math.max(0, Math.min(100,
-                            pa.optDouble("recv_loss", 0) * 100)))
-                    : "--";
-            TextView loss = text("上" + upLoss + " 下" + downLoss,
+            // 每轨上/下线路丢包, 未用/无样本 -- (3847)。
+            TextView loss = text(pathLossText(active, upLossOf(pa), downLossOf(pa)),
                     11, SUB, false);
             loss.setTypeface(Typeface.MONOSPACE);
             loss.setGravity(Gravity.END);
@@ -4460,7 +4488,7 @@ public class MainActivity extends Activity {
         setVisIfChanged(pathsCard, View.VISIBLE);
     }
 
-    // 分开显示: 下行/已补回大格 + 残余/上行TCP 小字单列。
+    // 分开显示: 下行/已补回大格 + 残余/上行 小字单列。
     private boolean lossLabelsSized = false;
     private void updateLossLabels() {
         setTextIfChanged(lossLabel, "下行丢包");
@@ -4497,7 +4525,7 @@ public class MainActivity extends Activity {
                     + "/" + prefs.getInt("ruleMode", 0)
                     + "/" + prefs.getBoolean("tun", true)
                     + "/" + CoreService.tunnelTransport
-                    + "/" + darkTheme + "/" + manualUdpSwitchPending
+                    + "/" + darkTheme
                     + "/" + restartInProgress;
             if (key.equals(lastHomeKey)) return;
             lastHomeKey = key;
@@ -4538,9 +4566,9 @@ public class MainActivity extends Activity {
             if (rttView != null) {
                 setTextIfChanged(rttView, n == null ? "--" : delayText(n, false));
             }
-            setTextIfChanged(lossView, "--");
-            setTextIfChanged(recoveredView, "--");
-            setTextIfChanged(homeLossNote, "上行丢包 -- · 残余 -- · 上行TCP丢包 --");
+            setTextIfChanged(lossView, "0%");
+            setTextIfChanged(recoveredView, "0%");
+            setTextIfChanged(homeLossNote, "上行线路丢包 0% · 残余 0% · 全流量口径");
             cachedPathsArr = null; cachedPathsSig = "";
             renderPaths(null, "");
         }
@@ -4563,48 +4591,19 @@ public class MainActivity extends Activity {
         if (homeTransport == null) return;
         if (!tunnel || !running) {
             setVisIfChanged(homeTransport, View.GONE);
-            manualUdpSwitchPending = false;
-            updateUdpSwitchRow(false);
             return;
         }
         setVisIfChanged(homeTransport, View.VISIBLE);
         if (LogBus.versionMismatch) {
             setTextIfChanged(homeTransport, LogBus.versionMismatchShort);
             setColorIfChanged(homeTransport, DANGER);
-            updateUdpSwitchRow(false);
             return;
         }
+        // 标签按核心回报 (tunnel up), 不靠节点配置值装。
         setColorIfChanged(homeTransport, GOOD);
-        String t = CoreService.tunnelTransport;
-        if ("udp".equals(t)) setTextIfChanged(homeTransport, "隧道 UDP");
-        else if ("tcp-fallback".equals(t)) setTextIfChanged(homeTransport, "隧道 TCP 回退");
-        else if ("tcp".equals(t)) setTextIfChanged(homeTransport, "隧道 TCP");
-        else setTextIfChanged(homeTransport, "隧道连接中…");
-        if (!"tcp-fallback".equals(t)) manualUdpSwitchPending = false;
-        // 仅 auto 节点回退到 TCP 时给手动重试入口; 显式 udp/tcp 不显示。
-        updateUdpSwitchRow("tcp-fallback".equals(t)
-                && "auto".equals(nodeTransport(selNode()))
-                && !restartInProgress && !manualUdpSwitchPending);
-    }
-
-    private void updateUdpSwitchRow(boolean show) {
-        if (udpSwitchRow == null) return;
-        setVisIfChanged(udpSwitchRow, show ? View.VISIBLE : View.GONE);
-        if (udpSwitchBtn != null) udpSwitchBtn.setEnabled(show);
-    }
-
-    // 手动切换 UDP: 复用配置变更自动重启路径, 重启后核心重新先试 UDP。
-    // 这是重启重试不是热切换, 现有连接会断几秒。
-    private void manualSwitchToUdp() {
-        if (manualUdpSwitchPending || restartInProgress || !CoreService.running
-                || !"tcp-fallback".equals(CoreService.tunnelTransport)
-                || !"auto".equals(nodeTransport(selNode()))) {
-            return;
-        }
-        manualUdpSwitchPending = true;
-        updateUdpSwitchRow(false);
-        LogBus.add("手动切换到 UDP: 重启连接重试 UDP (现有连接会断几秒)");
-        scheduleAutoRestart("手动切换到 UDP");
+        setTextIfChanged(homeTransport,
+                "udp".equals(CoreService.tunnelTransport)
+                        ? "隧道 UDP" : "隧道连接中…");
     }
 
     private void showNodePicker() {
@@ -4727,9 +4726,13 @@ public class MainActivity extends Activity {
         checkSmartDnsAutoOff();
         activityResumed = true;
         rebuildLogView();
+        lastControlPollAt = 0; // 回前台第一秒查新鲜值
+        fastEpisodeStartAt = System.currentTimeMillis();
         refreshHome();
-        statusHandler.removeCallbacks(tickRunnable);
-        statusHandler.post(tickRunnable);
+        paintHomeStatsCache(); // 第一帧先回填缓存/--, 不空白等异步
+        // 第一秒立即统一取数; dl 未出数 700ms 快查, 出数 5 秒。
+        pollStatus();
+        scheduleNextTick();
         if (restartQueued && CoreService.running && !restartInProgress) {
             restartQueued = false;
             scheduleAutoRestart("回到前台补重启");
@@ -4740,7 +4743,9 @@ public class MainActivity extends Activity {
     protected void onPause() {
         activityResumed = false;
         saveSettingsQuiet();
+        // 后台停 tick/补查快查, 回前台 onResume 立即补查。
         statusHandler.removeCallbacks(tickRunnable);
+        statusHandler.removeCallbacks(controlPendingPoll);
         super.onPause();
     }
 
@@ -4770,8 +4775,73 @@ public class MainActivity extends Activity {
             CoreService.batteryPromptPending = false;
             toast("未忽略电池优化, 熄屏可能断连 (设置里可忽略)");
         }
+        // 非主页/后台不跑 pollStatus 且不续排 tick (onPause/
+        // showTab 已摘, 这里兜底), 回主页/前台立即补查。
+        if (curTab != 0 || !activityResumed) return;
         pollStatus();
-        statusHandler.postDelayed(tickRunnable, 5000); // 面板 5 秒一刷, 断联状态最迟 5 秒反映, 用户动作即时刷
+        scheduleNextTick();
+    }
+
+    // 隧道会话活动 (已连接或切换中) 才有 dl 数可等; 未连接/
+    // 普通节点 dl 恒 --, 不许快查空转。
+    private boolean tunnelSessionActive() {
+        JSONObject sel = selNode();
+        return sel != null && "tsubasa".equals(nodeType(sel))
+                && (CoreService.running || restartInProgress
+                        || CoreService.switchInProgress);
+    }
+
+    private long nextTickDelayMs(long now) {
+        return HomePollPolicy.intervalMs(curTab == 0, activityResumed,
+                tunnelSessionActive(), homeDlShown,
+                fastEpisodeStartAt, now,
+                now - homeTrafficAt < 15000);
+    }
+
+    // 只在主页前台排 tick; 非主页/后台摘掉不排。
+    private void scheduleTick(long delayMs) {
+        statusHandler.removeCallbacks(tickRunnable);
+        if (curTab != 0 || !activityResumed) return;
+        statusHandler.postDelayed(tickRunnable, delayMs);
+    }
+
+    private void scheduleNextTick() {
+        scheduleTick(nextTickDelayMs(System.currentTimeMillis()));
+    }
+
+    private void scheduleSpeedWarmup(boolean forceControl) {
+        // 不再单独补查速度: dl 未出数时 700ms 快查的下一份统一
+        // 取数即算出速度差分, 出数后稳态 5 秒一份。
+    }
+
+    // 主页数字同步回填缓存: 回前台/回主页/门控等待/control
+    // 在途时第一帧就显示上次真值或正式版 -- 占位, 永不空白。
+    private void paintHomeStatsCache() {
+        if (curTab != 0) return;
+        long now = System.currentTimeMillis();
+        setSpeedText(now - cachedSpeedAt <= 10000
+                ? cachedSpeed : "\u2191--\n\u2193--");
+        // 下行满 10 秒窗才出新数 (3845 li 定): 没出新数
+        // 显最近真实窗口数, 保留到切节点/停止清零, 不按
+        // 10 秒过期抹掉; 开始没有最近数才显 0%。不是
+        // 累计率, 不冻早期高占比。
+        boolean lossFresh = cachedLoss != null
+                && !"--".equals(cachedLoss)
+                && (cachedLossAt == 0
+                    || now - cachedLossAt <= LossFormulas.RECENT_TTL_MS);
+        setTextIfChanged(lossView,
+                lossFresh ? statText(cachedLoss) : "0%");
+        setTextIfChanged(recoveredView,
+                lossFresh ? statText(cachedRecovered) : "0%");
+        setTextIfChanged(homeLossNote, !lossFresh
+                || cachedLossNote == null || cachedLossNote.isEmpty()
+                ? "上行线路丢包 0% · 残余 0% · 全流量口径"
+                : cachedLossNote);
+        setTextIfChanged(rttView, statText(cachedRtt));
+        renderPaths(cachedPathsArr, cachedPathsSig);
+    }
+    private static String statText(String t) {
+        return t == null || t.trim().isEmpty() ? "--" : t;
     }
 
     private void pollStatus() {
@@ -4781,19 +4851,34 @@ public class MainActivity extends Activity {
         // 清零防速度尖峰, lastControlPollAt 已过期立即轮询),
         // 显示新鲜度不打折。切换代次检测在下面照常跑。
         boolean home = curTab == 0;
+        JSONObject sel0 = selNode();
+        boolean tunnel0 = sel0 != null && "tsubasa".equals(nodeType(sel0));
         String speed = null;
-        if (home) {
+        if (home && tunnel0 && CoreService.running) {
+            // 隧道速度只认官版 bytes 差分 (control 回调更新),
+            // 不用 App UID 流量冒充; 首个差分前显缓存 (-- 或
+            // 上一真值), 不留空。首样本基线后快查下一份算差分。
+            speed = now - cachedSpeedAt <= 10000
+                    ? cachedSpeed : "↑--\n↓--"; // 旧真值过期不挂
+            lastRx = -1; lastTx = -1;
+            // 还没拿到首个 bytes 基线 (control 未起/首查失败):
+            // 靠 dl 未出数 700ms 快查续查, 不等 5 秒 tick。
+            if (lastTunUp < 0) scheduleSpeedWarmup(true);
+        } else if (home) {
             int uid = Process.myUid();
             long rx = TrafficStats.getUidRxBytes(uid);
             long tx = TrafficStats.getUidTxBytes(uid);
             String up = "--", down = "--";
-            if (lastRx >= 0 && rx >= lastRx && tx >= lastTx && now > lastTime) {
+            boolean hadBase = lastRx >= 0;
+            if (hadBase && rx >= lastRx && tx >= lastTx && now > lastTime) {
                 long dtMs = now - lastTime;
                 down = formatSpeedMBps(rx - lastRx, dtMs);
                 up = formatSpeedMBps(tx - lastTx, dtMs);
             }
             lastRx = rx; lastTx = tx; lastTime = now;
             speed = "↑" + up + "\n↓" + down;
+            cachedSpeed = speed; cachedSpeedAt = now;
+            if (!hadBase) scheduleSpeedWarmup(false);
         } else {
             lastRx = -1; lastTx = -1;
         }
@@ -4807,16 +4892,18 @@ public class MainActivity extends Activity {
             // 普通节点没有隧道控制面: 延迟显示手动测速值, 丢包无数据
             controlRttValid = false;
             lastControlPollAt = 0;
-            cachedLoss = "--";
-            cachedRecovered = "--";
-            cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
+            homeDlShown = false;
+            cachedLoss = "0%"; cachedLossAt = 0;
+            cachedUplink = "0%"; cachedUplinkAt = 0;
+            cachedRecovered = "0%"; cachedResidual = "0%";
+            cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
             cachedPathsArr = null; cachedPathsSig = "";
             renderPaths(null, "");
             cachedRtt = "--";
             if (curTab == 0) {
                 setSpeedText(speed);
-                setTextIfChanged(lossView, "--");
-                setTextIfChanged(recoveredView, "--");
+                setTextIfChanged(lossView, "0%");
+                setTextIfChanged(recoveredView, "0%");
                 setTextIfChanged(homeLossNote, cachedLossNote);
                 setTextIfChanged(rttView, sel == null ? "--" : delayText(sel, false));
                 setTextIfChanged(rttLabel, "延迟");
@@ -4839,8 +4926,8 @@ public class MainActivity extends Activity {
             // 切换中旧 control 已死/新 control 未起: 显示 --,
             // 不轮询旧会话。
             if (curTab == 0) {
-                setTextIfChanged(lossView, "--");
-                setTextIfChanged(recoveredView, "--");
+                setTextIfChanged(lossView, "0%");
+                setTextIfChanged(recoveredView, "0%");
                 setTextIfChanged(homeLossNote, cachedLossNote);
                 setTextIfChanged(rttView, cachedRtt);
             }
@@ -4849,24 +4936,32 @@ public class MainActivity extends Activity {
         }
         // tsubasa 恒集成 TUN 无 SOCKS 监听, 延迟只靠 control,
         // TUN 开关关也不启动 SOCKS 延迟探针。
-        // control 稳态每 3 秒查一次; 启动后延迟未出数时 700ms
-        // 快查, 主页秒级出延迟/路径, 不等满 3 秒轮询周期。
+        // control 稳态 1 秒一份统一取数攒样本; dl 三数满
+        // 10 秒窗才出新数 (3845), 未满显最近/开始 0%。
         if (!home) return; // 非主页不轮询 control, 回主页立即补
-        long controlEveryMs = controlRttValid ? 5000 : 700;
+        long controlEveryMs = HomePollPolicy.intervalMs(true,
+                activityResumed, tunnelSessionActive(), homeDlShown,
+                fastEpisodeStartAt, now,
+                now - homeTrafficAt < 15000);
         if (now - lastControlPollAt < controlEveryMs) {
-            if (curTab == 0) {
-                setTextIfChanged(lossView, cachedLoss);
-                setTextIfChanged(recoveredView, cachedRecovered);
-                setTextIfChanged(homeLossNote, cachedLossNote);
-                setTextIfChanged(rttView, cachedRtt);
-            }
-            renderPaths(cachedPathsArr, cachedPathsSig);
+            paintHomeStatsCache();
             return;
         }
+        if (controlInFlight) {
+            // 已有请求在途: 不重复入队堵单线程池, 先回填缓存,
+            // 完成后按 pending 立即补查新鲜值。
+            controlPollPending = true;
+            paintHomeStatsCache();
+            return;
+        }
+        controlInFlight = true;
         lastControlPollAt = now;
         final int epoch = statsEpoch;
         statusPool.execute(() -> {
-            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", tcpText = "--", rtt = "--";
+            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", rtt = "--";
+            boolean dlShownNow = false; // 本轮 dl 三数是否真出数
+            boolean dlFreshNow = false; // 本轮真新数 (非最近保留)
+            boolean lossSampleFresh = false; // 本轮 stats 真样本才给丢包缓存续命
             long diagDelivered = 0, diagRecovered = 0;
             JSONArray pathsArr = null;
             String pathsSig = "";
@@ -4928,73 +5023,70 @@ public class MainActivity extends Activity {
                             "延迟诊断: control /status 无 stats, 原始响应="
                                     + truncate(sb.toString(), 500));
                 }
-                long delivered = 0, recoveredCount = 0, streamBase = 0;
-                // 一本账累计计数 (新核心): expected=direct+
-                // recovered+missing 恒等, 四字段齐全才认新口径,
-                // 缺任一按下载版旧核心回退 FEC 旧口径。
-                boolean hasDl = false;
-                long dlExpected = 0, dlDirect = 0;
-                long dlRecovered = 0, dlMissing = 0;
+                long delivered = 0, recoveredCount = 0;
+                long peerSent = 0;
+                long dlExpected = 0, dlRecovered = 0, dlMissing = 0;
                 boolean enoughSamples = false, hasLoss = false;
-                double lossPct = 0, streamLossPct = 0;
-                boolean hasStreamLoss = false;
+                double lossPct = 0;
                 if (stats != null) {
-                    // 上行TCP丢包权重分母: 新核心 stream_sent 真计数,
-                    // 旧核心缺字段回退 delivered 旧口径。
-                    streamBase = Math.max(0, stats.has("stream_sent")
-                            ? stats.optLong("stream_sent", 0)
-                            : stats.optLong("delivered", 0));
-                    if (stats.has("stream_loss_pct")) {
-                        hasStreamLoss = true;
-                        streamLossPct = Math.max(0, Math.min(100,
-                                stats.optDouble("stream_loss_pct", 0)));
-                    }
-                    if (stats.has("dl_expected") && stats.has("dl_direct")
-                            && stats.has("dl_recovered")
-                            && stats.has("dl_missing")) {
-                        hasDl = true;
+                    // 3834 dl 一本账全流量口径: dl_expected/
+                    // dl_recovered/dl_missing 含 streams。
+                    peerSent = Math.max(0, stats.optLong("peer_sent", 0));
+                    delivered = Math.max(0, stats.optLong("delivered", 0));
+                    recoveredCount = Math.max(0,
+                            stats.optLong("recovered", 0));
+                    if (stats.has("dl_expected")) {
                         dlExpected = Math.max(0,
                                 stats.optLong("dl_expected", 0));
-                        dlDirect = Math.max(0,
-                                stats.optLong("dl_direct", 0));
                         dlRecovered = Math.max(0,
                                 stats.optLong("dl_recovered", 0));
                         dlMissing = Math.max(0,
                                 stats.optLong("dl_missing", 0));
-                        // expected=0 时三项 -- (dlDisplayRates 回
-                        // null), 上行/上行TCP 仍照实单列。
+                        hasLoss = true;
                         enoughSamples = true;
                     }
-                    if (stats.has("fec_delivered") && stats.has("fec_loss_pct")) {
-                        // FEC 分列字段只供无 dl 的旧核心回退口径
-                        // (有 dl 时三项走一本账, 不看这里):
-                        // delivered=fec_delivered, recovered=fec_recovered,
-                        // 下行丢包=fec_loss_pct (FEC 源符号线损, 修复前)。
-                        delivered = Math.max(0, stats.optLong("fec_delivered", 0));
-                        recoveredCount = Math.max(0,
-                                stats.optLong("fec_recovered", 0));
-                        lossPct = Math.max(0, Math.min(100,
-                                stats.optDouble("fec_loss_pct", 0)));
-                        hasLoss = true;
-                        enoughSamples = enoughSamples || delivered > 0
-                                || recoveredCount > 0 || lossPct > 0;
-                    } else {
-                        // 无 FEC 分列字段: 有 dl 时三项照走一本账;
-                        // 无 dl 的旧核心不合并线损冒充三项, 显示
-                        // -- (上行TCP 若有 stream_loss_pct 仍单列)。
-                        delivered = 0;
-                        recoveredCount = 0;
-                        enoughSamples = true; // 上行TCP/上行仍可单列显示
-                        hasLoss = false;
-                        lossPct = 0;
+                    // <10ms 是冻结假样本 (含 rtt_ms=0): 丢弃, 退 min;
+                    // >5s 陈旧样本丢弃。延迟真实 ms 不量化。
+                    // 3812 速度口径对齐官版 bytes_up/down 差分。
+                    if (stats.has("bytes_up") && stats.has("bytes_down")) {
+                        long bu = Math.max(0, stats.optLong("bytes_up", 0));
+                        long bd = Math.max(0, stats.optLong("bytes_down", 0));
+                        long tNow = System.currentTimeMillis();
+                        boolean hadTunBase = lastTunUp >= 0;
+                        boolean rollback = hadTunBase
+                                && (bu < lastTunUp || bd < lastTunDown);
+                        long dt = tNow - lastTunTime;
+                        if (hadTunBase && !rollback
+                                && (bu > lastTunUp || bd > lastTunDown))
+                            homeTrafficAt = tNow;
+                        if (hadTunBase && !rollback && dt > 0 && dt <= 15000
+                                && epoch == statsEpoch) {
+                            final String sp = "↑" + formatSpeedMBps(bu - lastTunUp, dt)
+                                    + "\n↓" + formatSpeedMBps(bd - lastTunDown, dt);
+                            cachedSpeed = sp; cachedSpeedAt = tNow;
+                            runOnUiThread(() -> { if (curTab == 0) setSpeedText(sp); });
+                        } else if (rollback || dt > 15000) {
+                            // 计数倒退/间隔过长: 旧速度作废显 --,
+                            // 本轮只做新基线, 下一份取数出真值。
+                            cachedSpeed = "↑--\n↓--"; cachedSpeedAt = 0;
+                            hadTunBase = false;
+                            runOnUiThread(() -> { if (curTab == 0) setSpeedText(cachedSpeed); });
+                        }
+                        lastTunUp = bu; lastTunDown = bd; lastTunTime = tNow;
+                        // 首样本只有基线: 下一份取数 (dl 未出数
+                        // 时 700ms 快查) 算速度差分。
+                        if (!hadTunBase && epoch == statsEpoch) {
+                            runOnUiThread(() -> scheduleSpeedWarmup(true));
+                        }
                     }
-                    // <10ms 是冻结假样本 (含 rtt_ms=0): 丢弃, 退 min, 都没有显示 --。
+                    if (!stats.has("bytes_up") || !stats.has("bytes_down")) {
+                        cachedSpeed = "↑--\n↓--"; cachedSpeedAt = 0;
+                        lastTunUp = -1; lastTunDown = -1;
+                    }
                     double r = stats.optDouble("rtt_ms", 0);
-                    // >5s 是冻结/跨会话陈旧样本 (真机 49687ms),
-                    // 丢弃退 min_rtt, 不显示假延迟。
                     if (r < 10 || r > 5000) r = stats.optDouble("min_rtt_ms", 0);
                     if (r >= 10 && r <= 5000) {
-                        rtt = String.format(java.util.Locale.US, "%.0f ms", Math.round(r / 50.0) * 50.0); // 50ms 档, 同档不重绘
+                        rtt = Math.round(r) + " ms";
                     }
                 }
                 JSONArray paths = root.optJSONArray("paths");
@@ -5003,33 +5095,63 @@ public class MainActivity extends Activity {
                     for (int i = 0; i < paths.length(); i++) {
                         JSONObject pa = paths.optJSONObject(i);
                         if (pa == null || pa.optBoolean("dead", false)) continue;
+                        if (!pa.optBoolean("active", false)) continue;
                         if (pa.has("received") && pa.optLong("received", 0) == 0) continue;
-                        long r = pa.optLong("rtt_ms", -1);
+                        long r = Math.round(pa.optDouble("rtt_ms", -1));
                         if (r >= 10 && r <= 5000 && (bestRtt < 0 || r < bestRtt)) bestRtt = r;
                     }
                     if (bestRtt >= 10) rtt = bestRtt + " ms";
                 }
-                // 主页丢包渐进窗口 (5 秒起步扩到 60 秒封顶)。
-                long diagWindowSec = 5;
-                if (stats != null) {
-                    // 窗口差分门槛 10 (dl 看 Δexpected, FEC 旧
-                    // 口径看 Δdelivered); 不足退累计/衰减直显。
-                    long minDelta = 10;
-                    LossStats w = computeLossStats(delivered, recoveredCount,
-                            lossPct, hasLoss, streamLossPct, hasStreamLoss,
-                            streamBase, paths, minDelta, hasDl,
-                            dlExpected, dlDirect, dlRecovered, dlMissing);
+                // 主页丢包窗口 (3845: 下行攒满 10 秒才出)。
+                long diagWindowSec = 10;
+                if (stats != null && hasLoss) {
+                    // 窗口差分门槛 10 (dl 看 Δexpected), 基线
+                    // 须满 10 秒 (3845 li 定), 不提前出、不
+                    // 60 秒攒包; 永不退累计挂旧数 (3835)。
+                    // stats 无 dl 字段时不入窗 (dlExpected=0
+                    // 会清窗) 且不抹最近真实数, 见下方保留。
+                    LossStats w = computeLossStats(dlExpected, dlRecovered,
+                            dlMissing, hasLoss, paths);
+                    lossSampleFresh = true;
                     diagWindowSec = w.windowSec;
                     diagDelivered = delivered; diagRecovered = recoveredCount;
                     if (enoughSamples) {
-                        // 小值 >0 且 <0.05% 显示 <0.1%, 不取整成假 0。
+                        // 小值 >0 显示 <1%, 不取整成假 0 (正式版量化)。
                         loss = pctText(w.down);
                         recoveredText = pctText(w.recovered);
                         residualText = pctText(w.residual);
-                        tcpText = pctText(w.tcp);
                         uplinkText = pctText(w.uplink);
+                        dlShownNow = HomePollPolicy.dlShown(
+                                w.down, w.recovered, w.residual);
+                        dlFreshNow = dlShownNow;
+                        uplinkText = LossFormulas.uplinkShownOrRecent(
+                                Double.isFinite(w.uplink), uplinkText,
+                                cachedUplink,
+                                cachedUplinkAt == 0 ? Long.MAX_VALUE
+                                        : System.currentTimeMillis()
+                                                - cachedUplinkAt);
+                        if (Double.isFinite(w.uplink)) {
+                            cachedUplink = uplinkText;
+                            cachedUplinkAt = System.currentTimeMillis();
+                        }
+                        // 没出新数 (未满 10 秒/样本不足): 显
+                        // 最近真实数, 开始没有最近才 0%
+                        // (3845 li 定), 不显 --。
+                        String[] shown = LossFormulas
+                                .dlShownOrRecent(dlShownNow, loss,
+                                        recoveredText, residualText,
+                                        cachedLoss, cachedRecovered,
+                                        cachedResidual,
+                                        cachedLossAt == 0
+                                                ? Long.MAX_VALUE
+                                                : System.currentTimeMillis()
+                                                        - cachedLossAt);
+                        loss = shown[0];
+                        recoveredText = shown[1];
+                        residualText = shown[2];
+                        dlShownNow = true;
                     }
-                    // 每轨上/下丢包保留 Go 瞬时衰减值原样渲染/缓存。
+                    // 每轨上/下丢包为核心衰减值原样渲染/缓存 (3844)。
                     if (paths != null) { pathsArr = paths; pathsSig = pathsSignature(paths); }
                 } else if (paths != null && paths.length() > 0) {
                     pathsArr = paths; pathsSig = pathsSignature(paths);
@@ -5044,28 +5166,45 @@ public class MainActivity extends Activity {
                                     + ", 解析下行丢包=" + loss
                                     + ", 解析已补回=" + recoveredText
                                     + ", 解析残余=" + residualText
-                                    + (hasDl
-                                            ? "(一本账dl_expected=" + dlExpected
-                                                    + ",dl_direct=" + dlDirect
-                                                    + ",dl_recovered="
-                                                    + dlRecovered
-                                                    + ",dl_missing=" + dlMissing
-                                                    + ",渐进窗口"
-                                                    + diagWindowSec + "秒)"
-                                            : "(旧核心无一本账字段, 回退FEC"
-                                                    + "旧口径, 累计delivered="
-                                                    + diagDelivered
-                                                    + ",recovered="
-                                                    + diagRecovered
-                                                    + ",渐进窗口"
-                                                    + diagWindowSec + "秒)")
+                                    + "(dl全流量口径 dl_expected=" + dlExpected
+                                            + ",dl_recovered=" + dlRecovered
+                                            + ",dl_missing=" + dlMissing
+                                            + ",满窗" + diagWindowSec + "秒)"
                                     + ", 解析上行丢包=" + uplinkText
-                                    + ", 解析上行TCP丢包=" + tcpText
                                     + (controlRttValid ? ""
                                             : " (集成模式无 SOCKS 探针, 延迟等 control)"));
                 }
             } catch (Exception e) {
                 controlRttValid = false;
+                // 瞬时 control 报错不抹空主页: 10 秒内真值保留
+                // 显示并快查重试, 过期才显 --。原一报错就清
+                // 速度/丢包/延迟, 是主页数字有时空白的主因之一。
+                if (epoch == statsEpoch
+                        && System.currentTimeMillis() - cachedStatsAt > 10000) {
+                    // 速度/延迟/轨道过期清, 丢包最近真实数不抹
+                    // (3839): 只切节点/停止清 cachedLoss。
+                    cachedSpeed = "\u2191--\n\u2193--"; cachedSpeedAt = 0;
+                    rtt = "--"; pathsArr = null; pathsSig = "";
+                    runOnUiThread(() -> { if (curTab == 0) setSpeedText(cachedSpeed); });
+                } else if (epoch == statsEpoch) {
+                    rtt = cachedRtt; pathsArr = cachedPathsArr;
+                    pathsSig = cachedPathsSig;
+                    // 瞬时报错没出新数: 显最近真实数,
+                    // 开始没有最近才 0% (3845)。
+                    String[] shown = LossFormulas
+                            .dlShownOrRecent(false, loss,
+                                    recoveredText, residualText,
+                                    cachedLoss, cachedRecovered,
+                                    cachedResidual,
+                                    cachedLossAt == 0 ? Long.MAX_VALUE
+                                            : System.currentTimeMillis()
+                                                    - cachedLossAt);
+                    loss = shown[0];
+                    recoveredText = shown[1];
+                    residualText = shown[2];
+                    dlShownNow = true;
+                    uplinkText = null;
+                }
                 if (statusDiagDue("control-error:" + e.getClass().getSimpleName()))
                 statusDiag("control-error:" + e.getClass().getSimpleName(),
                         "延迟诊断: control /status 请求失败: "
@@ -5073,30 +5212,99 @@ public class MainActivity extends Activity {
                                 + (e.getMessage() == null ? "" : ": " + e.getMessage())
                                 + " (集成模式无 SOCKS 探针, 延迟等 control)");
             }
-            if (epoch != statsEpoch) return; // 切换已发生, 旧结果作废
+            controlInFlight = false;
+            if (epoch != statsEpoch) {
+                controlPollPending = false; // 旧代次不补查, 新会话自有快查窗
+                return; // 切换已发生, 旧结果作废
+            }
+            // stats 缺失/无 dl 字段/control 报错没出新数:
+            // 显最近真实数, 开始没有最近才 0% (3845);
+            // 只切节点/停止 (resetStatsDisplay 已清缓存并
+            // 升 epoch, 旧轮询上面已作废) 才回到开始。
+            if ("--".equals(loss)) {
+                String[] shown = LossFormulas
+                        .dlShownOrRecent(false, loss,
+                                recoveredText, residualText,
+                                cachedLoss, cachedRecovered,
+                                cachedResidual,
+                                cachedLossAt == 0 ? Long.MAX_VALUE
+                                        : System.currentTimeMillis()
+                                                - cachedLossAt);
+                loss = shown[0];
+                recoveredText = shown[1];
+                residualText = shown[2];
+                dlShownNow = true;
+                uplinkText = null;
+            }
+            homeDlShown = dlShownNow;
+            if (!"--".equals(rtt) || !"--".equals(loss))
+                cachedStatsAt = System.currentTimeMillis();
             final String lossF = loss;
             final String recoveredF = recoveredText;
-            final String lossNoteF = "上行丢包 " + uplinkText
-                    + " · 残余 " + residualText
-                    + " · 上行TCP丢包 " + tcpText;
+            final String lossNoteF;
+            if (uplinkText == null) {
+                // No fresh uplink: recent, expired/start 0%.
+                String upShown = LossFormulas.uplinkShownOrRecent(
+                        false, null, cachedUplink,
+                        cachedUplinkAt == 0 ? Long.MAX_VALUE
+                                : System.currentTimeMillis()
+                                        - cachedUplinkAt);
+                lossNoteF = "上行线路丢包 " + upShown
+                        + " · 残余 " + residualText + " · 全流量口径";
+            } else {
+                StringBuilder noteSb = new StringBuilder();
+                noteSb.append("上行线路丢包 ").append(uplinkText.isEmpty() ? "--" : uplinkText);
+                noteSb.append(" · 残余 ").append(residualText.isEmpty() ? "--" : residualText);
+                noteSb.append(" · 全流量口径");
+                lossNoteF = noteSb.toString();
+            }
             final String rttF = rtt;
+            // 3809 App优化: 显示值全没变不投递 UI 线程,
+            // 稳态空闲零重绘 (缓存照常更新)。
+            boolean uiChanged = !lossF.equals(cachedLoss)
+                    || !recoveredF.equals(cachedRecovered)
+                    || !lossNoteF.equals(cachedLossNote)
+                    || !pathsSig.equals(cachedPathsSig)
+                    || !rtt.equals(cachedRtt);
             cachedLoss = lossF;
+            if (dlFreshNow) {
+                cachedLossAt = System.currentTimeMillis();
+                if (residualText != null
+                        && !"--".equals(residualText))
+                    cachedResidual = residualText;
+            }
             cachedRecovered = recoveredF;
             cachedLossNote = lossNoteF;
             cachedPathsArr = pathsArr;
             cachedPathsSig = pathsSig;
             cachedRtt = rtt;
+            // 不再 uiChanged 跳过回填: 缓存与控件可能不一致
+            // (切页摘挂/refreshHome 写 --/重置), 值同缓存时
+            // 跳过会让主页一直空白。setTextIfChanged 本身
+            // 已防同值重绘, 每轮回填成本可忽略。
             final JSONArray pathsArrF = pathsArr;
             final String pathsSigF = pathsSig;
+            final boolean pending = controlPollPending;
+            controlPollPending = false;
             runOnUiThread(() -> {
                 if (curTab != 0) return;
                 updateLossLabels();
-                setTextIfChanged(lossView, lossF);
-                setTextIfChanged(recoveredView, recoveredF);
+                setSpeedText(System.currentTimeMillis() - cachedSpeedAt <= 10000
+                        ? cachedSpeed : "\u2191--\n\u2193--");
+                setTextIfChanged(lossView, statText(lossF));
+                setTextIfChanged(recoveredView, statText(recoveredF));
                 setTextIfChanged(homeLossNote, lossNoteF);
                 renderPaths(pathsArrF, pathsSigF);
-                setTextIfChanged(rttView, rttF);
+                setTextIfChanged(rttView, statText(rttF));
             });
+            // pending 完成补查一份新鲜值 (执行时复核主页/前台);
+            // 已出数则把快查 tick 换回 1 秒稳态。
+            if (pending) {
+                statusHandler.removeCallbacks(controlPendingPoll);
+                statusHandler.post(controlPendingPoll);
+            } else if (dlShownNow) {
+                scheduleNextTick();
+            }
         });
     }
 
@@ -5104,259 +5312,143 @@ public class MainActivity extends Activity {
     // 缓存的旧丢包/补回会一直显示到下次轮询, 须一并清掉。
     private void resetStatsDisplay() {
         statsEpoch++;
+        homeDlShown = false;
+        fastEpisodeStartAt = System.currentTimeMillis();
         synchronized (lossSamples) {
             lossSamples.clear();
             lossWindowStartAt = 0;
         }
-        cachedLoss = "--";
-        cachedRecovered = "--";
-        cachedLossNote = "上行丢包 -- · 残余 -- · 上行TCP丢包 --";
+        cachedLoss = "0%";
+        cachedUplink = "0%"; cachedUplinkAt = 0;
+        cachedRecovered = "0%"; cachedResidual = "0%";
+        cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
         cachedPathsArr = null; cachedPathsSig = "";
-        cachedRtt = "--";
+        cachedRtt = "--"; cachedStatsAt = 0; cachedLossAt = 0;
+        lastTunUp = -1; lastTunDown = -1; lastTunTime = 0;
+        lastRx = -1; lastTx = -1;
+        cachedSpeed = "↑--\n↓--"; cachedSpeedAt = 0;
+        setSpeedText(cachedSpeed);
         lastControlPollAt = 0;
-        if (lossView != null) setTextIfChanged(lossView, "--");
-        if (recoveredView != null) setTextIfChanged(recoveredView, "--");
+        if (lossView != null) setTextIfChanged(lossView, "0%");
+        if (recoveredView != null) setTextIfChanged(recoveredView, "0%");
         setTextIfChanged(homeLossNote, cachedLossNote);
         renderPaths(null, "");
     }
 
     static String pctText(double v) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return "--";
-        // 整数% 档: 0.1% 抖动不每轮重绘; >0 不取整成假 0。
+        // 整数% 档 (正式版): 0.1% 抖动不每轮重绘; >0 不取整成假 0。
         if (v > 0 && v < 0.5) return "<1%";
         return Math.round(Math.max(0, v)) + "%";
     }
 
-    // 一本账三率 (百分比): 已补回=recovered/expected,
-    // 残余=missing/expected, 下行丢包=已补回+残余 (恒等式以
-    // 两分项之和为准)。missing 会因迟到包填洞回退, 窗口
-    // Δmissing 可为负: 钳 0 后再算下行, 三率恒等不破;
-    // Δrecovered 同理钳 0。不封顶 100 (填洞期 Δrecovered 可
-    // 超 Δexpected, 照实显示)。expected<=0 回 null 显示 --。
-    static double[] dlRates(long expected, long recovered, long missing) {
-        if (expected <= 0) return null;
-        double rec = Math.max(0, recovered) * 100.0 / expected;
-        double res = Math.max(0, missing) * 100.0 / expected;
-        return new double[]{rec + res, rec, res};
+    // dl 一本账三率 (LossFormulas.dlRates), 同分母 expected。
+    static double[] dlRates(long expectedDelta, long recoveredDelta,
+                            long missingDelta) {
+        return LossFormulas.dlRates(expectedDelta, recoveredDelta,
+                missingDelta);
     }
 
-    // 一本账显示选数: 主页以累计 (recovered+missing)/expected
-    // 为准; 窗口差分只在 Δexpected 够大 (>=50 且 >=minDelta)
-    // 且 Δrecovered>=0、Δmissing>=0、两者和不超 Δexpected
-    // 时才用 (填洞期 Δrecovered 超分母、Δmissing 为负,
-    // 窗口率会冲到 80%+ 假丢包, 此时退累计封顶 100)。
-    // 累计 expected=0 才回 null 显示 --, 小样本累计直算
-    // 真实比例不假 0。无 dl 字段 (下载版旧核心) 回 null,
-    // 回退 FEC 旧口径。
-    static double[] dlDisplayRates(boolean hasDl, boolean hasWindow,
-                                   long winExpected, long winRecovered,
-                                   long winMissing, long cumExpected,
-                                   long cumRecovered, long cumMissing,
-                                   long minDelta) {
-        if (!hasDl) return null;
-        if (hasWindow && winExpected >= Math.max(50, minDelta)
-                && winRecovered >= 0 && winMissing >= 0
-                && winRecovered + winMissing <= winExpected) {
-            return dlRates(winExpected, winRecovered, winMissing);
-        }
-        double[] cum = dlRates(cumExpected, cumRecovered, cumMissing);
-        if (cum != null) {
-            for (int i = 0; i < cum.length; i++) {
-                cum[i] = Math.min(100, cum[i]);
-            }
-        }
-        return cum;
-    }
-
-    // 一本账计数倒退判定 (清窗): expected/direct/recovered
-    // 任一倒退或 dl 字段有无翻转 = 新会话/换核心, 清窗重来。
-    // missing 倒退是迟到填洞的正常回退, 不清窗 (差分时钳 0)。
-    static boolean dlCounterRollback(boolean prevHasDl, long prevExpected,
-                                     long prevDirect, long prevRecovered,
-                                     boolean curHasDl, long curExpected,
-                                     long curDirect, long curRecovered) {
-        if (prevHasDl != curHasDl) return true;
-        return curHasDl && (curExpected < prevExpected
-                || curDirect < prevDirect
-                || curRecovered < prevRecovered);
-    }
-
-    // FEC 旧口径已补回/残余换算 (无 dl 字段的下载版旧核心
-    // 回退用): L=下行丢包% (官方滚动衰减, 分母 sent),
-    // M=recovered/delivered (累计计数)。已补回占 sent 比例
-    // M(1-L)/(1-M), 残余=L-已补回。
-    // 不封顶: 已补回超下行 (官方两套计数不一致) 直接显示原值,
-    // 残余负时显示 0 (此时下行≠已补回+残余, 不制造相等)。
-    static double[] recoveredResidual(double lossPct, long delivered,
-                                      long recovered) {
-        if (delivered <= 0 || recovered < 0
-                || Double.isNaN(lossPct) || Double.isInfinite(lossPct)) {
-            return null;
-        }
-        double l = Math.max(0, Math.min(0.999, lossPct / 100.0));
-        double m = recovered / (double) delivered;
-        if (m >= 1) return null;
-        double rec = m * (1 - l) / (1 - m) * 100;
-        return new double[]{rec, Math.max(0, lossPct - rec)};
-    }
-
-    // 主页丢包渐进窗口: 窗口长度 = 连接时长夹在 [5,60] 秒
-    // (5 秒起步, 10 秒时窗 10 秒, 60 秒后封顶滑动)。
-    // 有 dl 一本账: 下行/已补回/残余 = 窗口首尾 Δrecovered/
-    // Δmissing 对 Δexpected 差分 (Δmissing 负钳 0, 下行=
-    // 已补回+残余), Δexpected 不足退累计直算。无 dl (旧核心):
-    // 下行=窗口内 lossPct (FEC) 按 Δdelivered 加权, 已补回/残余
-    // 由窗口 Δrecovered/Δdelivered 换算。上行/上行TCP 窗口内
-    // 按 Δsent/ΔstreamBase 加权。每轨上/下不走这里, 仍瞬时渲染。
-    private LossStats computeLossStats(long delivered, long recovered,
-                                       double lossPct, boolean hasLoss,
-                                       double streamLossPct,
-                                       boolean hasStreamLoss,
-                                       long streamBase, JSONArray paths,
-                                       long minDelta, boolean hasDl,
-                                       long dlExpected, long dlDirect,
-                                       long dlRecovered, long dlMissing) {
+    // 主页下行攒满 10 秒才出 (3845 li 定, dl 全流量,
+    // 1 秒轮询攒样本): 下行=(Δrecovered+Δmissing)/
+    // Δexpected, 已补回/残余同分母; 只显满窗数, 永不
+    // 退累计 (累计冻住早期高占比, 空闲挂 38% 假数);
+    // 未满 10 秒或 Δexpected<10 本轮不出新数, 主页显
+    // 最近真实数, 开始没有最近才 0%。
+    // 上行 = 活跃轨 fated/lost 真计数窗口差分, 只留
+    // 线路丢包一个 (li 定版)。每轨上/下都显 (3844)。
+    private LossStats computeLossStats(long dlExpected, long dlRecovered,
+                                       long dlMissing, boolean hasDl,
+                                       JSONArray paths) {
         LossStats w = new LossStats();
-        // 上行瞬时值 (活跃轨 loss 按累计 sent 加权); sent 总量
-        // 含全部轨道作窗口差分权重, 活跃集变化不造成权重跳变。
-        double upWeighted = 0, upWeight = 0, upSum = 0;
-        int upCnt = 0;
-        long sentTotal = 0;
+        long fated = 0, lost = 0, sentTotal = 0;
         if (paths != null) {
             for (int i = 0; i < paths.length(); i++) {
                 JSONObject pa = paths.optJSONObject(i);
                 if (pa == null) continue;
-                long sent = Math.max(0, pa.optLong("sent", 0));
-                sentTotal += sent;
-                // measuring/未活跃轨也有真实 loss 样本, 一并计
-                // 入上行, 不因无活跃轨显示 -- (真机 23:12)。
-                if (pa.optBoolean("dead", false) || !pa.has("loss")) {
-                    continue;
-                }
-                double up = Math.max(0, Math.min(100,
-                        pa.optDouble("loss", 0) * 100));
-                upSum += up; upCnt++;
-                if (sent > 0) { upWeighted += up * sent; upWeight += sent; }
+                sentTotal += Math.max(0, pa.optLong("sent", 0));
+                if (!pa.optBoolean("active", false)) continue;
+                fated += Math.max(0, pa.optLong("fated", 0));
+                lost += Math.max(0, pa.optLong("lost", 0));
             }
         }
-        double uplinkNow = upWeight > 0 ? upWeighted / upWeight
-                : (upCnt > 0 ? upSum / upCnt : Double.NaN);
-
         long now = System.currentTimeMillis();
         LossSample cur = new LossSample();
-        cur.t = now; cur.delivered = delivered; cur.recovered = recovered;
-        cur.lossPct = lossPct; cur.hasLoss = hasLoss;
-        cur.streamLossPct = streamLossPct; cur.hasStreamLoss = hasStreamLoss;
-        cur.streamBase = streamBase; cur.sentTotal = sentTotal;
-        cur.uplink = uplinkNow;
-        cur.hasDl = hasDl; cur.dlExpected = dlExpected;
-        cur.dlDirect = dlDirect; cur.dlRecovered = dlRecovered;
-        cur.dlMissing = dlMissing;
+        cur.t = now; cur.dlExpected = dlExpected;
+        cur.dlRecovered = dlRecovered; cur.dlMissing = dlMissing;
+        cur.fated = fated; cur.lost = lost;
+        cur.hasLoss = hasDl;
+        cur.sentTotal = sentTotal;
 
         List<LossSample> win;
         synchronized (lossSamples) {
-            // 计数倒退 = 新会话未走 reset, 清窗重来 (dl 的
-            // missing 倒退是填洞不算, 见 dlCounterRollback)。
             if (!lossSamples.isEmpty()) {
                 LossSample last = lossSamples.get(lossSamples.size() - 1);
-                if (delivered < last.delivered
-                        || recovered < last.recovered
-                        || streamBase < last.streamBase
-                        || dlCounterRollback(last.hasDl, last.dlExpected,
-                                last.dlDirect, last.dlRecovered, hasDl,
-                                dlExpected, dlDirect, dlRecovered)) {
+                // 只有 dlExpected 倒退 = 新会话未走 reset,
+                // 清窗重来。recovered 倒退是迟到原包翻转
+                // (recovered--/direct++), missing 倒退是填洞
+                // 交还, fated/lost 亦可回退: 全部不清窗,
+                // 否则下载中每轮清窗、窗口永远攒不出数,
+                // 下行列恒 -- (3842 根因)。负差分由
+                // dlRates/uplinkRate 钳制/判 NaN。
+                if (dlExpected < last.dlExpected) {
                     lossSamples.clear();
                     lossWindowStartAt = 0;
                 }
             }
             if (lossWindowStartAt == 0) lossWindowStartAt = now;
             lossSamples.add(cur);
-            long elapsedSec = (now - lossWindowStartAt) / 1000;
-            w.windowSec = Math.max(5, Math.min(60, elapsedSec));
-            long cutoff = now - w.windowSec * 1000;
-            Iterator<LossSample> it = lossSamples.iterator();
+            w.windowSec = 10;
+            // Keep 65s of samples: full-10s dl baseline plus
+            // 3847 small-traffic stretch to 60s for >=50.
+            long cutoff = now - 65000;
+            java.util.Iterator<LossSample> it = lossSamples.iterator();
             while (it.hasNext()) {
                 if (it.next().t < cutoff) it.remove(); else break;
             }
-            win = new ArrayList<>(lossSamples);
+            win = new java.util.ArrayList<>(lossSamples);
         }
-
-        // 下行三项: 有 dl 走一本账窗口差分/累计直算, 无 dl
-        // 回退下面 FEC 旧口径窗口/衰减直显。
-        if (hasDl) {
-            boolean hasWindow = win.size() >= 2 && win.get(0).hasDl;
-            LossSample first = win.get(0);
-            double[] dl = dlDisplayRates(true, hasWindow,
-                    dlExpected - first.dlExpected,
-                    dlRecovered - first.dlRecovered,
-                    dlMissing - first.dlMissing,
-                    dlExpected, dlRecovered, dlMissing, minDelta);
-            if (dl != null) {
-                w.down = dl[0];
-                w.recovered = dl[1];
-                w.residual = dl[2];
+        if (hasDl && !win.isEmpty()) {
+            // 基线须满 10 秒 (3845): 未满/Δexpected<50/填洞负差分/和>expected 不出新数 (3846 正式版守卫),
+            // 不出新数, 主页显最近真实数、开始才 0%;
+            // 基线永不取会话零点累计 (冻 38%)。
+            int n = win.size();
+            long[] times = new long[n];
+            long[] exps = new long[n];
+            int i10 = n - 1;
+            for (int i = 0; i < n; i++) {
+                times[i] = win.get(i).t;
+                exps[i] = win.get(i).dlExpected;
+                if (i10 == n - 1 && times[i] >= now - 10000) i10 = i;
             }
-            // dl==null 即累计 expected=0: 三项留 NaN 显示 --。
-        }
-        // FEC 旧口径窗口差分 (首尾样本)。
-        boolean windowOk = false;
-        if (!hasDl && win.size() >= 2 && hasLoss) {
-            LossSample first = win.get(0);
-            long dDelivered = delivered - first.delivered;
-            long dRecovered = recovered - first.recovered;
-            if (dDelivered >= minDelta && dRecovered >= 0) {
-                double downW = 0, weight = 0;
-                for (int i = 1; i < win.size(); i++) {
-                    long d = win.get(i).delivered - win.get(i - 1).delivered;
-                    if (d > 0 && win.get(i).hasLoss) {
-                        downW += win.get(i).lossPct * d;
-                        weight += d;
-                    }
-                }
-                if (weight >= minDelta) {
-                    double down = downW / weight;
-                    double[] rr = recoveredResidual(down, dDelivered,
-                            dRecovered);
-                    if (rr != null) {
-                        w.down = down;
-                        w.recovered = rr[0];
-                        w.residual = rr[1];
-                        windowOk = true;
-                    }
+            int base = LossFormulas.dlBaselineIndex(times, exps, now);
+            if (base >= 0) {
+                LossSample b = win.get(base);
+                w.windowSec = Math.max(1, (now - b.t) / 1000);
+                double[] dl = LossFormulas.dlDisplayRates(true, true,
+                        dlExpected - b.dlExpected,
+                        dlRecovered - b.dlRecovered,
+                        dlMissing - b.dlMissing, dlExpected,
+                        dlRecovered, dlMissing, 50);
+                if (dl != null) {
+                    w.down = dl[0];
+                    w.recovered = dl[1];
+                    w.residual = dl[2];
                 }
             }
-        }
-        if (!hasDl && !windowOk && hasLoss
-                && (delivered > 0 || recovered > 0 || lossPct > 0)) {
-            // 样本不足: 官方衰减/累计直显, 打开立刻有数。
-            w.down = lossPct;
-            double[] rr = recoveredResidual(lossPct, delivered, recovered);
-            if (rr != null) {
-                w.recovered = rr[0];
-                w.residual = rr[1];
-            } else if (delivered > 0) {
-                w.recovered = recovered * 100.0 / delivered;
-                w.residual = Math.max(0, lossPct - w.recovered);
+            // Uplink baseline: ~10s window, stretch to 60s
+            // until fated delta >=10 (small traffic, 3847).
+            LossSample u = win.get(i10);
+            for (int i = win.size() - 1; i >= 0; i--) {
+                LossSample c = win.get(i);
+                long age = now - c.t;
+                if (age > 60000) continue;
+                if (age >= 10000 && fated - c.fated >= 10) { u = c; break; }
+                if (age < 10000) continue;
             }
+            w.uplink = LossFormulas.uplinkRate(fated - u.fated,
+                    lost - u.lost);
         }
-        // 上行TCP/上行窗口加权, 无增量退瞬时值。
-        double tcpW = 0, tcpWeight = 0, upW = 0, upWinWeight = 0;
-        for (int i = 1; i < win.size(); i++) {
-            long dStream = win.get(i).streamBase - win.get(i - 1).streamBase;
-            if (dStream > 0 && win.get(i).hasStreamLoss) {
-                tcpW += win.get(i).streamLossPct * dStream;
-                tcpWeight += dStream;
-            }
-            long dSent = win.get(i).sentTotal - win.get(i - 1).sentTotal;
-            if (dSent > 0 && !Double.isNaN(win.get(i).uplink)) {
-                upW += win.get(i).uplink * dSent;
-                upWinWeight += dSent;
-            }
-        }
-        if (tcpWeight > 0) w.tcp = tcpW / tcpWeight;
-        else if (hasStreamLoss && streamBase > 0) w.tcp = streamLossPct;
-        if (upWinWeight > 0) w.uplink = upW / upWinWeight;
-        else if (!Double.isNaN(uplinkNow)) w.uplink = uplinkNow;
         return w;
     }
 
@@ -5787,7 +5879,6 @@ public class MainActivity extends Activity {
     private void cancelAutoRestart() {
         statusHandler.removeCallbacks(emptyWhitelistHold);
         statusHandler.removeCallbacks(autoRestartRunnable);
-        manualUdpSwitchPending = false;
         restartInProgress = false;
         restartQueued = false;
         pendingVpnRestart = false;
@@ -5854,7 +5945,6 @@ public class MainActivity extends Activity {
                 return;
             }
             restartInProgress = false;
-            manualUdpSwitchPending = false;
             if (done && CoreService.switchSuccess) {
                 appliedConfigSig = inProgressConfigSig;
                 toast("配置已更新, 已切换生效");
@@ -6105,20 +6195,11 @@ public class MainActivity extends Activity {
                     n.optString("advToml", ""), "paths") : "";
             if (logPaths.isEmpty() && !advLegacyTomlOnly(n))
                 logPaths = advVal(n, "paths");
-            String effTransport = effectiveTransport(n);
-            boolean singlePath = "tcp".equals(effTransport);
-            LogBus.add(singlePath
-                    ? "隧道多路径 paths=1 (transport=" + effTransport
-                            + " 须单路, 多路径只走 UDP, 已自动降为 1;"
-                            + " 节点 paths="
-                            + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
-                            + " 保留, 切回 UDP/auto 恢复)"
-                            + advSummaryBits(n)
-                    : "隧道多路径 paths="
-                            + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
-                            + " (UDP 生效, TCP 回退时不生效;"
-                            + " control paths 数组长度可核对)"
-                            + advSummaryBits(n));
+            LogBus.add("隧道多路径 paths="
+                    + (logPaths.isEmpty() ? "4(App默认)" : logPaths)
+                    + " (transport=" + effectiveTransport(n)
+                    + ", control paths 数组长度可核对)"
+                    + advSummaryBits(n));
             if (viaOn(n))
                 LogBus.add("中转: 官方加密链, 服务器地址是第一台"
                         + "中转机, MTU " + viaTunMtu(n)
@@ -6137,8 +6218,15 @@ public class MainActivity extends Activity {
                     + (!logLook.isEmpty() && !"none".equals(logLook)
                             ? ", look=" + logLook + " 伪装 (obfs 关, 不共用)"
                             : nodeObfs(n)
-                                    ? ", obfs prefix=tls (伪装 TLS 记录头)"
-                                    : ", obfs 关"));
+                                    ? ", obfs 开 (313 默认伪装, 不写 prefix)"
+                                    : ", obfs 关")
+                    + (nodeHello(n)
+                            ? ViaGuard.helloEffective(true, logLook)
+                                    ? ", hello=browser 浏览器握手"
+                                            + " (只对 313 服务端)"
+                                    : ", hello=browser 已存未生效"
+                                            + " (未开 QUIC/TLS 伪装)"
+                            : ""));
         }
         if (integrated || tunSwitch.isChecked()) {
             Intent vpn = VpnService.prepare(this);
@@ -6192,9 +6280,15 @@ i.putExtra("integrated", tsu);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
         lastControlPollAt = 0;
+        controlRttValid = false;
+        homeDlShown = false;
+        fastEpisodeStartAt = System.currentTimeMillis();
         refreshHome();
         toggleButton.postDelayed(this::refreshHome, 300);
-        statusHandler.postDelayed(this::pollStatus, 700);
+        // 连接后首查 700ms (正式版口径), 之后 dl 未出数 tick
+        // 700ms 快查续上 (上限 15 秒), 出数回 5 秒; 非主页/
+        // 后台不排, 回主页/前台立即补查。
+        scheduleTick(HomePollPolicy.FAST_MS);
     }
 
     @Override
@@ -6575,22 +6669,20 @@ i.putExtra("integrated", tsu);
             String password, int port, int controlPort,
             boolean integrated, String androidMode, boolean forDisplay)
             throws Exception {
-        // tcp 核心只许单路 (several paths need the UDP
-        // transport), 生成配置强制 paths=1, 节点存的 paths 不动,
-        // 切回 udp/auto 恢复节点值。
-        boolean singlePath = singlePathTransport(node);
         // 生效链密码保真 (含 TOML via-password 迁移生效)。
         String viaPw = effectiveVia(node);
         boolean viaOn = !viaPw.isEmpty();
         String topLines = advLines(node, "");
         String pasteTop = advTomlTop(node);
-        // look 有效时不写 tcp-sni (核心校验两者冲突直接拒启):
-        // 表单/粘贴/自动 SNI 全剥, 旧存量节点不重新保存也生效。
+        // 死参数 (312 核心读而不不用: tcp-sni/tcp-insecure/
+        // cc.compete/failover/diag) 一律不写 TOML: 粘贴/表单
+        // 残留全剥, 旧存量节点不重新保存也不再写出。
         String effLook = nodeLook(node).trim().toLowerCase(Locale.ROOT);
         boolean lookOn = !effLook.isEmpty() && !"none".equals(effLook);
-        if (lookOn) {
-            topLines = stripTopKeyLine(topLines, "tcp-sni");
-            pasteTop = stripTopKeyLine(pasteTop, "tcp-sni");
+        for (String dead : new String[]{"tcp-sni", "tcp-insecure",
+                "failover", "diag", "sni", "transport"}) {
+            topLines = stripTopKeyLine(topLines, dead);
+            pasteTop = stripTopKeyLine(pasteTop, dead);
         }
         // tun-mtu 钳死与 TunService establish 对齐 (直连 9000,
         // via 按 mtu; 防 netstack 与 TUN 接口 MTU 不一致
@@ -6603,48 +6695,51 @@ i.putExtra("integrated", tsu);
         // 表单里的旧行剥掉防重复键与旧密码残留。
         topLines = ViaGuard.stripTopKey(topLines, "via-password");
         pasteTop = ViaGuard.stripTopKey(pasteTop, "via-password");
-        if (singlePath) {
-            topLines = stripTopKeyLine(topLines, "paths");
-            pasteTop = stripTopKeyLine(pasteTop, "paths");
-        }
-        return (forDisplay ? "" : "exits = [\"exit=" + tomlEscape(server) + "\"]\n"
-                + "password = \"" + tomlEscape(password) + "\"\n"
+        // also 非空/生效 hello 改写 nodes= (官版核心 only
+        // 入口: 核心无顶层 hello 键, 只认链接 hello=browser
+        // -> TwoKeys); via+also 已在保存/导入/
+        // validateViaTransport 拦, 这里兜底。hello+via 不
+        // 拦 (官方链接可同带): URI 带 via= 生效, 下方
+        // via-password 行保留只供 TunService 守卫认 via
+        // 定 tun-mtu, 核心 nodes 形态忽略它 (main.go)。
+        String also = nodeAlso(node);
+        if (!also.isEmpty()) validateAlso(also, effectiveTransport(node), viaOn);
+        boolean nodesForm = ViaGuard.nodesFormNeeded(also,
+                nodeHello(node), effLook);
+        String identityLine = forDisplay ? ""
+                : nodesForm
+                        ? "nodes = [\"" + tomlEscape(
+                                nodesUri(node, server, password))
+                                + "\"]\n"
+                        : "exits = [\"exit=" + tomlEscape(server)
+                                + "\"]\n"
+                                + "password = \"" + tomlEscape(password)
+                                + "\"\n";
+        return identityLine
                 + (integrated ? "" : "socks-listen = \"127.0.0.1:" + port + "\"\n")
                 + "tun-addr = \"" + nodeTunAddr(node) + "/24"
                 + (integrated && "tunnel".equals(effectiveRouteIpv6(node))
                         ? "," + nodeTunAddr6(node) + "/64" : "")
-                + "\"\n")
+                + "\"\n"
                 + (integrated ? "tun-mtu = "
                         + (viaOn ? viaTunMtu(node) : ViaGuard.TUN_MTU)
                         + "\n" : "")
                 + (viaOn && !forDisplay ? "via-password = \""
                         + tomlEscape(viaPw) + "\"\n" : "")
-                // 粘贴优先: 粘贴里写了 transport 就用粘贴的 (advTomlTop
-                // 拼入), 表单行不重复写; 没写才用节点表单。
-                + (advTomlHasKey(node, "transport") ? ""
-                        : "transport = \"" + nodeTransport(node) + "\"\n")
-                // 多路径默认 4: paths=1 实测慢 (只有一条承载), 改回 4
-                // (顶层字段, configvalidate 允许 1..16)。但显式
-                // tcp 时核心校验 paths 必须 1, 否则启动失败
-                // (several paths need the UDP transport), 强制写 1
-                // 并去掉表单/粘贴里的 paths 行防重复键。
-                + (singlePath ? "paths = 1\n"
-                        : advVal(node, "paths").isEmpty()
-                                && !advTomlHasKey(node, "paths")
-                                ? "paths = 4\n" : "")
+                // transport 只写一遍生效值 (粘贴优先)。
+                + "transport = \"" + effectiveTransport(node) + "\"\n"
+                // 多路径默认 4 (节点 1-8, 核心允许 1..16)。
+                + (advVal(node, "paths").isEmpty()
+                        && !advTomlHasKey(node, "paths")
+                        ? "paths = 4\n" : "")
                 + topLines
                 + (forDisplay ? "" : "control = \"127.0.0.1:" + controlPort + "\"\n"
                 + controlTokenLine())
-                + (advVal(node, "tcp-insecure").isEmpty()
-                        && !advTomlHasKey(node, "tcp-insecure")
-                        ? "tcp-insecure = true\n" : "")
-                + (!lookOn && advVal(node, "tcp-sni").isEmpty()
-                        && !advTomlHasKey(node, "tcp-sni")
-                        ? sniLine(server) : "")
                 + pasteTop
-                // fec target: 残余丢包预算 0.001 (官方示例/服务端默认;
-                // 客户端不写默认 0)。obfs 开时 prefix=tls 每包伪装
-                // TLS 记录头, 服务端两种都能解、不需改服务端。
+                // fec target: 残余丢包预算 0.001 (只对 312 及
+                // 以前服务端; 313 服务端新 FEC 不吃此参数)。
+                // obfs prefix 313 起不写默认: 写 tls 每 UDP 包
+                // 17 03 03 头可识别, 不写只在 TCP 头下像 TLS。
                 // 开关键粘贴优先: 粘贴里写了 enabled/tcp/udp 就用粘贴的
                 // (advTomlSections 拼入), 开关行不重复写防重复键。
                 + "\n[fec]\n"
@@ -6658,23 +6753,24 @@ i.putExtra("integrated", tsu);
                 + "\n[obfs]\n"
                 + (advTomlHasKey(node, "obfs.enabled") ? ""
                         : "enabled = " + nodeObfs(node) + "\n")
-                + (nodeObfs(node) && advVal(node, "obfs.prefix").isEmpty()
-                        && !advTomlHasKey(node, "obfs.prefix")
-                        ? "prefix = \"tls\"\n" : "")
                 + advLines(node, "obfs")
-                // Copa: 核心读 cc.enabled (默认 false), compete 保持关。
+                // Copa: 核心只读 cc.enabled; cc.compete 已废弃不写。
                 + "\n[cc]\n"
                 + (advTomlHasKey(node, "cc.enabled") ? ""
                         : "enabled = " + nodeCc(node) + "\n")
-                + (advVal(node, "cc.compete").isEmpty()
-                        && !advTomlHasKey(node, "cc.compete")
-                        ? "compete = false\n" : "")
                 + advLines(node, "cc")
                 + "\n[streams]\n"
                 + (advTomlHasKey(node, "streams.tcp") ? ""
                         : "tcp = " + nodeStreams(node) + "\n")
                 + (advTomlHasKey(node, "streams.udp") ? ""
                         : "udp = " + nodeStreamsUdp(node) + "\n")
+                // 拒绝 QUIC 单开关只写 streams.http3 一键 (粘贴
+                // 写了以粘贴为准, 不重复写防重复键; 默认开写
+                // http3=false 拒绝, 关写 true 放行)。
+                + (advTomlHasKey(node, "streams.http3") ? ""
+                        : "http3 = " + QuicSwitch.http3(
+                                nodeRejectQuic(node)) + "\n")
+                + advLines(node, "streams")
                 // IPv6 档位映射: 允许=tunnel (300.04 走隧道),
                 // 自动/禁止=block (隧道内拒绝逼回 IPv4);
                 // 改档保留重启。
@@ -6963,17 +7059,6 @@ i.putExtra("integrated", tsu);
         }
     }
 
-    private static String sniLine(String server) {
-        String host = hostOf(server).trim();
-        if (host.startsWith("[") && host.endsWith("]")) {
-            host = host.substring(1, host.length() - 1);
-        }
-        // IP 字面量不写 tcp-sni: v6 含 a-f 字母会被误判成域名生成假 SNI。
-        boolean ipLiteral = host.contains(":")
-                || host.matches("[0-9]+(\\.[0-9]+){3}");
-        return !ipLiteral && host.matches(".*[a-zA-Z].*")
-                ? "tcp-sni = \"" + tomlEscape(host) + "\"\n" : "";
-    }
 
     // TOML 双引号串转义 (核心 Go Unquote 口径): 反斜杠/引号/
     // 控制字符都转义, 密码含首尾空格/换行也保真不写坏行。
@@ -7084,9 +7169,9 @@ i.putExtra("integrated", tsu);
         if (n == null) return "";
         String v = advTomlMode(n)
                 ? advTomlTopValue(n.optString("advToml", ""), "look") : "";
-        if (!v.isEmpty()) return v;
-        if (!advLegacyTomlOnly(n)) return advVal(n, "look");
-        return "";
+        if (v.isEmpty() && !advLegacyTomlOnly(n))
+            v = advVal(n, "look");
+        return v; // look=tls 官版档, 保留不迁移
     }
 
     // 节点 look-name 值: 同 nodeLook 口径 (粘贴优先, 旧 TOML-only
@@ -7101,16 +7186,16 @@ i.putExtra("integrated", tsu);
         return "";
     }
 
-    // 伪装单选下标: 0 关闭 1 QUIC 2 TLS 3 obfs (互斥)。
-    // 按实际生效值判 (粘贴优先): look 开优先于 obfs; 无 look 看
-    // obfs 有效值; 新建 (null) 默认 Chrome QUIC 同脚本默认 look。
+    // 伪装单选下标: 0 关闭 1 QUIC 2 obfs 3 TLS (互斥)。
+    // 按实际生效值判 (粘贴优先): look 开优先于 obfs; 无 look
+    // 看 obfs 有效值; 新建 (null) 默认 Chrome QUIC。
     private static int nodeDisguise(JSONObject n) {
         if (n == null) return 1;
         String look = nodeLook(n).trim().toLowerCase(Locale.ROOT);
         if ("quic".equals(look)) return 1;
-        if ("tls".equals(look)) return 2;
+        if ("tls".equals(look)) return 3;
         if (!look.isEmpty() && !"none".equals(look)) return 1;
-        return nodeObfs(n) ? 3 : 0;
+        return nodeObfs(n) ? 2 : 0;
     }
 
     // Copa 拥塞控制 (cc): 官方实验功能默认关, 要服务端同步 -cc 两端都开。
@@ -7136,6 +7221,15 @@ i.putExtra("integrated", tsu);
         return n != null && n.optBoolean("streamsUdp", false);
     }
 
+    // 拒绝 QUIC: 单开关映射 streams.http3 (开=false 拒绝,
+    // 关=true 放行), 不加第二参数。粘贴 streams.http3 优先;
+    // 无字段默认开 (新建/存量/旧链接都拒绝), 显式 false 放行。
+    private static boolean nodeRejectQuic(JSONObject n) {
+        Boolean paste = advTomlBool(n, "streams.http3");
+        Boolean field = n != null && n.has("rejectQuic")
+                ? n.optBoolean("rejectQuic", false) : null;
+        return QuicSwitch.reject(paste, field);
+    }
 
     // ---- 常用参数 + 高级 TOML 粘贴 (空=官方/App 默认不写) ----
     // ADV_PARAMS 是配置生成/校验的官方键表 {键, 标签, 类型 s/b/i/f/l},
@@ -7215,12 +7309,29 @@ i.putExtra("integrated", tsu);
             case "server":
             case "tun-addr":
             case "tun":
-            case "failover": // 310 已删: 旧配置迁移忽略
-            case "diag": // 310 已删: 旧配置迁移忽略
+            case "failover": // 已删死参数: 旧配置迁移忽略不写出
+            case "diag":
+            case "tcp-sni": // 312 TCP 通道已删, 核心读而不不用
+            case "tcp-insecure":
+            case "sni": // 旧链接/TOML 残留, 迁移忽略不拒
+            case "mode": // knownKeys 有, 但 adapter/proxy 由 App 定
                 return true;
             default:
                 return false;
         }
+    }
+
+    // 旧 adv 死键 (导入/存量迁移忽略不拒, 不写出): 核心
+    // knownKeys 里 tcp-sni/tcp-insecure/cc.compete 是读而不
+    // 用 (yamabiko main.go 实锤), failover/diag 已删, sni 是
+    // 旧 TCP 通道残留, transport 由节点表单单写不存 adv。
+    // streams.http3 不是死键: 粘贴优先决定拒绝 QUIC 开关
+    // 有效值; adv 存量值不写出 (advLines 跳过, 防重复键)。
+    private static boolean isDeadAdvKey(String k) {
+        return "tcp-sni".equals(k) || "tcp-insecure".equals(k)
+                || "cc.compete".equals(k) || "failover".equals(k)
+                || "diag".equals(k) || "sni".equals(k)
+                || "transport".equals(k);
     }
 
     private static boolean isAdvAppSection(String section) {
@@ -7320,22 +7431,36 @@ i.putExtra("integrated", tsu);
                 continue;
             }
             String full = section.isEmpty() ? key : section + "." + key;
+            if ("cc.compete".equals(full)) continue; // 死参数不写出
+            // streams.http3 粘贴保留: 粘贴优先于拒绝 QUIC 开关。
+            // 粘贴的 obfs.prefix=tls 同样删 (313.05 迁移)。
+            if ("obfs.prefix".equals(full)) {
+                String dv = ViaGuard.decodeValue(
+                        line.substring(eq + 1));
+                if (dv != null && "tls".equalsIgnoreCase(dv.trim()))
+                    continue;
+            }
             String text = raw + "\n";
             if (obfsOff && full.equals("obfs.enabled"))
                 text = "enabled = false\n";
-            // transport/look 行归一成 canonical 小写引号写法:
-            // 核心认 "AUTO"/"\u0061uto"/裸 AUTO/look="QUIC",
-            // 不归一 App 各处判定与核心不一致 (via 守卫可绕)。
-            // fake-TCP 安卓要 root 用不了: faketcp 转 tcp、
-            // faketcp-auto 转 auto (回退真 TCP)。
+            // paths 粘贴值钳 1-8 (裸整数才改写; 引号/坏值
+            // 原样留给校验报错)。
+            if (full.equals("paths")) {
+                String pv = line.substring(eq + 1).trim();
+                int hash = pv.indexOf('#');
+                if (hash >= 0) pv = pv.substring(0, hash).trim();
+                if (pv.matches("-?\\d+"))
+                    text = "paths = " + clampPathsValue(pv) + "\n";
+            }
+            // transport/look 行归一: transport 旧 tcp/auto 迁移
+            // udp, look 原样小写 canonical (tls 保留不迁移)。
             if (full.equals("transport") || full.equals("look")) {
                 String dv = ViaGuard.decodeValue(
                         line.substring(eq + 1));
                 if (dv != null) {
+                    String low = dv.trim().toLowerCase(Locale.ROOT);
                     String conv = full.equals("transport")
-                            ? androidTransport(
-                                    dv.trim().toLowerCase(Locale.ROOT))
-                            : dv.trim().toLowerCase(Locale.ROOT);
+                            ? androidTransport(low) : low;
                     text = full + " = \"" + tomlEscape(conv) + "\"\n";
                 }
             }
@@ -7449,6 +7574,18 @@ i.putExtra("integrated", tsu);
         return out;
     }
 
+    // paths 钳 1-8 (节点步进同口径): 高级 TOML 粘贴与
+    // adv 存量值都过这里, 核心 1..16 不直通。非整数原样
+    // 返回, 由校验/核心报错, 不静默改义。
+    private static String clampPathsValue(String v) {
+        try {
+            long n = Long.parseLong(v.trim());
+            return String.valueOf(Math.max(1, Math.min(8, n)));
+        } catch (Exception e) {
+            return v;
+        }
+    }
+
     // 表单值 -> TOML 值文本; 非法抛错给保存/启动提示, 不写坏配置。
     private static String advTomlValue(String type, String v) throws Exception {
         v = v.trim();
@@ -7491,9 +7628,22 @@ i.putExtra("integrated", tsu);
             int dot = key.indexOf('.');
             String sec = dot < 0 ? "" : key.substring(0, dot);
             if (!sec.equals(section)) continue;
+            if (isDeadAdvKey(key)) continue;
+            // streams.http3 只由拒绝 QUIC 开关/粘贴写, adv 存量
+            // 值不写出防同段重复键与双参数冲突。
+            if ("streams.http3".equals(key)) continue;
+            // 存量 obfs.prefix=tls 不写出 (313.05 官方要求删:
+            // 每 UDP 包可识别); prefix=none 是用户显式选择保留。
+            if ("obfs.prefix".equals(key)
+                    && "tls".equalsIgnoreCase(advVal(node, key).trim()))
+                continue;
             if (advTomlHasKey(node, key)) continue;
             String v = advVal(node, key);
             if (v.isEmpty()) continue;
+            if ("paths".equals(key)) v = clampPathsValue(v);
+            // look=tls 保留不迁移 (官版档, 只配 faketcp,
+            // 联动校验统一拦); transport 由节点表单单写。
+            if ("transport".equals(key)) continue;
             String name = dot < 0 ? key : key.substring(dot + 1);
             sb.append(name).append(" = ")
                     .append(advTomlValue(prm[2], v)).append('\n');
@@ -7522,7 +7672,7 @@ i.putExtra("integrated", tsu);
                         + "# 粘贴优先覆盖常用参数/开关/App 默认, 重复不报错, 同键最后一遍为准。\n"
                         + "# route.rules/route.split/names.*/apps.*/gateway.*/socks.* 安卓不生效(桌面参数)。\n");
         sb.append(advLines(fake, ""));
-        for (String sec : new String[]{"fec", "obfs", "cc", "route",
+        for (String sec : new String[]{"fec", "obfs", "cc", "streams", "route",
                 "names", "apps", "gateway", "socks"}) {
             String lines = advLines(fake, sec);
             if (!lines.isEmpty())
@@ -7550,19 +7700,19 @@ i.putExtra("integrated", tsu);
             "report", "hop", "autotune", "verbose", "metrics",
             "max-rate", "conn-window", "exits", "active", "control", "control-token",
             "nodes", "fec.enabled", "fec.gen", "fec.min", "fec.target",
-            "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
+            "fec.harq", "cc.enabled", "obfs.enabled",
             "obfs.prefix", "look", "look-name", "route.china-direct",
             "route.domestic", "route.direct", "route.rules",
             "route.refresh", "route.ipv6", "route.split", "dns",
             "apps.enabled", "apps.smart-dns", "apps.direct",
-            "apps.smart", "apps.proxy", "transport", "tcp-sni",
-            "tcp-insecure", "socks-listen", "reorder", "reorder-hold",
+            "apps.smart", "apps.proxy", "transport",
+            "socks-listen", "reorder", "reorder-hold",
             "reorder-depth", "paths",
             "subscription.url", "subscription.updated",
             "subscription.nodes", "names.enabled", "names.auto",
             "names.domestic", "names.probe", "names.subnet",
             "names.remember", "names.serve-stale", "streams.tcp",
-            "streams.udp", "socks.allow", "socks.no-key",
+            "streams.udp", "streams.http3", "socks.allow", "socks.no-key",
             "gateway.enabled", "gateway.lan", "android.mode",
             "android.rules", "android.smart-domains",
             "android.direct-domains"));
@@ -7595,7 +7745,6 @@ i.putExtra("integrated", tsu);
                         + String.join(", ", stripped));
         }
         String section = "";
-        String lookVal = "", tcpSniVal = "";
         for (String raw : normalizeAdvToml(toml, false).split("\n")) {
             String line = raw.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
@@ -7625,8 +7774,12 @@ i.putExtra("integrated", tsu);
             if (!ADV_KNOWN_KEYS.contains(full)
                     && !full.startsWith("socks-keys.")
                     && !full.startsWith("lanes."))
-                throw new Exception("高级 TOML 未知键: " + full
-                        + " (核心不认, 已拒绝保存)");
+                throw new Exception("hello".equals(full)
+                        ? "高级 TOML 没有 hello 键 (核心只认链接 "
+                                + "hello=browser): 请开节点表单"
+                                + "「浏览器握手 hello」开关"
+                        : "高级 TOML 未知键: " + full
+                                + " (核心不认, 已拒绝保存)");
             if (v.startsWith("'"))
                 throw new Exception("高级 TOML " + full
                         + " 不支持单引号字符串, 请用双引号");
@@ -7641,10 +7794,8 @@ i.putExtra("integrated", tsu);
             if (v.startsWith("[") && tomlBracketDelta(v) > 0)
                 throw new Exception("高级 TOML " + full
                         + " 不支持多行数组, 请写在一行内");
-            if (full.equals("look")) lookVal = v;
-            if (full.equals("tcp-sni")) tcpSniVal = v;
             if (full.matches("(fec|cc|obfs)\\.enabled"
-                    + "|streams\\.(tcp|udp)")
+                    + "|streams\\.(tcp|udp|http3)")
                     && !v.equals("true") && !v.equals("false"))
                 throw new Exception("高级 TOML " + full
                         + " 须填 true/false: " + v);
@@ -7654,8 +7805,8 @@ i.putExtra("integrated", tsu);
                 String dv = ViaGuard.decodeValue(v);
                 if (dv == null || !ViaGuard.isKnownTransport(dv))
                     throw new Exception("高级 TOML transport 不合法: "
-                            + v + " (udp/tcp/auto; faketcp 自动转 tcp,"
-                            + " faketcp-auto 自动转 auto)");
+                            + v + " (只支持 udp/faketcp/faketcp-auto, "
+                            + "旧 tcp/auto 自动迁移 udp)");
             }
             if (full.equals("mtu") || full.equals("tun-mtu")) {
                 String dv = ViaGuard.decodeValue(v);
@@ -7669,15 +7820,6 @@ i.putExtra("integrated", tsu);
                 }
             }
         }
-        String lvDec = ViaGuard.decodeValue(lookVal);
-        String lv = lvDec == null ? ""
-                : lvDec.trim().toLowerCase(Locale.ROOT);
-        if (!lv.isEmpty() && !"none".equals(lv)
-                && !(ViaGuard.decodeValue(tcpSniVal) == null
-                        || ViaGuard.decodeValue(tcpSniVal)
-                                .trim().isEmpty()))
-            throw new Exception("高级 TOML look 开时不能同时写 tcp-sni"
-                    + " (伪装域名填 look-name)");
     }
 
     // TOML 粘贴拆两半: 首个段头前的顶层键插到配置顶层区, 段部分
@@ -7718,46 +7860,103 @@ i.putExtra("integrated", tsu);
         return sec.trim().isEmpty() ? "" : "\n" + sec;
     }
 
-    // fake-TCP 要 raw socket (CAP_NET_RAW/root), 安卓无 root 用不了:
-    // 旧节点/旧链接/TOML 粘贴里的 faketcp 转真 tcp, faketcp-auto
-    // 转 auto (UDP 优先、回退真 TCP)。其余原样返回 (空串也原样,
-    // 调用方判空决定缺省)。
+    // 传输归一: tcp/auto 是 312 已删 TCP 通道迁移 udp;
+    // udp/faketcp/faketcp-auto 原样 (fake-TCP 需 root)。
+    // 其余原样 (含空/非法, 由校验拦)。
     private static String androidTransport(String t) {
-        if ("faketcp".equals(t)) return "tcp";
-        if ("faketcp-auto".equals(t)) return "auto";
-        return t == null ? "" : t;
+        if (t == null) return "";
+        String low = t.trim().toLowerCase(Locale.ROOT);
+        if ("tcp".equals(low) || "auto".equals(low)) return "udp";
+        return low;
     }
 
-    // 传输方式: 粘贴优先 (整份配置里的 transport), 其次节点表单。
-    // fake 值一律转真 TCP 向 (见 androidTransport), 存量节点不改盘
-    // 也生效, 编辑保存后落盘即 tcp/auto。
-    private static String nodeTransport(JSONObject n) {
-        if (advTomlMode(n)) {
-            String tv = androidTransport(advTomlTopValue(
-                    n.optString("advToml", ""), "transport")
-                    .toLowerCase(Locale.ROOT));
-            if ("udp".equals(tv) || "tcp".equals(tv))
-                return tv;
+    // also= 多地址 (312 官版): 同一服务器其它 IP/IP:端口,
+    // 逗号分隔, 路径也试。核心只认 nodes= URI 里的 also,
+    // exits 写法无此字段, 填了 also 配置改写 nodes=。
+    private static String nodeAlso(JSONObject n) {
+        if (n == null || !"tsubasa".equals(nodeType(n))) return "";
+        String v = n.optString("also", "").trim();
+        if (!v.isEmpty()) return v;
+        return nodeParams(n).optString("also", "").trim();
+    }
+
+    private static void validateAlso(String also, String transport,
+            boolean via) throws Exception {
+        ViaGuard.validateAlso(also, transport, via);
+    }
+
+    // 浏览器握手 hello=browser (313): 节点布尔字段, 存量
+    // 无字段=关, params 残留同 also 口径兜底认。
+    private static boolean nodeHello(JSONObject n) {
+        if (n == null || !"tsubasa".equals(nodeType(n)))
+            return false;
+        if (n.has("hello")) return n.optBoolean("hello", false);
+        return "browser".equals(nodeParams(n)
+                .optString("hello", "").trim()
+                .toLowerCase(Locale.ROOT));
+    }
+
+    // nodes= 形态的节点链接 (also/生效 hello 时用): 与
+    // 官方 subscribe.go URI 同口径, 核心 ParseURI 解析。
+    private static String nodesUri(JSONObject node, String server,
+            String password) {
+        StringBuilder q = new StringBuilder();
+        String look = nodeLook(node).trim().toLowerCase(Locale.ROOT);
+        if (!look.isEmpty() && !"none".equals(look)) {
+            q.append("look=").append(urlEncode(look));
+            String ln = nodeLookName(node).trim();
+            if (!ln.isEmpty())
+                q.append("&sni=").append(urlEncode(ln));
+        } else if (nodeObfs(node)) {
+            String prefix = advTomlMode(node) ? advTomlTopValue(
+                    node.optString("advToml", ""), "obfs.prefix") : "";
+            if (prefix.isEmpty() && !advLegacyTomlOnly(node))
+                prefix = advVal(node, "obfs.prefix");
+            if (prefix.isEmpty()) prefix = "tls";
+            q.append("obfs=").append(urlEncode(
+                    prefix.toLowerCase(Locale.ROOT)));
         }
-        String t = androidTransport(n == null ? "auto"
-                : n.optString("transport", "auto")
-                        .trim().toLowerCase(Locale.ROOT));
-        return "udp".equals(t) || "tcp".equals(t) ? t : "auto";
+        if (ViaGuard.helloEffective(nodeHello(node), look)) {
+            if (q.length() > 0) q.append('&');
+            q.append("hello=browser");
+        }
+        if (!"udp".equals(effectiveTransport(node))) {
+            if (q.length() > 0) q.append('&');
+            q.append("transport=").append(urlEncode(effectiveTransport(node)));
+        }
+        if (!effectiveVia(node).isEmpty()) {
+            if (q.length() > 0) q.append('&');
+            q.append("via=").append(urlEncode(effectiveVia(node)));
+        }
+        if (!nodeAlso(node).isEmpty()) {
+            if (q.length() > 0) q.append('&');
+            q.append("also=").append(urlEncode(nodeAlso(node)));
+        }
+        return "tsubasa://"
+                + (password.isEmpty() ? ""
+                        : urlEncode(password) + "@")
+                + server + "?" + q;
     }
 
-    // 实际生效传输: 粘贴 transport (含 auto) 优先, 其次节点表单。
+    private static String nodeTransport(JSONObject n) {
+        if (n == null) return "udp";
+        String t = androidTransport(n.optString("transport", "udp"));
+        return t.isEmpty() ? "udp" : t;
+    }
+    private static int nodeTransportIndex(JSONObject n) {
+        String t = nodeTransport(n);
+        for (int i = 0; i < TRANSPORT_VALUES.length; i++)
+            if (TRANSPORT_VALUES[i].equals(t)) return i;
+        return 0;
+    }
+
     private static String effectiveTransport(JSONObject n) {
+        // 粘贴写了非法 transport 原样返回让校验报真值;
+        // 已知旧值迁移 udp。
         if (advTomlMode(n)) {
-            String tv = androidTransport(advTomlTopValue(
-                    n.optString("advToml", ""), "transport")
-                    .toLowerCase(Locale.ROOT));
-            if ("udp".equals(tv) || "tcp".equals(tv) || "auto".equals(tv))
-                return tv;
-            // TOML 写了非法 transport: 原样返回让守卫/校验报真值,
-            // 不回退表单假装没写 (核心会拒启)。
             String raw = advTomlTopValue(
                     n.optString("advToml", ""), "transport");
-            if (!raw.isEmpty()) return raw.toLowerCase(Locale.ROOT);
+            if (!raw.isEmpty()) return androidTransport(raw);
         }
         return nodeTransport(n);
     }
@@ -7811,39 +8010,37 @@ i.putExtra("integrated", tsu);
         return ViaGuard.viaTunMtu(mtu.isEmpty() ? null : mtu);
     }
 
-    // via 统一校验: 保存/导入/启动前/导出共用一处 (备份恢复
-    // 走 sanitize 修正, 见 sanitizeBackupNodes)。
-    // via 非空时生效传输只能 udp (链走 UDP): tcp/auto 不行,
-    // faketcp/faketcp-auto 在安卓会转 tcp/auto 同样不行。
-    // 按 effectiveTransport 判: 高级 TOML transport 优先于
-    // 节点表单/链接, 只看生效层 (表单 tcp 但 TOML udp 时
-    // 生效 udp 放行, 文案与判定一致)。
+    // look×transport 联动校验 (官版规则, 纯逻辑在 ViaGuard
+    // 可单测): quic 配 udp/faketcp-auto, tls 只配 faketcp。
+    static void validateLookTransport(String look, String transport)
+            throws Exception {
+        ViaGuard.validateLookTransport(look, transport);
+    }
+
+    // via/look 统一校验: 保存/导入/启动前/导出共用一处
+    // (备份恢复走 sanitize 修正)。查 also、look 联动、
+    // look-name 必填、链密码一致。
     private static void validateViaTransport(JSONObject n)
             throws Exception {
+        if (n != null && "tsubasa".equals(nodeType(n))) {
+            String look = nodeLook(n);
+            validateLookTransport(look, effectiveTransport(n));
+            String l = look.trim().toLowerCase(Locale.ROOT);
+            if (!l.isEmpty() && !"none".equals(l)
+                    && nodeLookName(n).trim().isEmpty())
+                throw new Exception("look 开时必须填 look-name");
+            // look-name 黑名单只提醒不拦截 (li 定): 保存时
+            // toast、启动时日志提醒, 此统一校验不拦。
+        }
+        validateAlso(nodeAlso(n), effectiveTransport(n), viaOn(n));
         if (!viaOn(n)) return;
+        if (!"udp".equals(effectiveTransport(n)))
+            throw new Exception("官方加密链中转 (via) 只能配 UDP 传输, 当前 "
+                    + effectiveTransport(n) + "; 请改传输为 UDP");
         if (viaConflict(n))
             throw new Exception("中转链密码不一致: 节点表单 via "
                     + "与高级 TOML via-password 不是同一个, "
                     + "请只留一个 (整条链同一个链密码)");
-        String look = nodeLook(n).trim().toLowerCase(Locale.ROOT);
-        if ("tls".equals(look))
-            throw new Exception("官方加密链中转 (via) 不能配 "
-                    + "TLS 伪装: TLS 伪装须 TCP 传输, 链只能走 "
-                    + "UDP; 请把伪装改 Chrome QUIC/obfs/关闭"
-                    + "且传输改 UDP");
-        String eff = effectiveTransport(n);
-        if (!"udp".equals(eff))
-            throw new Exception("官方加密链中转 (via) 只能配 UDP "
-                    + "传输, 当前生效 transport=" + eff
-                    + " (高级 TOML transport 优先于下拉框/链接, "
-                    + "改生效的那层; faketcp 转 tcp、"
-                    + "faketcp-auto 转 auto 也不能与 via 同用), "
-                    + "请改 UDP");
-    }
-
-    // tcp 只许单路, paths 必须 1 (核心校验)。
-    private static boolean singlePathTransport(JSONObject n) {
-        return "tcp".equals(effectiveTransport(n));
     }
 
     // 去掉顶层某键的行 (tcp 时去掉 paths 行, 改写 paths=1)。
@@ -7857,13 +8054,6 @@ i.putExtra("integrated", tsu);
             sb.append(line).append('\n');
         }
         return sb.toString();
-    }
-
-    private static int transportIndex(String t) {
-        for (int i = 0; i < TRANSPORTS.length; i++) {
-            if (TRANSPORTS[i].equals(t)) return i;
-        }
-        return 0;
     }
 
     private static String param(JSONObject p, String... keys) {
@@ -8044,8 +8234,6 @@ i.putExtra("integrated", tsu);
     private static String advSummaryBits(JSONObject n) {
         StringBuilder sb = new StringBuilder();
         for (String k : new String[]{"hop", "max-rate", "paths"}) {
-            // tcp 实际 paths=1, 摘要不报节点存的多路值。
-            if ("paths".equals(k) && singlePathTransport(n)) continue;
             // 粘贴优先: 摘要显示实际生效值。
             String v = advTomlMode(n) ? advTomlTopValue(
                     n.optString("advToml", ""), k) : "";
@@ -8597,7 +8785,8 @@ i.putExtra("integrated", tsu);
                 // tsubasa://host:port?password=..&fec=1&obfs=1&transport=auto#备注
                 // 本 App 链接密码在 query, 官方链接密码在 userinfo。
                 // 两种格式都认: 官方 tsubasa://密码@host:port?obfs=tls
-                // &transport=tcp&sni=域名&look=quic&via=链密码#备注
+                // &transport=tcp&sni=域名&look=quic&hello=browser
+                // &via=链密码#备注
                 // (subscribe.go ParseURI); 咱们自定义密码在 query。
                 // 有 userinfo 按官方语义: 缺 transport=udp、缺 obfs=关;
                 // 自定义缺省保持旧义: transport=auto、obfs 开。
@@ -8628,8 +8817,10 @@ i.putExtra("integrated", tsu);
                 String obfsPrefix = "";
                 switch (obfsParam) {
                     case "": obfs = !officialLink; break;
-                    case "tls": obfs = true; obfsPrefix = "tls"; break;
-                    case "none": obfs = false; obfsPrefix = "none"; break;
+                    // 链接 obfs=tls 只表示 obfs 开 (官方格式不变);
+                    // 不存 prefix, 313 配置不写 prefix=tls。
+                    case "tls": obfs = true; break;
+                    case "none": obfs = false; break;
                     case "1": case "true": obfs = true; break;
                     case "0": case "false": obfs = false; break;
                     default: throw new Exception("tsubasa 链接 obfs 只认 "
@@ -8643,6 +8834,12 @@ i.putExtra("integrated", tsu);
                 // streams_udp 缺省关 (旧链接无此参数兼容)。
                 boolean streamsUdp = "1".equals(p.optString("streams_udp", "0"))
                         || "true".equalsIgnoreCase(p.optString("streams_udp", "0"));
+                // reject_quic 缺省开 (旧链接无此参数也拒绝);
+                // 显式 reject_quic=0/false 才关, 导出关时写 0
+                // 保证再导入恢复为关。
+                boolean rejectQuic = QuicSwitch.rejectFromLink(
+                        p.has("reject_quic")
+                                ? p.optString("reject_quic", "") : null);
                 String transport = p.optString("transport", "")
                         .trim().toLowerCase();
                 // x-transport 是咱们导出官方格式时保留 auto 的扩展参,
@@ -8654,44 +8851,27 @@ i.putExtra("integrated", tsu);
                         .trim().toLowerCase();
                 if (transport.isEmpty() && !xTransport.isEmpty())
                     transport = xTransport;
-                if (transport.isEmpty())
-                    transport = officialLink ? "udp" : "auto";
-                if (!transport.equals("udp") && !transport.equals("tcp")
-                        && !transport.equals("auto")
-                        && !transport.equals("faketcp")
-                        && !transport.equals("faketcp-auto")) {
+                if (transport.isEmpty()) transport = "udp";
+                if (!ViaGuard.isKnownTransport(transport)) {
                     throw new Exception("tsubasa 链接 transport 不对: "
-                            + transport + " (官方 udp/tcp/faketcp/"
-                            + "faketcp-auto, 自定义另有 auto)");
+                            + transport + " (只支持 udp/faketcp/faketcp-auto, 旧传输值"
+                            + "自动迁移 udp)");
                 }
-                // via 只能配 udp: 在 faketcp->tcp / faketcp-auto
-                // ->auto 转换之前按原始值查, 含 auto 一并拒绝,
-                // 不许静默转成 via+tcp 节点导入进来。
-                // via 保真不 trim (首尾空格是密码本身)。
-                boolean linkVia = !p.optString("via", "").isEmpty()
-                        || !p.optString("via-password", "").isEmpty();
-                if (linkVia && "tls".equals(p.optString("look", "")
-                        .trim().toLowerCase()))
-                    throw new Exception("tsubasa 链接 via 中转不能配 "
-                            + "TLS 伪装: TLS 伪装须 TCP, 链只能 UDP; "
-                            + "请改 Chrome QUIC/obfs/关闭且 "
-                            + "transport=udp, 已拒绝导入");
-                if (linkVia && !"udp".equals(transport))
-                    throw new Exception("tsubasa 链接 via 中转不能配 "
-                            + "transport=" + transport
-                            + " (官方加密链只能 UDP, 不能 TCP/auto/"
-                            + "faketcp/faketcp-auto), 已拒绝导入");
-                // fake-TCP 安卓要 root 用不了: 旧链接 faketcp 转 tcp、
-                // faketcp-auto 转 auto (回退真 TCP), 日志明示。
-                if ("faketcp".equals(transport)
-                        || "faketcp-auto".equals(transport)) {
-                    String conv = androidTransport(transport);
+                if ("tcp".equals(transport) || "auto".equals(transport)) {
                     LogBus.add("导入链接 transport=" + transport
-                            + ": fake-TCP 安卓需 root 用不了, 已自动转 "
-                            + conv + " (服务端须开 TCP 监听, 脚本菜单"
-                            + " fake-TCP 保持关)");
-                    transport = conv;
+                            + ": TCP 通道已删, 已按 UDP 导入");
+                    transport = "udp";
                 }
+                String linkAlso = p.optString("also", "").trim();
+                p.remove("also");
+                // hello=browser (313 官方): 存节点布尔字段;
+                // 非 browser/无此参同官方静默当关, 不拒绝导入。
+                boolean linkHello = ViaGuard.parseHello(
+                        p.optString("hello", ""));
+                p.remove("hello");
+                for (String dead : new String[]{"tcp-sni",
+                        "tcp-insecure", "cc.compete", "failover",
+                        "diag"}) p.remove(dead);
                 String tunAddr = p.optString("x-tun-addr", "").trim();
                 if (!tunAddr.isEmpty()) parseTunAddr(tunAddr);
                 p.remove("x-tun-addr");
@@ -8717,6 +8897,7 @@ i.putExtra("integrated", tsu);
                 p.remove("cc");
                 p.remove("streams");
                 p.remove("streams_udp");
+                p.remove("reject_quic");
                 String advJson = p.optString("adv", "");
                 String advMode = p.optString("adv_mode", "form");
                 String advToml = p.optString("adv_toml", "");
@@ -8731,7 +8912,12 @@ i.putExtra("integrated", tsu);
                 n.put("cc", cc);
                 n.put("streams", streams);
                 n.put("streamsUdp", streamsUdp);
+                n.put("rejectQuic", rejectQuic);
                 n.put("transport", transport);
+                validateAlso(linkAlso, "udp",
+                        !p.optString("via", "").isEmpty());
+                n.put("also", linkAlso);
+                n.put("hello", linkHello);
                 n.put("tunAddr", tunAddr);
                 n.put("fecTarget", linkFecTarget);
                 JSONObject advObj = new JSONObject();
@@ -8771,13 +8957,6 @@ i.putExtra("integrated", tsu);
                         && !"none".equals(linkLook))
                     throw new Exception("tsubasa 链接 look 只认 quic/tls, "
                             + "当前 " + linkLook);
-                if (("quic".equals(linkLook) && "tcp".equals(transport))
-                        || ("tls".equals(linkLook)
-                        && !"tcp".equals(transport)))
-                    throw new Exception("tsubasa 链接 look=" + linkLook
-                            + " 与 transport=" + transport
-                            + " 不配 (quic 配 udp/auto, tls 配 tcp;"
-                            + " fake-TCP 安卓需 root 已自动转)");
                 if (!linkLook.isEmpty() && !"none".equals(linkLook)
                         && obfs)
                     throw new Exception("tsubasa 链接 look 与 obfs 不能"
@@ -8787,16 +8966,13 @@ i.putExtra("integrated", tsu);
                 p.remove("sni");
                 if (!linkLook.isEmpty()) advObj.put("look", linkLook);
                 if (!linkSni.isEmpty()) {
-                    // 官方 sni: look 开时是 look-name, 否则是 tcp-sni。
-                    // 粘贴优先: 先认 adv_toml 里的 look。
+                    // 官方 sni 只在 look 开时是 look-name; 无 look
+                    // 的 sni 是已删 TCP 通道残留, 丢弃不装生效。
                     String effLook = advTomlTopValue(advToml, "look");
                     if (effLook.isEmpty())
                         effLook = advObj.optString("look", "").trim();
                     if (!effLook.isEmpty() && !"none".equals(effLook))
                         advObj.put("look-name", linkSni);
-                    else if (advObj.optString("tcp-sni", "").trim()
-                            .isEmpty())
-                        advObj.put("tcp-sni", linkSni);
                 }
                 // adv 校验: 未知键配置生成时会静默丢弃, 导入时就拦;
                 // 类型先转一遍 TOML 校验; look 缺 look-name 当场报。
@@ -8819,12 +8995,19 @@ i.putExtra("integrated", tsu);
                     java.util.Set<String> known = new HashSet<>();
                     for (String[] prm : ADV_PARAMS) known.add(prm[0]);
                     Iterator<String> ak2 = advObj.keys();
+                    java.util.List<String> deadKeys =
+                            new ArrayList<>();
                     while (ak2.hasNext()) {
                         String k = ak2.next();
+                        if (isDeadAdvKey(k)) {
+                            deadKeys.add(k); // 旧 adv 死键丢弃不拒
+                            continue;
+                        }
                         if (!known.contains(k))
                             throw new Exception("链接 adv 含未知高级参数: "
                                     + k + " (不会生效, 已拒绝导入)");
                     }
+                    for (String k : deadKeys) advObj.remove(k);
                     advFormToToml(advObj);
                 }
                 // 粘贴优先: look/look-name 先认 adv_toml, 其次 adv;
@@ -8897,8 +9080,8 @@ i.putExtra("integrated", tsu);
                     advObj.remove("via-password");
                     if (advObj.length() > 0) n.put("adv", advObj);
                 }
-                // via 统一校验 (导入收尾): adv_toml 里的
-                // transport 同样算生效传输, 写非 udp 拒绝导入。
+                // via 统一校验 (导入收尾): 传输已迁移 udp,
+                // 只查链密码一致。
                 validateViaTransport(n);
                 return n;
             }
@@ -9293,7 +9476,13 @@ i.putExtra("integrated", tsu);
                         .append("&streams=").append(nodeStreams(n) ? "1" : "0")
                         .append("&streams_udp=")
                         .append(nodeStreamsUdp(n) ? "1" : "0")
+                        .append("&reject_quic=")
+                        .append(nodeRejectQuic(n) ? "1" : "0")
                         .append("&transport=").append(nodeTransport(n));
+                if (!nodeAlso(n).isEmpty())
+                    sb.append("&also=")
+                            .append(urlEncode(nodeAlso(n)));
+                if (nodeHello(n)) sb.append("&hello=browser");
                 if (!nodeFecTarget(n).isEmpty())
                     sb.append("&x-fec-target=")
                             .append(urlEncode(nodeFecTarget(n)));
@@ -9303,6 +9492,11 @@ i.putExtra("integrated", tsu);
                             .append(urlEncode(effectiveVia(n)));
                 JSONObject advOut = new JSONObject(nodeAdv(n).toString());
                 advOut.remove("via-password");
+                advOut.remove("streams.http3");
+                for (String dead : new String[]{"tcp-sni",
+                        "tcp-insecure", "cc.compete", "failover",
+                        "diag", "sni", "transport"})
+                    advOut.remove(dead);
                 // 粘贴优先: 导出 look/look-name 按实际生效值。
                 String outLook = advTomlMode(n) ? advTomlTopValue(
                         n.optString("advToml", ""), "look") : "";
@@ -9316,8 +9510,7 @@ i.putExtra("integrated", tsu);
                 advOut.remove("look-name");
                 if (!outLook.isEmpty() && !"none".equals(outLook)) {
                     sb.append("&look=").append(urlEncode(outLook));
-                    // look 关时保留的 look-name 不导出: 导出成 sni
-                    // 会被导入端误认成 tcp-sni。
+                    // look 关时保留的 look-name 不导出 sni。
                     if (!outLookName.isEmpty())
                         sb.append("&sni=").append(urlEncode(outLookName));
                 }
@@ -9331,9 +9524,10 @@ i.putExtra("integrated", tsu);
                             .append("&adv_toml=")
                             .append(urlEncode(expToml));
                 String extra = queryText(p, "password", "fec", "obfs",
-                        "cc", "streams", "streams_udp", "transport",
-                        "x-fec-target", "fec-target", "via",
-                        "via-password",
+                        "cc", "streams", "streams_udp", "reject_quic",
+                        "transport",
+                        "x-fec-target", "fec-target", "via", "also",
+                        "hello", "via-password",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
@@ -9429,16 +9623,11 @@ i.putExtra("integrated", tsu);
         String frag = remark.isEmpty() ? "" : "#" + urlEncode(remark);
         JSONObject params = nodeParams(n);
         java.util.List<String> q = new ArrayList<>();
-        String transport = nodeTransport(n);
-        if (!"udp".equals(transport) && !"auto".equals(transport))
-            q.add("transport=" + urlEncode(transport));
+        if (!"udp".equals(effectiveTransport(n)))
+            q.add("transport=" + urlEncode(effectiveTransport(n)));
         String look = nodeLook(n).trim().toLowerCase();
         boolean lookOn = !look.isEmpty() && !"none".equals(look);
         JSONObject advOut = new JSONObject(nodeAdv(n).toString());
-        String tcpSni = advTomlMode(n) ? advTomlTopValue(
-                n.optString("advToml", ""), "tcp-sni") : "";
-        if (tcpSni.isEmpty())
-            tcpSni = advOut.optString("tcp-sni", "").trim();
         if (lookOn) {
             q.add("look=" + urlEncode(look));
             String ln = nodeLookName(n).trim();
@@ -9450,18 +9639,19 @@ i.putExtra("integrated", tsu);
                 prefix = advOut.optString("obfs.prefix", "").trim();
             if (prefix.isEmpty()) prefix = "tls";
             q.add("obfs=" + urlEncode(prefix.toLowerCase()));
-            if (!tcpSni.isEmpty()) q.add("sni=" + urlEncode(tcpSni));
-        } else if (!tcpSni.isEmpty()) {
-            q.add("sni=" + urlEncode(tcpSni));
         }
         String via = effectiveVia(n);
         if (!via.isEmpty()) q.add("via=" + urlEncode(via));
+        if (!nodeAlso(n).isEmpty())
+            q.add("also=" + urlEncode(nodeAlso(n)));
+        if (nodeHello(n)) q.add("hello=browser");
         // 以下扩展参官方忽略, 咱们导入恢复。
-        if ("auto".equals(transport)) q.add("x-transport=auto");
         if (!nodeFec(n)) q.add("fec=0");
         if (nodeCc(n)) q.add("cc=1");
         if (!nodeStreams(n)) q.add("streams=0");
         if (nodeStreamsUdp(n)) q.add("streams_udp=1");
+        // 默认开后关必须显式写 0, 省略会被导入缺省开吞掉。
+        q.add("reject_quic=" + (nodeRejectQuic(n) ? "1" : "0"));
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
             q.add("x-tun-addr=" + urlEncode(tunAddr));
@@ -9470,8 +9660,12 @@ i.putExtra("integrated", tsu);
         advOut.remove("look");
         advOut.remove("look-name");
         advOut.remove("obfs.prefix");
-        advOut.remove("tcp-sni");
         advOut.remove("via-password");
+        advOut.remove("streams.http3");
+        for (String dead : new String[]{"tcp-sni", "tcp-insecure",
+                "cc.compete", "failover", "diag", "sni",
+                "transport"})
+            advOut.remove(dead);
         if (advOut.length() > 0)
             q.add("adv=" + urlEncode(advOut.toString()));
         String expToml2 = exportAdvToml(n, lookOn);
@@ -9480,10 +9674,11 @@ i.putExtra("integrated", tsu);
             q.add("adv_toml=" + urlEncode(expToml2));
         }
         String extra = queryText(params, "password", "fec", "obfs",
-                "cc", "streams", "streams_udp", "transport", "x-transport",
+                "cc", "streams", "streams_udp", "reject_quic",
+                "transport", "x-transport",
                 "x-tun-addr", "x-fec-target", "fec-target",
                 "adv", "adv_mode", "adv_toml", "look", "sni", "via",
-                "via-password");
+                "also", "hello", "via-password");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
                 + (cred.isEmpty() ? "" : urlEncode(cred) + "@")
@@ -10081,9 +10276,9 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 310.29以后服务端须配 v0.2.0.0 及以后客户端，"
-                                + "旧客户端用 301.01 档（服务器跑 s.sh 菜单 12 切换）。"
-                                + "310各版互通升级非必须。"
+                        ? "\n\n⚠️ 本版核心 313.05 须同步升级服务端到 "
+                                + "313.05 (服务器跑 s.sh 一键更新), "
+                                + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
         new AlertDialog.Builder(this, dialogTheme())
@@ -11256,13 +11451,22 @@ i.putExtra("integrated", tsu);
             String name = n.optString("remark", "节点" + (i + 1));
             JSONObject params = n.optJSONObject("params");
             if (!"tsubasa".equals(nodeType(n))) {
+                boolean cleared = false;
                 if (params != null && (params.has("via")
-                        || params.has("via-password"))) {
+                        || params.has("via-password")
+                        || params.has("also"))) {
                     params.remove("via");
                     params.remove("via-password");
+                    params.remove("also");
                     n.put("params", params);
-                    if (changed != null) changed[0]++;
+                    cleared = true;
                 }
+                // also 只对 tsubasa 节点落盘。
+                if (!n.optString("also", "").isEmpty()) {
+                    n.put("also", "");
+                    cleared = true;
+                }
+                if (cleared && changed != null) changed[0]++;
                 continue;
             }
             String advToml = n.optString("advToml", "");
@@ -11275,22 +11479,48 @@ i.putExtra("integrated", tsu);
                             + "TOML 不合法: " + e.getMessage());
                 }
             }
+            // 存量清理: also 保留 (官版), 传输迁移 udp,
+            // adv 死键删, look=tls 保留联动校验。
+            {
+                boolean cleaned = false;
+                validateAlso(nodeAlso(n), effectiveTransport(n), viaOn(n));
+                String oldTransport = n.optString("transport", "udp")
+                        .trim().toLowerCase(Locale.ROOT);
+                if ("tcp".equals(oldTransport)
+                        || "auto".equals(oldTransport)) {
+                    n.put("transport", "udp");
+                    cleaned = true;
+                    LogBus.add("节点 (" + name + ") 传输 " + oldTransport
+                            + " 已迁移 udp (TCP 通道已删)");
+                }
+                JSONObject adv0 = n.optJSONObject("adv");
+                if (adv0 != null) {
+                    java.util.List<String> dead = new ArrayList<>();
+                    Iterator<String> ak = adv0.keys();
+                    while (ak.hasNext()) {
+                        String k = ak.next();
+                        if (isDeadAdvKey(k)) dead.add(k);
+                    }
+                    for (String k : dead) adv0.remove(k);
+                    if (!dead.isEmpty()) cleaned = true;
+                    n.put("adv", adv0);
+                }
+                if (!advToml.trim().isEmpty()) {
+                    String t0 = normalizeAdvToml(advToml, false);
+                    if (!t0.equals(advToml.trim())) cleaned = true;
+                    n.put("advToml", t0);
+                    advToml = t0;
+                }
+                if (cleaned && changed != null) changed[0]++;
+            }
+            validateViaTransport(n); // 备份恢复也拦 look 联动/via 组合
             if (!viaOn(n)) continue;
             if (viaConflict(n))
                 throw new Exception("节点 (" + name + ") 中转链"
                         + "密码不一致 (via 与 TOML via-password "
                         + "不是同一个), 请先在节点里改好");
-            String look = nodeLook(n).trim()
-                    .toLowerCase(Locale.ROOT);
-            if ("tls".equals(look))
-                throw new Exception("节点 (" + name + ") via 中转"
-                        + "不能配 TLS 伪装 (TLS 须 TCP, 链只能 "
-                        + "UDP), 请先改伪装/传输");
+            // via+look=tls 联动校验拦 (tls 只配 faketcp)。
             boolean fixed = false;
-            if (!"udp".equals(effectiveTransport(n))) fixed = true;
-            if (!"udp".equals(n.optString("transport", "udp")
-                    .trim().toLowerCase(Locale.ROOT))) fixed = true;
-            n.put("transport", "udp");
             if (params == null) params = new JSONObject();
             if (!effectiveVia(n).equals(
                     params.optString("via", ""))) fixed = true;
@@ -11304,10 +11534,10 @@ i.putExtra("integrated", tsu);
                 if (!stripped.equals(t)) fixed = true;
                 t = stripped;
                 String tv = advTomlTopValue(t, "transport");
-                if (!tv.isEmpty() && !"udp".equals(
-                        ViaGuard.normalizeTransport(tv))) {
+                if (!tv.isEmpty() && !tv.trim().toLowerCase(Locale.ROOT)
+                        .equals(ViaGuard.normalizeTransport(tv))) {
                     t = ViaGuard.rewriteTopKey(t, "transport",
-                            "udp");
+                            ViaGuard.normalizeTransport(tv));
                     fixed = true;
                 }
                 n.put("advToml", t.trim());
@@ -11684,7 +11914,7 @@ i.putExtra("integrated", tsu);
     // nodes 结构: 须为 JSONArray, 每节点为对象; server 必填非空
     // 字符串, type 若有须为已知类型 (旧节点无 type 按 tsubasa),
     // password/remark 若有须字符串, params 若有须对象且值标量,
-    // fec/obfs/cc/streams/streamsUdp 若有须布尔, transport 若有须 auto/udp/tcp,
+    // fec/obfs/cc/streams/streamsUdp/rejectQuic 若有须布尔, transport 若有须 auto/udp/tcp,
     // delayMs/delayAt 若有须数字。返回节点数。
     private static int validateBackupNodes(String sv) throws Exception {
         JSONArray arr;
@@ -11745,7 +11975,7 @@ i.putExtra("integrated", tsu);
                     }
                 }
             }
-            for (String fk : new String[]{"fec", "obfs", "cc", "streams", "streamsUdp"}) {
+            for (String fk : new String[]{"fec", "obfs", "cc", "streams", "streamsUdp", "rejectQuic"}) {
                 if (n.has(fk) && !(n.opt(fk) instanceof Boolean)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 " + fk + " 不是布尔");
@@ -11753,8 +11983,8 @@ i.putExtra("integrated", tsu);
             }
             if (n.has("transport")) {
                 Object tr = n.opt("transport");
-                // 大小写/faketcp 旧值放行 (生效时归一: fake 转
-                // tcp/auto, via 节点恢复时强制 udp), 不整份拒。
+                // 大小写/旧传输值放行 (恢复时迁移 udp),
+                // 不整份拒。
                 if (!(tr instanceof String)
                         || !ViaGuard.isKnownTransport((String) tr)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)

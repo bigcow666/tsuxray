@@ -14,6 +14,7 @@ import java.io.OutputStreamWriter;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -44,9 +45,9 @@ public final class LogBus {
     // 落盘批量: 普通行攒满 FLUSH_LINES 行或 FLUSH_EVERY_MS 毫秒才
     // writer.flush(), 不再每行同步刷盘; 异常/错误行立即 flush。
     // 内存与界面 emit 不受影响, 日志界面仍逐行实时; 进程被杀最多
-    // 丢最后一批 (<=1 秒) 普通日志, 异常行不丢。
+    // 丢最后一批 (<=5 秒) 普通日志, 异常行不丢。
     private static final int FLUSH_LINES = 32;
-    private static final long FLUSH_EVERY_MS = 1000;
+    private static final long FLUSH_EVERY_MS = 5000;
     private static int pendingFlush = 0;
     private static boolean flushScheduled = false;
     private static final Handler FLUSH_HANDLER =
@@ -58,7 +59,7 @@ public final class LogBus {
         }
     };
 
-    private static final List<String> LINES = new ArrayList<>();
+    private static final ArrayDeque<String> LINES = new ArrayDeque<>();
     private static Listener listener;
 
     private static boolean initialized = false;
@@ -100,7 +101,7 @@ public final class LogBus {
                 if (hadHistory && LINES.isEmpty()) {
                     for (String line : readTail(logFile)) {
                         LINES.add(line);
-                        while (LINES.size() > MAX_LINES) LINES.remove(0);
+                        while (LINES.size() > MAX_LINES) LINES.removeFirst();
                     }
                 }
                 fileBytes = logFile.exists() ? logFile.length() : 0;
@@ -231,6 +232,8 @@ public final class LogBus {
     // 优先限流, 3=Xray 逐连接噪声只聚合计数。
     private static int classify(String line) {
         if (line == null) return 0;
+        // 高频关路噪声先判, 不先扫十余个 contains。
+        if (line.contains("closed while quiet")) return 3;
         if (line.contains("[conn] 建立")) return 1;
         if (line.contains("[conn] 断开") || line.contains("[conn] 拨号失败")
                 || line.contains("[conn] 拒绝")) return 2;
@@ -317,7 +320,7 @@ public final class LogBus {
     private static void appendLocked(List<String> emit, String stamped,
                                      boolean urgent) {
         LINES.add(stamped);
-        while (LINES.size() > MAX_LINES) LINES.remove(0);
+        while (LINES.size() > MAX_LINES) LINES.removeFirst();
         emit.add(stamped);
         if (writer != null) {
             try {
@@ -341,7 +344,7 @@ public final class LogBus {
         int held = heldNormal + heldPriority + heldNoise;
         if (held == 0 || now - lastSummary < SUMMARY_EVERY_MS) return;
         appendLocked(emit, stamp("连接日志限流聚合: 省略普通连接 " + heldNormal
-                + " 条, 异常连接 " + heldPriority + " 条, Xray 逐连接噪声 "
+                + " 条, 异常连接 " + heldPriority + " 条, 逐连接/关路噪声 "
                 + heldNoise + " 条"
                 + (v6Conns > 0 ? ", 期间 IPv6 连接 " + v6Conns + " 条" : "")));
         heldNormal = 0;
@@ -366,9 +369,9 @@ public final class LogBus {
                 int myHi = Integer.parseInt(m.group(4));
                 if (peerHi < myLo) {
                     return "服务端旧版 (空口 v" + peerHi + "), 本 App 空口 v"
-                            + myLo + ": 须升级服务端 (s.sh 菜单 12 切 310.34"
-                            + " 或一键更新)。310.29以后服务端须配 v0.2.0.0"
-                            + " 及以后客户端, 旧客户端用 301.01 档";
+                            + myLo + ": 旧服务端可连但速度/新功能需两端"
+                            + "同升, 请把服务端同步升级到 313.05"
+                            + " (s.sh 一键更新)";
                 }
                 if (peerLo > myHi) {
                     return "服务端新版 (空口 v" + peerLo + "), 本 App 空口 v"
@@ -376,8 +379,9 @@ public final class LogBus {
                 }
             }
         } catch (Exception ignored) {}
-        return "服务端与 App 空口版本不符, 两端须同代 (310.29以后服务端"
-                + " 须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档)";
+        return "服务端与 App 空口版本不符 (本 App 核心 313.05,"
+                + " 旧服务端可连但速度/新功能需两端同升,"
+                + " 请把服务端同步升级到 313.05)";
     }
 
     public static void add(String line) {
@@ -398,7 +402,7 @@ public final class LogBus {
                 versionMismatch = true;
                 versionMismatchHint = mismatchHint(line);
                 versionMismatchShort = versionMismatchHint.startsWith("服务端旧版")
-                        ? "版本不符·须升服务端"
+                        ? "版本不符·建议升服务端"
                         : versionMismatchHint.startsWith("服务端新版")
                         ? "版本不符·须升 App" : "版本不符";
             } else if (line.contains("tunnel up")
@@ -414,7 +418,7 @@ public final class LogBus {
             boolean v6 = isV6ConnLine(line);
             if (v6 && (line.contains("[conn] 建立")
                     || line.contains(" accepted "))) v6Conns++;
-            line = markV6(line);
+            if (v6 && !line.contains("[IPv6]")) line = line + " [IPv6]";
             boolean allow;
             if (kind == 3) {
                 heldNoise++;

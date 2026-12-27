@@ -52,7 +52,7 @@ public class CoreService extends Service {
     private static final int NOTIF_ID = 1;
 
     public static volatile boolean running = false;
-    // 隧道实际传输 (只反映当前活动栈): ""/"udp"/"tcp"/"tcp-fallback"。
+    // 隧道实际传输 (核心回报): ""/udp/faketcp 等。
     public static volatile String tunnelTransport = "";
     // 切换状态供 MainActivity 收尾提示, 不靠固定延时猜。
     public static volatile boolean switchInProgress = false;
@@ -126,7 +126,7 @@ public class CoreService extends Service {
         volatile boolean gojniFallbackTried;
         volatile boolean gojniForceBuiltin;
         volatile String transport = "";
-        volatile String configuredTransport = "auto";
+        volatile String configuredTransport = "udp";
         // 重启上限稳定清零的计时一律醒时 (SystemClock.uptimeMillis,
         // 不含深睡; elapsedRealtime 含休眠不能用), 墙钟跳变/长休眠
         // 不再冒充稳定运行。coreStartUptime = 本次拉起时刻 (启动
@@ -172,6 +172,7 @@ public class CoreService extends Service {
     private void setTunState(String state) {
         tunState = state;
         tunStartedMirror = "started".equals(state);
+        wakeMonitors();
     }
     private volatile long tunStartUptime = 0; // 醒时, 见 Stack 计时注释
     private volatile boolean tunIntentionalKill = false;
@@ -210,6 +211,18 @@ public class CoreService extends Service {
     private long tunLastRebuildAt = 0;
     private BroadcastReceiver tunReceiver;
     private volatile boolean monitorRunning = false;
+    // 降频等待可唤醒: 状态翻转 (starting/started/挂起/恢复/期望
+    // 运行变化) 立即叫醒 monitor/mem-watchdog 重算档位, 降频
+    // 只省空闲唤醒, 不拖恢复/判活时延。
+    private final Object monitorWake = new Object();
+    private void wakeMonitors() {
+        synchronized (monitorWake) { monitorWake.notifyAll(); }
+    }
+    private void monitorWait(long ms) {
+        synchronized (monitorWake) {
+            try { monitorWake.wait(ms); } catch (Exception ignored) {}
+        }
+    }
 
     private static final long[] RESTART_BACKOFF_MS = {2000, 5000, 10000, 30000, 60000};
 
@@ -318,6 +331,7 @@ public class CoreService extends Service {
         }
         noNetworkSuspended = true;
         running = true;
+        wakeMonitors();
     }
 
     // 主进程网络恢复回调: 以前恢复全靠退避计时撞运气 (最长
@@ -388,6 +402,7 @@ public class CoreService extends Service {
         noNetworkSuspended = false;
         zombieDeferredNoNetwork = false;
         lastSuspendRetryAt = System.currentTimeMillis();
+        wakeMonitors();
         Stack a = active;
         if (a == null || stopRequested || switchInProgress
                 || !desiredRunning()) return;
@@ -503,7 +518,6 @@ public class CoreService extends Service {
                 onTunLogLine(line);
             }
         } else if ("transport-udp".equals(kind)
-                || "transport-tcp".equals(kind)
                 || "smart-dns-failed".equals(kind)
                 || "stream-zombie-restart".equals(kind)) {
             // 结构化状态事件直达: 复用日志解析同一判定入口
@@ -562,9 +576,8 @@ public class CoreService extends Service {
         }
     }
 
-    // 集成核心日志里的 transport 行与 yamabiko 子进程同一口径解析,
-    // 主页隧道 UDP/TCP 显示不变。切换顺序启动期间日志属于待切入的
-    // next 栈, 其余属于活动栈。
+    // 传输标签按核心回报: "tunnel up" 是会话真建立, 安卓只
+    // 走 UDP, 建立后才报 UDP, 不靠配置值装。
     private void onTunLogLine(String line) {
         Stack target = (switchInProgress && next != null && next.integrated)
                 ? next : active;
@@ -577,16 +590,13 @@ public class CoreService extends Service {
             onStreamZombieRestart();
             return;
         }
-        if (line.contains("transport=auto -> UDP established")) {
+        if (line.contains("tunnel up")) {
             if (target.coreStableSinceUptime == 0) {
-                target.coreStableSinceUptime = SystemClock.uptimeMillis();
+                target.coreStableSinceUptime =
+                        SystemClock.uptimeMillis();
             }
             target.transport = "udp";
             if (target == active) tunnelTransport = "udp";
-        } else if (line.contains(
-                "transport=auto -> UDP timed out, using TCP")) {
-            target.transport = "tcp-fallback";
-            if (target == active) tunnelTransport = "tcp-fallback";
         }
     }
 
@@ -621,7 +631,11 @@ public class CoreService extends Service {
         memWatchdogRunning = true;
         Thread t = new Thread(() -> {
             while (memWatchdogRunning) {
-                try { Thread.sleep(60_000); } catch (Exception e) { return; }
+                // 后台降耗: 未连接/非期望运行时 5 分钟一醒 (check
+                // 本就直接返回), 连接中仍 60 秒查 PSS 不打折。
+                boolean activeMem = running && desiredRunning()
+                        && active != null && active.integrated;
+                monitorWait(MonitorPolicy.memSleepMs(activeMem));
                 try { checkMemoryOnce(); } catch (Exception ignored) {}
             }
         }, "mem-watchdog");
@@ -745,11 +759,8 @@ public class CoreService extends Service {
             target.coreStableSinceUptime = SystemClock.uptimeMillis();
         }
         target.readyLatch.countDown();
-        if (target.transport.isEmpty()
-                && ("udp".equals(target.configuredTransport)
-                || "tcp".equals(target.configuredTransport))) {
-            target.transport = target.configuredTransport;
-        }
+        // 不拿配置值冒充实测传输: 标签等核心 tunnel up /
+        // transport 回报 (onTunLogLine) 再定。
         if (target == active) {
             tunnelTransport = target.transport;
             updateNotification(target);
@@ -888,7 +899,14 @@ public class CoreService extends Service {
         monitorRunning = true;
         Thread t = new Thread(() -> {
             while (monitorRunning) {
-                try { Thread.sleep(monitorMs()); } catch (Exception ignored) {}
+                // 后台降耗: 无会话/未期望运行/未就绪且非挂起非
+                // 启动中时 30 秒一醒 (原默认 5 秒), 判活/挂起
+                // 恢复/启动超时路径仍按 monitorMs() 不打折。
+                Stack pre = active;
+                monitorWait(MonitorPolicy.tunSleepMs(noNetworkSuspended,
+                        pre != null, desiredRunning(), stopRequested,
+                        switchInProgress, pre != null && pre.ready,
+                        "starting".equals(tunState), monitorMs()));
                 Stack a = active;
                 // 无网挂起的兜底恢复: 回调漏报时轮询发现已验证
                 // 网络立即重建; 长时间只有未验证网络时每 5 分钟
@@ -1162,6 +1180,7 @@ public class CoreService extends Service {
         getSharedPreferences("cfg", MODE_PRIVATE).edit()
                 .putBoolean("runtimeDesired", desired)
                 .apply();
+        wakeMonitors();
     }
 
     private boolean desiredRunning() {
@@ -1227,7 +1246,7 @@ public class CoreService extends Service {
             if (wakeLock == null) {
                 PowerManager pm = getSystemService(PowerManager.class);
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                        "tsuxray-aggressive:core");
+                        "cc.bgb.tsuxray:core");
                 wakeLock.setReferenceCounted(false);
             }
             if (manualReset) wakeLockWindowLastAt = 0;
@@ -1727,32 +1746,20 @@ public class CoreService extends Service {
                     String line;
                     while ((line = br.readLine()) != null) {
                         LogBus.add(line);
-                        if (line.contains("transport=auto -> UDP established")) {
+                        if (line.contains("tunnel up")) {
                             if (s.coreStableSinceUptime == 0) {
                                 s.coreStableSinceUptime =
                                         SystemClock.uptimeMillis();
                             }
                             s.transport = "udp";
-                            if (s == active) tunnelTransport = "udp";
+                            if (s == active)
+                                tunnelTransport = "udp";
                             LogBus.add("隧道已建立 (gen=" + s.gen + "): "
-                                    + line.trim());
-                        } else if (line.contains(
-                                "transport=auto -> UDP timed out, using TCP")) {
-                            s.transport = "tcp-fallback";
-                            if (s == active) tunnelTransport = "tcp-fallback";
-                            LogBus.add("隧道 TCP 回退 (gen=" + s.gen + "): "
                                     + line.trim());
                         }
                         if (line.contains("listening") && !s.listening) {
                             s.listening = true;
-                            if (s.transport.isEmpty()
-                                    && ("udp".equals(s.configuredTransport)
-                                    || "tcp".equals(s.configuredTransport))) {
-                                s.transport = s.configuredTransport;
-                                if (s == active) {
-                                    tunnelTransport = s.transport;
-                                }
-                            }
+                            // 传输标签等 tunnel up 实测, 不用配置装。
                             if (!s.intentionalStop) {
                                 int xrayPort = startXray(s);
                                 if (s.intentionalStop) {
@@ -2039,7 +2046,7 @@ public class CoreService extends Service {
             if (v != null && !v.trim().isEmpty())
                 return ViaGuard.normalizeTransport(v);
         } catch (Exception ignored) {}
-        return "auto";
+        return "udp";
     }
 
     // ---------- Xray ----------
@@ -2827,7 +2834,7 @@ public class CoreService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(new NotificationChannel(
-                    CHANNEL, "TsuXray 激进", NotificationManager.IMPORTANCE_LOW));
+                    CHANNEL, "TsuXray", NotificationManager.IMPORTANCE_LOW));
         }
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
