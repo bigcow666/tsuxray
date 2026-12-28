@@ -67,7 +67,8 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=313.33
-SCRIPT_VERSION=9.7.36
+SCRIPT_VERSION=9.7.37
+LATEST_PROFILE=313.33
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -80,12 +81,12 @@ die() { echo "错误: $*" >&2; }
 onoff() { [ "$1" = "1" ] && echo "开" || echo "关"; }
 # obfs 有效值: look 开时 obfs 不共用, 有效恒关
 obfs_eff() { [ -n "$LOOK" ] && echo "关(look伪装占用,不共用)" || onoff "$OBFS"; }
-# look 站点提醒 (官方 313.05): google/youtube/facebook 有些网络会拦、卡三分钟;
+# look 站点提醒 (官方 313): google/youtube/facebook 有些网络会拦、卡三分钟;
 # 只提醒不拦截, 填了照常保存生效 (li 定版只提醒)。
 warn_look_site() { # warn_look_site [host:port]
     local h="${1:-$LOOKSITE}"; h="${h%:*}"; h=$(printf '%s' "$h" | tr 'A-Z' 'a-z'); h="${h%.}"; h="${h#www.}"
     case "$h" in google.com|youtube.com|facebook.com)
-        echo "提醒: look 站点 $1 官方 313.05 说有些网络会拦这个名字、隧道卡三分钟, 建议换隧道外能直开的站点; 只提醒不拦截, 已照常保存";; esac
+        echo "提醒: look 站点 $1 官方 313 说有些网络会拦这个名字、隧道卡三分钟, 建议换隧道外能直开的站点; 只提醒不拦截, 已照常保存";; esac
 }
 # hop 显示: off/空=关, 其余为间隔 (默认开 10m, 显式关记 off, 空是旧配置按默认开)
 hop_disp() { case "$HOP" in ''|off) echo "关";; *) echo "$HOP";; esac; }
@@ -2957,7 +2958,7 @@ menu() {
         if relay_only; then
             echo " 2. 一键更新中转程序 ($(middle_profile_eff); 本机是中转机, 只更新中转并重写单元, 不装服务端)"
         else
-            echo " 2. 一键更新到最新版 (313.05; 服务端+中转一起更新, 只装中转时只更新中转)"
+            echo " 2. 一键更新到最新版 ($LATEST_PROFILE; 服务端+中转一起更新, 只装中转时只更新中转)"
         fi
         echo " 3. 查看状态与导入链接"
         echo " 4. 功能设置 (多端口/max-rate/look/端口跳跃时间 等)"
@@ -2969,7 +2970,7 @@ menu() {
         echo " 9. 日志 (服务端/中转可选)"
         echo " 10. 卸载"
         if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
-        echo " 12. 切换内核 313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
+        echo " 12. 切换内核 $LATEST_PROFILE/313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
         echo " 13. 中转设置 (中转机/链入口/链密码/中转版本, 当前 $(relay_disp), 中转程序 $(middle_profile_eff))"
         echo " 0. 退出"
         ask "选择" "0"
