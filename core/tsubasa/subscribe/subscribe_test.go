@@ -86,10 +86,8 @@ func TestParseURIRejects(t *testing.T) {
 		"tsubasa://p@h:1?also=192.0.2.1&transport=faketcp",          // ways for UDP
 		"tsubasa://p@h:1?also=192.0.2.1&via=q",                      // a chain has its own
 		"tsubasa://p@h:1?look=http&sni=a.example",                   // a look that is not one
-		"tsubasa://p@h:1?look=quic",                                 // the look without the name to ask for
 		"tsubasa://p@h:1?look=quic&sni=a.example&obfs=tls",          // the look and the obfuscation both
 		"tsubasa://p@h:1?look=tls&sni=a.example",                    // the TLS look is for fake-TCP
-		"tsubasa://p@h:1?look=tls&transport=faketcp",                // and needs its name too
 		"tsubasa://p@h:1?look=quic&sni=a.example&transport=faketcp", // under TCP headers the look is tls
 		"://////", // garbage
 	} {
@@ -204,6 +202,10 @@ func TestParseURIWithTheLook(t *testing.T) {
 	// obfs=none beside the look is no obfuscation, and so no contradiction.
 	if _, err := ParseURI("tsubasa://pw@198.51.100.4:443?look=quic&sni=www.example.org&obfs=none"); err != nil {
 		t.Fatalf("look=quic with obfs=none: %v", err)
+	}
+	// Without a name the client chooses one, and the link says no more than it did.
+	if n, err := ParseURI("tsubasa://pw@198.51.100.4:443?look=quic"); err != nil || n.Look != "quic" || n.SNI != "" || strings.Contains(n.URI(), "sni") {
+		t.Fatalf("look=quic without a name: %+v, %v", n, err)
 	}
 	// A link without a look has none, and says nothing of one.
 	plain, err := ParseURI("tsubasa://pw@198.51.100.4:443#Plain")

@@ -2,9 +2,11 @@
 
 安卓 arm64 客户端：**tsubasa 集成 TUN 核心 + Xray 普通节点**。
 
-当前版本 **0.2.0.4**，内置隧道核心为 tsubasa / yamabiko **313.05**（服务端需自行同步升级到 313.05，旧服务端可连但速度/新功能需两端同升），只用内置核心，随 App 更新，不再下载或读取外部隧道核心。
+当前版本 **0.2.0.5**，内置隧道核心为 tsubasa / yamabiko **313.33**（服务端需自行同步升级到 313.33，旧服务端可连但速度/新功能需两端同升），只用内置核心，随 App 更新，不再下载或读取外部隧道核心。
 
-> **注意：服务端请同步升级到 313.05**（s.sh 一键更新）；旧服务端可连但速度/新功能需两端同升。
+> **注意：服务端请同步升级到 313.33**（s.sh 一键更新）；旧服务端可连但速度/新功能需两端同升。
+
+0.2.0.5：核心升官方 313.33（伪装站自动选站：look 域名可留空、核心自动挑站，被拦自动换名换端口，服务端须 Linux+313.33；边下边传互不拖累；改设置热生效；安全加固）；App 适配：自动选站链接导入/导出按官方格式（`look=quic` 无 `sni`=自动，节点列表标「自动选站/指定域名」）；首包与图片加载修复（合成器聚合、抑制期包隧道兜底、拒绝回退时延、日志批量、control socket 本地绑定加固、会话串扰修复）。s.sh 现行 9.7.38（一键更新到 313.33 并把伪装站设为 auto），本次未改脚本。
 
 0.2.0.4：App 兼容修复（桌面/死参数不再写进安卓生成配置、保存时点名提醒，`dns`/`names.probe`/`apps.smart-dns` 安卓真生效保留）；坏参数保存时拦截；分享链接导出带回自定义隧道地址；hello 开关新建/导入节点 look=quic 时默认开。核心未动，s.sh 本次未改（现行 9.7.35）。
 
@@ -95,23 +97,27 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh | bash
 
 ## 构建
 
-隧道核心源码在 `core/`（`core/tsubasa` + `core/yamabiko`，301.01 含安卓 TUN 接口与本地扩展，许可证见各自 LICENSE/NOTICE）。仓库不放大二进制：核心里的图片等二进制资源未收入，`core/yamabiko/internal/countries/networks.gz` 以 base64 文本 `networks.gz.b64` 存放，构建核心前先解码还原：
+隧道核心源码在 `core/`（`core/tsubasa` + `core/yamabiko`，313.33 含安卓 TUN 接口与本地扩展，许可证见各自 LICENSE/NOTICE）。仓库不放大二进制：`core/yamabiko/internal/countries/networks.gz` 以 base64 文本 `networks.gz.b64` 存放，构建脚本会自动解码还原。
 
-```bash
-base64 -d core/yamabiko/internal/countries/networks.gz.b64 > core/yamabiko/internal/countries/networks.gz
-```
+隧道核心只用内置：`scripts/build-apk.sh` 在 `cores/mobile.aar` 缺失时自动用 gomobile 从 `core/` 源码编出集成核心，不从网上下载隧道核心。Xray 核心、hev-socks5-tunnel 与 geodata 构建时下载。
 
-隧道核心只用内置：用 gomobile 从 `core/` 编出集成核心 `mobile.aar` 后再构建 App，不从网上下载隧道核心。Xray 核心、hev-socks5-tunnel 与 geodata 构建时下载。
-
-需要 JDK 17+、Android SDK build-tools 34、platform android-34：
+工具链（已验证组合）：Go 1.27.5（`core/yamabiko/go.mod` 要求）、gomobile/gobind（`golang.org/x/mobile`）、Android NDK r27c、JDK 17+（验证用 JDK 21）、Android SDK build-tools 34、platform android-34。
 
 ```bash
 export ANDROID_HOME=/path/to/android-sdk
-export MOBILE_AAR=/path/to/mobile.aar
+export ANDROID_NDK_HOME=/path/to/android-ndk-r27c
+# gomobile 须在 PATH: go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init
 bash scripts/build-apk.sh
 ```
 
-产物 `tsuxray.apk`（arm64-v8a，minSdk 26）。签名默认生成 debug keystore，可用 `KEYSTORE` / `KEYSTORE_PASS` 环境变量指定自己的。
+脚本内部编核心的等价命令：
+
+```bash
+base64 -d core/yamabiko/internal/countries/networks.gz.b64 > core/yamabiko/internal/countries/networks.gz
+(cd core/yamabiko && gomobile bind -target=android/arm64 -androidapi 26 -o ../../cores/mobile.aar ./mobile)
+```
+
+产物 `tsuxray.apk`（arm64-v8a，minSdk 26）。签名默认生成 debug keystore，可用 `KEYSTORE` / `KEYSTORE_PASS` 环境变量指定自己的。已有现成 `mobile.aar` 时可用 `MOBILE_AAR=/path/to/mobile.aar` 跳过编核心。
 
 ## 说明
 

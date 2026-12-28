@@ -16,7 +16,7 @@ import java.util.Map;
 public final class Diagnostics {
     /** 内部版本号: 10秒监控按钮与监控日志统一带它, 便于区分
      *  同为 0.2.0.2 的本地包。改内部号时只改这一处。 */
-    public static final String INTERNAL_BUILD = "3850";
+    public static final String INTERNAL_BUILD = "3856";
 
     private Diagnostics() {}
 

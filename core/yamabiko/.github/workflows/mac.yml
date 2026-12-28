@@ -30,11 +30,9 @@ jobs:
     # framework, and the trial application (mobile/trial) built around it.
     # Nothing is signed here, so no Apple account is needed: the artifact is
     # an unsigned application, for the owner of a developer identity to sign.
-    #
-    # Until it has passed once it does not fail the build. Take
-    # continue-on-error out when it has.
     runs-on: macos-latest
-    continue-on-error: true
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -42,16 +40,10 @@ jobs:
           go-version-file: go.mod
       - name: the framework
         run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
-          go get golang.org/x/mobile/bind@latest
-          "$(go env GOPATH)/bin/gomobile" init
-          "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+          pkg=github.com/AFK-in-RL/tsubasa/internal/version # or in yamabiko's own tree
+          go list "$pkg" > /dev/null 2>&1 || pkg=github.com/AFK-in-RL/tsubasa/version
+          sh mobile/bind.sh ${VERSION:+-ldflags "-X $pkg.Version=$VERSION"}
           du -sh Yamabiko.xcframework
-          # go get has moved this checkout's go.mod to the versions x/mobile
-          # asks for, and go.sum has no sums for them: what is built after
-          # this step is built from the two files as committed.
-          git checkout -- go.mod go.sum
       - uses: actions/upload-artifact@v4
         with:
           name: Yamabiko.xcframework
@@ -148,6 +140,8 @@ jobs:
           xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          # Where it was set it ends with a zero; the build's flags, which are in there too, do not.
+          LC_ALL=C tr '\0' '\n' < build/Build/Products/Release-iphoneos/YamabikoVPN.app/YamabikoVPN | grep -qa "$VERSION\$"
           sh pack.sh build/Build/Products/Release-iphoneos/YamabikoVPN.app yamabiko-vpn-unsigned.ipa
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

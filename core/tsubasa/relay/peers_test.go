@@ -307,7 +307,7 @@ func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
 			s.keys.gate.mu.Lock()
 			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
 			s.keys.gate.mu.Unlock()
-			d := cli.dialServer(0, nil)
+			d := cli.dialServer(cli.cfg(), 0, nil)
 			if d.err != nil {
 				t.Fatalf("every key's trial held back: the client's next session, from another port, was not made: %v", d.err)
 			}

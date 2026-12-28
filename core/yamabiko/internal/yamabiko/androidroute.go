@@ -463,6 +463,29 @@ type androidRouter struct {
 	refuseHeldV6     int
 	refuseHeldBlock  int
 	refuseHeldOrphan int
+	refuseHeldAAAA   int
+	refuseHeldBucket int // bucket-denied drops, aggregated like refusals
+	// refusedFlows: flow tuples a refusal was actually sent for,
+	// with expiry. A repeat packet of the same flow inside the
+	// TTL is dropped without spending another bucket token
+	// (3855: refusal per-flow, not per-packet, so one churning
+	// QUIC flow cannot starve the bucket for new flows). Only
+	// a sent refusal is remembered: a bucket-denied flow keeps
+	// its chance on the next packet once tokens refill.
+	refusedFlows map[flowKey]time.Time
+	// sweepRunning / steerSweepRunning bound the background
+	// sweeps to one goroutine each (3856: periodic sweeps no
+	// longer run on the first packet after an idle spell).
+	sweepRunning      atomic.Bool
+	steerSweepRunning atomic.Bool
+	// dnsInFlight: steered UDP DNS questions awaiting an answer,
+	// for the 400ms single retransmit and duplicate coalescing
+	// (3856). Guarded by mu; dnsByAnswer indexes the same
+	// entries by the answer's sockets. dnsRetryAfter is a field
+	// so tests can shorten it; zero means the default.
+	dnsInFlight   map[dnsDupKey]*dnsFlight
+	dnsByAnswer   map[dnsKey]dnsDupKey
+	dnsRetryAfter time.Duration
 
 	nDirect, nTunnel, nDrop, nLearned atomic.Uint64
 	// Single-flow fast path: the download's ACK stream is one tuple
@@ -475,6 +498,11 @@ type androidRouter struct {
 	fastAt                               time.Time
 	fastValid                            bool
 	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
+	// nRefuseBucketDropped: refusals the rate-limit bucket denied
+	// (silent drop, no ICMP sent), counted apart from refusals
+	// actually sent so the log/count never claim a refusal the
+	// application never saw.
+	nRefuseBucketDropped atomic.Uint64
 }
 
 // learnedEntry is an address a manual name rule's DNS answer named,
@@ -506,6 +534,9 @@ func newAndroidRouter(mode androidMode, ipv6 string, ranges *ipRanges, manual *m
 		dnsTunnel: nat.NewDNSSteer(dnsTunnelResolver),
 		flows:     make(map[flowKey]*flowState), learned: make(map[netip.Addr]learnedEntry),
 		pending: make(map[dnsKey]pendingEntry), names: make(map[netip.Addr]nameEntry),
+		refusedFlows: make(map[flowKey]time.Time),
+		dnsInFlight:  make(map[dnsDupKey]*dnsFlight),
+		dnsByAnswer:  make(map[dnsKey]dnsDupKey),
 	}
 }
 
@@ -549,10 +580,7 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 	if orphan, rst := r.tcpOrphan(pkt); orphan {
 		r.nDrop.Add(1)
 		if !rst {
-			r.logRefusal("ORPHAN", dst)
-			if reply := reset4(pkt); reply != nil && r.writeBack != nil {
-				_ = r.writeBack(reply)
-			}
+			r.sendRefusal("ORPHAN", dst, reset4(pkt), false)
 		}
 		return false
 	}
@@ -614,9 +642,7 @@ func (r *androidRouter) tcpOrphan(pkt []byte) (orphan, rst bool) {
 	if len(r.flows) < maxFlows {
 		r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now}
 	}
-	if now.Sub(r.sweep) >= flowSweep {
-		r.sweepLocked(now)
-	}
+	r.maybeSweepLocked(now, false) // never a SYN here (see above)
 	return true, flags&tcpRST != 0
 }
 
@@ -645,13 +671,16 @@ func (r *androidRouter) recordTCPFlow(pkt []byte) {
 // so the application fails at once instead of waiting out a timeout.
 func (r *androidRouter) refuseBlocked(pkt []byte, dst netip.Addr) {
 	r.nDrop.Add(1)
-	r.logRefusal("BLOCK", dst)
-	if reply := reset4(pkt); reply != nil && r.writeBack != nil {
-		_ = r.writeBack(reply)
+	if reply := reset4(pkt); reply != nil {
+		r.sendRefusal("BLOCK", dst, reply, false)
 		return
 	}
-	if reply := r.refuse4(pkt); reply != nil && r.writeBack != nil {
-		_ = r.writeBack(reply)
+	if r.recentlyRefused(pkt) {
+		return
+	}
+	reply, dropped := r.refuse4(pkt)
+	if r.sendRefusal("BLOCK", dst, reply, dropped) {
+		r.rememberRefused(pkt)
 	}
 }
 
@@ -742,11 +771,8 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 		if verdict == names.Block {
 			// A blocked name does not exist: NODATA at once, so the
 			// application stops instead of resolving and retrying.
-			if reply := dnsNoDataReply(pkt, payload); reply != nil && r.writeBack != nil {
-				_ = r.writeBack(reply)
-			}
 			r.nDrop.Add(1)
-			r.logRefusal("BLOCK", dst)
+			r.sendRefusal("BLOCK", dst, dnsNoDataReply(pkt, payload), false)
 			return true, false
 		}
 		if parsed && qtype == 28 && r.ipv6 == routeIPv6Block && r.mode != androidDirect {
@@ -757,16 +783,25 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			// "tunnel" lets the question through.) TCP DNS cannot be
 			// answered this way; its AAAA
 			// answers meet the refusal, a reset, which is prompt.
-			if reply := dnsNoDataReply(pkt, payload); reply != nil && r.writeBack != nil {
-				_ = r.writeBack(reply)
-			}
+			// Counted/logged like every other refusal (3855
+			// P4): sendRefusal only claims it if written.
 			r.nDrop.Add(1)
+			r.sendRefusal("AAAA", dst, dnsNoDataReply(pkt, payload), false)
 			return true, false
 		}
 		r.sweepSteers()
+		if r.dnsDuplicate(pkt) {
+			// The same question is already in flight and will
+			// be retransmitted once at 400ms if unanswered
+			// (3856): forwarding the duplicate too only
+			// doubles the ask. The answer still reaches the
+			// asker, whose socket the entry remembers.
+			return true, false
+		}
 		switch verdict {
 		case names.Direct:
 			r.dnsDirect.Query(pkt) // rewrites to the domestic resolver
+			r.trackDNS(pkt, dst, false)
 			r.sniffQuery(pkt, verdict)
 			r.nDNSDirect.Add(1)
 			r.nDirect.Add(1)
@@ -774,6 +809,7 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			return true, false
 		case names.Proxy:
 			r.dnsTunnel.Query(pkt)
+			r.trackDNS(pkt, dst, true)
 			r.sniffQuery(pkt, verdict)
 			r.nDNSTunnel.Add(1)
 			return true, true
@@ -789,6 +825,7 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			// or foreign answer never drags the flow direct by name
 			// alone. Manual rules above win over this.
 			r.dnsDirect.Query(pkt)
+			r.trackDNS(pkt, dst, false)
 			r.sniffSmart(pkt, true)
 			r.nDNSDirect.Add(1)
 			r.nDirect.Add(1)
@@ -796,6 +833,7 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			return true, false
 		}
 		r.dnsTunnel.Query(pkt)
+		r.trackDNS(pkt, dst, true)
 		if r.mode == androidSplit && parsed && len(r.smart) > 0 {
 			// Smart probe: an unknown name is resolved through the
 			// tunnel (never in the clear) and its answer classified
@@ -916,15 +954,201 @@ func (r *androidRouter) sweepSteers() {
 		r.steerSweep = now
 	}
 	r.mu.Unlock()
-	if due {
+	if due && r.steerSweepRunning.CompareAndSwap(false, true) {
+		// Off the DNS packet (3856), one goroutine at most.
 		// Thirty minutes, matching the TCP flow table: a TCP DNS
 		// connection idle longer than the cleanup loses its steer
 		// mapping, and its next answer arrives from the rewritten
 		// resolver instead of the one the application addressed —
 		// a connected socket drops it and the lookup hangs. The
 		// mappings are a few dozen bytes each and size-bounded.
-		r.dnsDirect.Cleanup(30 * time.Minute)
-		r.dnsTunnel.Cleanup(30 * time.Minute)
+		go func() {
+			defer r.steerSweepRunning.Store(false)
+			r.dnsDirect.Cleanup(30 * time.Minute)
+			r.dnsTunnel.Cleanup(30 * time.Minute)
+		}()
+	}
+}
+
+// ---- DNS retransmit + duplicate coalescing (3856) ----
+//
+// A steered UDP question whose packet (or answer) is lost used
+// to wait for the application's own retransmit, seconds later:
+// the tunnel ask waits 10s for one answer, the direct ask rides
+// a datagram flow. Now a tracked question is retransmitted
+// once, 400ms after it was sent, if no answer has been seen,
+// and an identical question arriving while one is in flight is
+// coalesced (dropped) instead of forwarded twice -- the
+// in-flight ask, plus its retransmit, is what answers it.
+// Tracking is bounded (maxDNSInFlight, 2s), only for questions
+// with a working retransmit path (direct inject, or the stream
+// ask); a packet-tunnel question is not tracked and its
+// duplicates forward as before. No answer is cached or
+// synthesized: this only re-asks.
+
+const (
+	dnsRetryDefault = 400 * time.Millisecond
+	dnsFlightTTL    = 2 * time.Second
+	maxDNSInFlight  = 1024
+)
+
+// dnsDupKey identifies a question as the application sent it:
+// sockets as addressed, transaction, name and type, so a reused
+// ID/port for a different name is never coalesced into this one.
+type dnsDupKey struct {
+	id    uint16
+	src   netip.AddrPort
+	dst   netip.AddrPort
+	name  string
+	qtype uint16
+}
+
+type dnsFlight struct {
+	pkt      []byte // the question as steered (resolver rewritten)
+	tunnel   bool
+	answer   dnsKey // the answer's sockets, reversed
+	sentAt   time.Time
+	retried  bool
+	answered bool
+}
+
+func (r *androidRouter) dnsRetryDelay() time.Duration {
+	if r.dnsRetryAfter > 0 {
+		return r.dnsRetryAfter
+	}
+	return dnsRetryDefault
+}
+
+// dnsDuplicate says whether pkt repeats a question already in
+// flight (tracked, unanswered, inside its TTL).
+func (r *androidRouter) dnsDuplicate(pkt []byte) bool {
+	src, dst, payload, ok := udpPayload(pkt)
+	if !ok {
+		return false
+	}
+	id, name, qtype, ok := parseDNSQuery(payload)
+	if !ok {
+		return false
+	}
+	key := dnsDupKey{id, src, dst, name, qtype}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, seen := r.dnsInFlight[key]
+	if !seen {
+		return false
+	}
+	if f.answered || now.Sub(f.sentAt) >= dnsFlightTTL {
+		r.forgetDNSLocked(key, f)
+		return false
+	}
+	return true
+}
+
+// trackDNS remembers a steered question for one retransmit.
+// Called after the steer rewrite, so pkt already names the
+// resolver that will answer; origDst is the resolver the
+// application addressed, which its duplicates will name.
+func (r *androidRouter) trackDNS(pkt []byte, origDst netip.Addr, tunnel bool) {
+	src, dst, payload, ok := udpPayload(pkt)
+	if !ok || dst.Port() != 53 {
+		return
+	}
+	id, name, qtype, ok := parseDNSQuery(payload)
+	if !ok {
+		return
+	}
+	if tunnel {
+		// Only where the retransmit would really be carried:
+		// the stream ask. A packet-tunnel question has no
+		// injection path from a timer, so it is not tracked
+		// (and never coalesced) rather than dropped on a
+		// retransmit that cannot happen.
+		if r.streams == nil {
+			return
+		}
+		if _, ok := r.streams.askOpener(flowKey{src: src, dst: dst, udp: true}, pkt); !ok {
+			return
+		}
+	} else if r.direct == nil {
+		return
+	}
+	key := dnsDupKey{id, src, netip.AddrPortFrom(origDst, 53), name, qtype}
+	f := &dnsFlight{
+		pkt: append([]byte(nil), pkt...), tunnel: tunnel,
+		answer: dnsKey{id, src, dst}, sentAt: r.now(),
+	}
+	r.mu.Lock()
+	if r.dnsInFlight == nil {
+		r.dnsInFlight = make(map[dnsDupKey]*dnsFlight)
+		r.dnsByAnswer = make(map[dnsKey]dnsDupKey)
+	}
+	if _, seen := r.dnsInFlight[key]; seen || len(r.dnsInFlight) >= maxDNSInFlight {
+		r.mu.Unlock()
+		return
+	}
+	r.dnsInFlight[key] = f
+	r.dnsByAnswer[f.answer] = key
+	r.mu.Unlock()
+	time.AfterFunc(r.dnsRetryDelay(), func() { r.dnsRetry(key, f) })
+	time.AfterFunc(dnsFlightTTL, func() {
+		r.mu.Lock()
+		if r.dnsInFlight[key] == f {
+			r.forgetDNSLocked(key, f)
+		}
+		r.mu.Unlock()
+	})
+}
+
+func (r *androidRouter) forgetDNSLocked(key dnsDupKey, f *dnsFlight) {
+	delete(r.dnsInFlight, key)
+	if r.dnsByAnswer[f.answer] == key {
+		delete(r.dnsByAnswer, f.answer)
+	}
+}
+
+// dnsRetry re-asks a tracked question once, if still unanswered.
+func (r *androidRouter) dnsRetry(key dnsDupKey, f *dnsFlight) {
+	r.mu.Lock()
+	if r.dnsInFlight[key] != f || f.answered || f.retried {
+		r.mu.Unlock()
+		return
+	}
+	f.retried = true
+	pkt := append([]byte(nil), f.pkt...)
+	tunnel := f.tunnel
+	r.mu.Unlock()
+	if tunnel {
+		r.nDNSTunnel.Add(1)
+		r.streams.RouteOutbound(pkt)
+	} else if r.direct != nil {
+		r.nDNSDirect.Add(1)
+		r.direct.Inject(pkt)
+	}
+}
+
+// dnsAnswered closes the flight an answer belongs to, whatever
+// the answer says (an error answer is still an answer: no
+// retransmit). Called on the way back, before the steer
+// restores the addressed resolver as the source.
+func (r *androidRouter) dnsAnswered(pkt []byte) {
+	src, dst, payload, ok := udpPayload(pkt)
+	if !ok || src.Port() != 53 || len(payload) < 12 {
+		return
+	}
+	if binary.BigEndian.Uint16(payload[2:])&0x8000 == 0 {
+		return // not a response
+	}
+	id := binary.BigEndian.Uint16(payload)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key, seen := r.dnsByAnswer[dnsKey{id, dst, src}]
+	if !seen {
+		return
+	}
+	if f := r.dnsInFlight[key]; f != nil {
+		f.answered = true
+		r.forgetDNSLocked(key, f)
 	}
 }
 
@@ -940,20 +1164,110 @@ func (r *androidRouter) refuseQUIC(pkt []byte, dst netip.Addr) bool {
 		return false
 	}
 	r.nDrop.Add(1)
-	r.nQUICRefused.Add(1)
-	r.logRefusal("QUIC", dst)
-	if reply := r.refuse4(pkt); reply != nil && r.writeBack != nil {
-		_ = r.writeBack(reply)
+	if r.recentlyRefused(pkt) {
+		return true // already refused this flow; no token spent
+	}
+	reply, dropped := r.refuse4(pkt)
+	if r.sendRefusal("QUIC", dst, reply, dropped) {
+		r.rememberRefused(pkt)
 	}
 	return true
 }
 
-// refuse4 is refuse6 for IPv4 QUIC: a rate-limited ICMP port-unreachable.
-func (r *androidRouter) refuse4(pkt []byte) []byte {
-	if !r.takeRefusalToken() {
-		return nil
+// refusedFlowTTL is how long a sent refusal covers its flow.
+// 3856: 300ms, not 3855's 2s -- long enough to absorb a churn
+// burst's repeats without spending bucket tokens, short enough
+// that a flow whose refusal was lost is refused again promptly
+// instead of silently dropped for two seconds.
+const refusedFlowTTL = 300 * time.Millisecond
+
+// refusalKey is the flow tuple a refusal is remembered by.
+func refusalKey(pkt []byte) (flowKey, bool) {
+	if k, _, ok := tcpFlow(pkt); ok {
+		return k, true
 	}
-	return nat.Unreachable4(pkt)
+	return udpFlow(pkt)
+}
+
+func (r *androidRouter) recentlyRefused(pkt []byte) bool {
+	k, ok := refusalKey(pkt)
+	if !ok {
+		return false
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	until, seen := r.refusedFlows[k]
+	if seen && now.Before(until) {
+		return true
+	}
+	if seen {
+		delete(r.refusedFlows, k)
+	}
+	return false
+}
+
+func (r *androidRouter) rememberRefused(pkt []byte) {
+	k, ok := refusalKey(pkt)
+	if !ok {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refusedFlows == nil {
+		r.refusedFlows = make(map[flowKey]time.Time)
+	}
+	if len(r.refusedFlows) >= 4096 {
+		for kk, until := range r.refusedFlows {
+			if !now.Before(until) {
+				delete(r.refusedFlows, kk)
+			}
+		}
+		if len(r.refusedFlows) >= 4096 {
+			return // full of live entries; this flow just re-refuses
+		}
+	}
+	r.refusedFlows[k] = now.Add(refusedFlowTTL)
+}
+
+// sendRefusal writes a refusal reply and only then counts/logs it:
+// a refusal the bucket denied (bucketDropped) or that could not be
+// built/written is a silent drop, and claiming it in the count/log
+// made bucket-starved QUIC look refused when the application saw
+// nothing and waited out its own timeout. Bucket drops count apart.
+func (r *androidRouter) sendRefusal(kind string, dst netip.Addr, reply []byte, bucketDropped bool) bool {
+	if bucketDropped {
+		r.nRefuseBucketDropped.Add(1)
+		r.logRefusal("BUCKET", dst) // aggregated, not silent (3855 P4)
+		return false
+	}
+	if reply == nil || r.writeBack == nil {
+		return false
+	}
+	if err := r.writeBack(reply); err != nil {
+		return false
+	}
+	if kind == "QUIC" {
+		r.nQUICRefused.Add(1)
+	}
+	r.logRefusal(kind, dst)
+	return true
+}
+
+// refuse4 is refuse6 for IPv4 QUIC: a rate-limited ICMP port-unreachable.
+// bucketDropped says the rate limit, not the packet, refused it.
+func (r *androidRouter) refuse4(pkt []byte) (reply []byte, bucketDropped bool) {
+	// Build before taking a token (3855 P4): a packet no reply
+	// can be built for must not spend the bucket.
+	reply = nat.Unreachable4(pkt)
+	if reply == nil {
+		return nil, false
+	}
+	if !r.takeRefusalToken() {
+		return nil, true
+	}
+	return reply, false
 }
 
 // The refusals' shared rate limit: a burst of 64, then 64 a second.
@@ -998,9 +1312,11 @@ func (r *androidRouter) route6(pkt []byte) bool {
 			return r.injectDirect6(pkt, dst)
 		case names.Block:
 			r.nDrop.Add(1)
-			r.logRefusal("BLOCK", dst)
-			if reply := r.refuse6(pkt); reply != nil && r.writeBack != nil {
-				_ = r.writeBack(reply)
+			if !r.recentlyRefused(pkt) {
+				reply, dropped := r.refuse6(pkt)
+				if r.sendRefusal("BLOCK", dst, reply, dropped) {
+					r.rememberRefused(pkt)
+				}
 			}
 			return false
 		case names.Proxy:
@@ -1034,11 +1350,17 @@ func (r *androidRouter) route6(pkt []byte) bool {
 		return r.toTunnel(pkt)
 	}
 	r.nDrop.Add(1)
-	if len(pkt) >= 40 {
-		r.logRefusal("IPv6", netip.AddrFrom16([16]byte(pkt[24:40])))
+	if r.recentlyRefused(pkt) {
+		return false
 	}
-	if reply := r.refuse6(pkt); reply != nil && r.writeBack != nil {
-		_ = r.writeBack(reply)
+	reply, dropped := r.refuse6(pkt)
+	if len(pkt) >= 40 {
+		if r.sendRefusal("IPv6", netip.AddrFrom16([16]byte(pkt[24:40])), reply, dropped) {
+			r.rememberRefused(pkt)
+		}
+	} else if dropped {
+		r.nRefuseBucketDropped.Add(1)
+		r.logRefusal("BUCKET", netip.Addr{})
 	}
 	return false
 }
@@ -1056,10 +1378,11 @@ func (r *androidRouter) tunnel6(pkt []byte, dst netip.Addr) bool {
 	}
 	if dport, _, ok := udpDstPort(pkt); ok && dport == 443 && r.rejectQUIC && !isPrivate6(dst) {
 		r.nDrop.Add(1)
-		r.nQUICRefused.Add(1)
-		r.logRefusal("QUIC", dst)
-		if reply := r.refuse6(pkt); reply != nil && r.writeBack != nil {
-			_ = r.writeBack(reply)
+		if !r.recentlyRefused(pkt) {
+			reply, dropped := r.refuse6(pkt)
+			if r.sendRefusal("QUIC", dst, reply, dropped) {
+				r.rememberRefused(pkt)
+			}
 		}
 		return false
 	}
@@ -1105,10 +1428,7 @@ func (r *androidRouter) orphan6(pkt []byte, dst netip.Addr, verdict names.Verdic
 	r.mu.Unlock()
 	r.nDrop.Add(1)
 	if flags&tcpRST == 0 {
-		r.logRefusal("ORPHAN", dst)
-		if reply := nat.Reset6(pkt); reply != nil && r.writeBack != nil {
-			_ = r.writeBack(reply)
-		}
+		r.sendRefusal("ORPHAN", dst, nat.Reset6(pkt), false)
 	}
 	return true
 }
@@ -1140,14 +1460,18 @@ func isPrivate6(dst netip.Addr) bool {
 
 // refuse6 is relay's v6Sink, kept here because that sink only wraps a TUN
 // device: a reset for TCP, a rate-limited ICMPv6 "no route" for the rest.
-func (r *androidRouter) refuse6(pkt []byte) []byte {
+func (r *androidRouter) refuse6(pkt []byte) (reply []byte, bucketDropped bool) {
 	if rst := nat.Reset6(pkt); rst != nil {
-		return rst
+		return rst, false // a reset is not bucket-limited
+	}
+	reply = nat.Unreachable6(pkt) // build before token (3855 P4)
+	if reply == nil {
+		return nil, false
 	}
 	if !r.takeRefusalToken() {
-		return nil
+		return nil, true
 	}
-	return nat.Unreachable6(pkt)
+	return reply, false
 }
 
 // placedVerdict says where this packet's connection goes, placing it
@@ -1182,9 +1506,7 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 			if flags&(tcpFIN|tcpRST) != 0 {
 				f.closing = true
 			}
-			if now.Sub(r.sweep) >= flowSweep {
-				r.sweepLocked(now)
-			}
+			r.maybeSweepLocked(now, ok && !k.udp && flags&tcpSYN != 0)
 			if ok && !k.udp && f.verdict == names.Proxy {
 				r.fastKey, r.fastAt, r.fastValid = k, now, true
 			}
@@ -1201,9 +1523,7 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 			r.flows[k] = f
 		}
 	}
-	if now.Sub(r.sweep) >= flowSweep {
-		r.sweepLocked(now)
-	}
+	r.maybeSweepLocked(now, ok && !k.udp && flags&tcpSYN != 0)
 	return verdict
 }
 
@@ -1249,6 +1569,34 @@ func (r *androidRouter) verdictLocked(dst netip.Addr, now time.Time) names.Verdi
 		}
 		return names.Proxy
 	}
+}
+
+// maybeSweepLocked starts the periodic sweep in the background
+// when it is due (3856), as streamRouter's: the first packet
+// after an idle spell no longer pays a full scan of the flow,
+// learned, pending and names tables, and at most one sweep
+// goroutine runs. Idleness is judged at the captured now, so a
+// delayed sweep only keeps entries a little longer. The
+// capacity-driven sweeps (a full pending/learned table making
+// room) stay synchronous in their callers. Called with r.mu
+// held; the goroutine re-takes it. A SYN never triggers it
+// (3856 Part A): even claiming/spawning is first-packet work,
+// so the sweep defers to the next non-SYN packet, which any
+// live connection sends at once.
+func (r *androidRouter) maybeSweepLocked(now time.Time, syn bool) {
+	if syn || now.Sub(r.sweep) < flowSweep {
+		return
+	}
+	r.sweep = now
+	if !r.sweepRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer r.sweepRunning.Store(false)
+		r.mu.Lock()
+		r.sweepLocked(now)
+		r.mu.Unlock()
+	}()
 }
 
 func (r *androidRouter) sweepLocked(now time.Time) {
@@ -1312,6 +1660,7 @@ func (r *androidRouter) rewriteInbound(pkt []byte) {
 			return
 		}
 	}
+	r.dnsAnswered(pkt)
 	r.learnNames(pkt)
 	r.sniffResponse(pkt)
 	r.dnsDirect.Reply(pkt)
@@ -1397,6 +1746,10 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 			r.refuseHeldBlock++
 		case "ORPHAN":
 			r.refuseHeldOrphan++
+		case "AAAA":
+			r.refuseHeldAAAA++
+		case "BUCKET":
+			r.refuseHeldBucket++
 		default:
 			r.refuseHeldV6++
 		}
@@ -1404,17 +1757,23 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 		return
 	}
 	heldQUIC, heldV6, heldBlock, heldOrphan := r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan
+	heldAAAA, heldBucket := r.refuseHeldAAAA, r.refuseHeldBucket
 	r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan = 0, 0, 0, 0
+	r.refuseHeldAAAA, r.refuseHeldBucket = 0, 0
 	r.refuseLogAt = now
 	r.mu.Unlock()
-	if heldQUIC+heldV6+heldBlock+heldOrphan > 0 {
-		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
-			heldQUIC, heldV6, heldBlock, heldOrphan)
+	if heldQUIC+heldV6+heldBlock+heldOrphan+heldAAAA+heldBucket > 0 {
+		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次, AAAA NODATA %d 次, 限速桶丢弃(未发出拒绝) %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
+			heldQUIC, heldV6, heldBlock, heldOrphan, heldAAAA, heldBucket)
 	}
 	if kind == "ORPHAN" {
 		log.Printf("[conn] 重置旧连接 tcp %s 原因=核心重启后旧连接已失效 (RST 逼应用重连, 不用重启应用)", dst)
 	} else if kind == "BLOCK" {
 		log.Printf("[conn] 拦截 %s 原因=手动分流规则 block", dst)
+	} else if kind == "AAAA" {
+		log.Printf("[conn] AAAA NODATA %s 原因=IPv6拦截, 逼IPv4回退", dst)
+	} else if kind == "BUCKET" {
+		log.Printf("[conn] 拒绝限速桶已空, 本次拒绝未发出 %s (应用等自身超时回退; 同流重复包不占桶)", dst)
 	} else if kind == "QUIC" {
 		log.Printf("[conn] 拒绝 QUIC udp %s:443 原因=隧道方向QUIC拒绝(ICMP port-unreachable) 逼TCP回退", dst)
 	} else {

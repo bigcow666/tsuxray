@@ -56,6 +56,19 @@ var tunIO atomic.Pointer[androidPacketIO]
 
 var tunRouter atomic.Pointer[androidRouter]
 
+// androidConfigPath is where the application keeps the configuration
+// file it handed RunAndroidTun as text, told by SetAndroidConfigPath
+// before the run. Only the control socket is named beside it (see
+// runControlSock); the handler still gets no config path.
+var androidConfigPath atomic.Pointer[string]
+
+// SetAndroidConfigPath tells the core where the application's
+// configuration file lives, so the control socket binds beside it
+// in the sandbox instead of ".sock" in the working directory.
+func SetAndroidConfigPath(path string) {
+	androidConfigPath.Store(&path)
+}
+
 // TunDropped is the Android router's true dropped-packet count.
 func TunDropped() uint64 {
 	if r := tunRouter.Load(); r != nil {
@@ -295,7 +308,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 
 	// Temporary SOCKS for the app's own updates (excluded from the TUN):
 	// opened on demand via the control plane, closed when done.
-	updSocks := newUpdateSocks(client)
+	updSocks := newUpdateSocks(client, ctx)
 	updateSocksHook = updSocks
 	defer func() {
 		updSocks.closeAll()
@@ -342,7 +355,13 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		if n := client.ServerCount(); n >= 0 && n < len(controlExits) {
 			controlExits = controlExits[:n]
 		}
-		stopControl, where, cerr := runControl(addr, client, controlExits, "", nil, directEngine, nil, stop, controlToken)
+		apps := new(appsRouter) // no per-application engine here; the direct engine is what status reports
+		apps.direct.Store(directEngine)
+		sockCfgPath := ""
+		if p := androidConfigPath.Load(); p != nil {
+			sockCfgPath = *p
+		}
+		stopControl, where, cerr := runControlSock(addr, client, controlExits, "", sockCfgPath, apps, nil, stop, controlToken)
 		if cerr != nil {
 			cleanup()
 			return errors.New("control plane: " + cerr.Error())

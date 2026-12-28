@@ -1,6 +1,10 @@
 # yamabiko.example.toml — annotated reference for every setting.
 # Copy, trim to what you need, and run:  yamabiko -config yamabiko.toml
 # (as root, or as Administrator on Windows; as a proxy, socks-listen, it needs neither)
+#
+# What is saved in the panel, or by POST /config, is in effect at once, and what is open stays open.
+# This file edited by hand is read at the next start, and so are, however they are saved: mode,
+# socks-listen, tun, tun-addr, tun-mtu, route.ipv6, conn-window, control, names.enabled, names.remember.
 
 # ── Credentials ──────────────────────────────────────────────────────────────
 # Prefer the TSUBASA_PASSWORD env var over putting it here. Required unless every
@@ -42,14 +46,12 @@ transport    = "udp"        # udp | faketcp | faketcp-auto
                             # fake-TCP is for Linux, and for Windows with WinDivert's two files beside yamabiko.exe
 
 # The QUIC look (UDP transport), in the obfuscation's place: set [obfs] enabled
-# to false with it. A session opens as a browser's HTTP/3 handshake to
-# look-name, a real site that serves HTTP/3 and opens from here without the
-# tunnel (a network that stops the name stops the tunnel), and whoever probes the server
-# finds that site there. Nothing is set at the server (one older than 312.25
-# needs -look quic and -look-site). In a share link: look=quic&sni=www.example.org
+# to false with it. A session opens as a browser's HTTP/3 handshake to a
+# site, and whoever probes the server finds that site there. Nothing is set at
+# the server (one older than 312.25 needs -look quic and -look-site). In a share link: look=quic
 # Under transport = "faketcp" it is look = "tls": a browser's TLS handshake.
 # look      = "quic"
-# look-name = "www.example.org"
+# look-name = "www.example.org" # a site of your own, that serves HTTP/3; left out, one is chosen, and changed where the network cuts it off
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────
 tun-addr = "10.9.0.2/24"    # this client's inner address (distinct per client); with route.ipv6 = "tunnel", its IPv6 one after a comma: "10.9.0.2/24,fd09::2/64"
@@ -105,6 +107,8 @@ paths     = 1               # sockets to the server, each a path of the one sess
                             # streams goes by all that add something (by the best one, with a
                             # server of 310.34 or older), the rest by those that lose least.
                             # Try 4 on a lossy long-haul path.
+# let-in   = true           # what begins at the server's side may come in: the other clients of one that runs
+                            # with -client-to-client. Left out, what comes only answers what went out here
 # report   = "1h"           # a scorecard of the path to each server in the log, this often
 # autotune = "30m"          # try both prefixes of [obfs] on the path, keep the one that loses
                             # less, and again this often
@@ -114,7 +118,9 @@ paths     = 1               # sockets to the server, each a path of the one sess
 control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /names /flows /connections /nodes /subscription /logs
                                 # /mesh /at/NAME/... (another machine's) /v1/update /quit.
                                 # A socket file beside this one: no port, and only this file's owner may use it
-                                # (on Windows, whoever may write in this folder). Or "127.0.0.1:9301", a port.
+                                # (on Windows, whoever may write in this folder). At "127.0.0.1:9301" anybody on
+                                # this machine is told how yamabiko does (/status /names /flows /connections), and
+                                # the rest is had by a socket file all the same, called as this file is.
 # metrics = "127.0.0.1:9302" # Prometheus at /metrics
 
 [fec]                       # forward error correction (set on both ends)
@@ -243,9 +249,10 @@ serve-stale = "1h"                         # answers through the tunnel are kept
 # When the exit takes streams (tsubasa-tun -streams), TCP connections end here
 # and the exit opens its own, the long way carried by the stream layer. false
 # keeps them as packets through the tunnel, as before.
-# udp = true has the exit open the way to a site for UDP too, as for TCP (DNS
-# stays in the tunnel). It is as fast as packets are, and as well protected, with
+# udp = true has the exit open the way to a site for UDP too, as for TCP, and ask
+# for names itself. It is as fast as packets are, and as well protected, with
 # an exit newer than 312.25; with an older one leave it off: HTTP/3 crawls there.
+# It is for an exit that cannot forward UDP: games and calls rarely connect straight so.
 [streams]
 tcp = true
 udp = false

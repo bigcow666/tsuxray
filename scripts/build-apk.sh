@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build TsuXray APK (arm64). Tunnel core is built-in only: the gomobile
-# integrated core (mobile.aar, tsubasa/yamabiko 300.04 + Android TUN)
-# must be supplied locally, it is not downloaded and not stored in git.
+# integrated core (mobile.aar, tsubasa/yamabiko 313.33 + Android TUN)
+# is built from core/ source with gomobile when missing; it is not
+# downloaded and not stored in git.
 # Xray core, hev-socks5-tunnel and geodata are downloaded at build time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,8 +12,21 @@ WORK=$ROOT/build
 CORES=$ROOT/cores
 MOBILE_AAR=${MOBILE_AAR:-$CORES/mobile.aar}
 if [ ! -f "$MOBILE_AAR" ]; then
-  echo "error: missing integrated tunnel core $MOBILE_AAR (set MOBILE_AAR)" >&2
-  exit 1
+  # Build the integrated core from core/ source (313.33).
+  # Toolchain: Go 1.27.5 (go.mod), gomobile/gobind, Android NDK r27c,
+  # JDK 17+. Exact command:
+  #   (cd core/yamabiko && gomobile bind -target=android/arm64 \
+  #      -androidapi 26 -o ../../cores/mobile.aar ./mobile)
+  echo "building mobile.aar from core/ with gomobile..."
+  mkdir -p "$CORES"
+  GZ=core/yamabiko/internal/countries/networks.gz
+  if [ ! -f "$GZ" ] && [ -f "$GZ.b64" ]; then
+    base64 -d "$GZ.b64" > "$GZ"
+  fi
+  command -v gomobile >/dev/null || { echo "error: gomobile not in PATH (go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init)" >&2; exit 1; }
+  : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to Android NDK r27c}"
+  (cd core/yamabiko && gomobile bind -target=android/arm64 -androidapi 26 -o "$MOBILE_AAR" ./mobile)
+  echo "BIND_OK $MOBILE_AAR"
 fi
 rm -rf "$WORK"
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/apk/lib/arm64-v8a" "$WORK/mobile-aar" "$CORES" "$SRC/assets"
@@ -32,11 +46,16 @@ if [ ! -f "$CORES/libxray.so" ]; then
   cp "$CORES/xray/geoip.dat" "$CORES/xray/geosite.dat" "$SRC/assets/"
 fi
 if [ ! -f "$CORES/libhev-socks5-tunnel.so" ]; then
-  echo "downloading hev-socks5-tunnel..."
-  HEV_AAR_URL=${HEV_AAR_URL:-https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-2.21.0.aar}
-  curl -fsSL -o "$CORES/hev.aar" "$HEV_AAR_URL"
-  unzip -o -q "$CORES/hev.aar" -d "$CORES/hev"
-  cp "$CORES/hev/jni/arm64-v8a/libhev-socks5-tunnel.so" "$CORES/"
+  # No prebuilt AAR is published at a stable URL; build hev from
+  # source at a pinned tag with the NDK (verified r27c).
+  echo "building hev-socks5-tunnel from source..."
+  : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to Android NDK r27c}"
+  HEV_TAG=${HEV_TAG:-2.20.0}
+  rm -rf "$CORES/hev-src"; mkdir -p "$CORES/hev-src"
+  git clone --recursive --depth 1 --branch "$HEV_TAG" \
+    https://github.com/heiher/hev-socks5-tunnel "$CORES/hev-src/jni"
+  (cd "$CORES/hev-src" && "$ANDROID_NDK_HOME/ndk-build" APP_ABI=arm64-v8a)
+  cp "$CORES/hev-src/libs/arm64-v8a/libhev-socks5-tunnel.so" "$CORES/"
 fi
 
 unzip -q -o "$MOBILE_AAR" -d "$WORK/mobile-aar"

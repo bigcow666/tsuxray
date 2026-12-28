@@ -190,12 +190,19 @@ const CapAnyCut Caps = 1 << 20
 // CapProbed: the end says in its report on a PROBE which packets have come (frame.Ack.Came).
 const CapProbed Caps = 1 << 21
 
+// CapElsewhere is about a look, where a browser goes to one port of a site's. A server that
+// announces it tells a client that does of ports it has beside those it listens on, for when
+// nothing arrives at the one that the client is at: in its answer to the hello (Session.Spare), and
+// of more later, behind a 0 (frame.FieldPorts). And it stands for the sites that all of a session's
+// flows ask for, not the first one's alone.
+const CapElsewhere Caps = 1 << 22
+
 // Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
 // streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
 // with those, one by one.
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere
 
 // Optional handshake fields.
 const (
@@ -204,6 +211,7 @@ const (
 	fieldCaps     = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
 	fieldPath     = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session. With one byte more, 1, the flow is one come back (PathJoin.Back)
 	fieldHere     = 4 // the answer to one come back: 1, the session is there; 0, it is not
+	fieldSpare    = 6 // Resp of a hybrid handshake only, to who announces CapElsewhere: the ports the server has to spare, 2 bytes each
 	fieldPiece    = 5 // of a value cut in n (1), which (1), and the piece: of the ML-KEM key in an init, of the ciphertext in a response (pieces.go)
 )
 
@@ -418,9 +426,10 @@ type Session struct {
 	id        uint32
 	initiator bool
 
-	version uint8 // the protocol version the handshake settled on
-	caps    Caps  // capabilities both ends announced
-	peer    Caps  // capabilities the peer announced
+	version uint8    // the protocol version the handshake settled on
+	caps    Caps     // capabilities both ends announced
+	peer    Caps     // capabilities the peer announced
+	spare   []uint16 // Spare
 
 	// chain is what Upgrade derives the second phase's keys from, with the secret
 	// it is given. Kept only on a session whose ends both announced CapPQ.
@@ -844,6 +853,8 @@ type Responder struct {
 	// Here, set before use, says whether a session made under the key at a place is there: for
 	// flows that come back (PathJoin.Back). nil: it is.
 	Here func(key int, sid uint32) bool
+	// Spare, likewise, is the ports to tell a new session of (CapElsewhere). nil: none.
+	Spare func() []uint16
 
 	mu   sync.Mutex
 	seen map[[pubSize]byte]taken // by ephC, for handshake replay rejection

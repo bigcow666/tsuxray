@@ -33,6 +33,20 @@ func overdue(l *Link) {
 	l.ctl.mu.Unlock()
 }
 
+// A frame of a kind that this end does not know is nothing to it. What is behind it is taken, and
+// the report asked for with it is given: a later release may send one with either.
+func TestWhatIsBehindAFrameThatIsNotKnown(t *testing.T) {
+	a, b := pair(t)
+	a.AskFEC(3, 0, 0)
+	evs, err := b.Decode(a.sealWith(0, append([]byte{0x3e}, make([]byte, 60)...), frame.FlagWant, true))
+	if err != nil || len(evs) != 2 || len(said(evs, EventFecCfg)) != 1 || len(said(evs, EventAnswer)) != 1 {
+		t.Fatalf("%+v, %v: want what the peer asked for, and to answer it", evs, err)
+	}
+	if evs, err := b.Decode(a.sealWith(0, []byte{0x3e}, 0, false)); err != nil || len(evs) != 0 {
+		t.Fatalf("with nothing behind it: %+v, %v", evs, err)
+	}
+}
+
 // Whoever has a stream connection's packet answers it in a moment, and what the end has to
 // say meanwhile -- a naming, a word of its own -- goes with that answer. If none goes, it goes
 // by itself, soon after. A report that is due goes at once: a rate control waits for it.

@@ -79,7 +79,11 @@ func (l *connLogger) dstLabel(dst string) string {
 // emit writes one line if its class still has allowance this second,
 // else counts it as held. Held counts are flushed as an aggregate line
 // ahead of the next emitted line once connSummaryEvery has passed.
-func (l *connLogger) emit(priority bool, line string) {
+// The line is formatted lazily (3856 Part A): the quota is
+// checked first, so a held line costs no Sprintf, no dstLabel
+// lookup and no error trimming -- in a reconnect storm that
+// formatting was paid for lines nobody ever saw.
+func (l *connLogger) emit(priority bool, format func() string) {
 	if l == nil {
 		return
 	}
@@ -114,7 +118,7 @@ func (l *connLogger) emit(priority bool, line string) {
 		log.Print(summary)
 	}
 	if allow {
-		log.Print(line)
+		log.Print(format())
 	}
 }
 
@@ -164,15 +168,19 @@ func (l *connLogger) established(network, dst string) {
 		l.countShort() // DNS queries are hundreds a minute; aggregate only
 		return
 	}
-	l.emit(false, fmt.Sprintf("[conn] 建立 %s %s %s", l.name, network, l.dstLabel(dst)))
+	l.emit(false, func() string {
+		return fmt.Sprintf("[conn] 建立 %s %s %s", l.name, network, l.dstLabel(dst))
+	})
 }
 
 func (l *connLogger) dialFailed(network, dst string, err error) {
 	if l == nil {
 		return
 	}
-	l.emit(true, fmt.Sprintf("[conn] 拨号失败 %s %s %s 原因=%s err=%s",
-		l.name, network, l.dstLabel(dst), dialReason(err), trimErr(err)))
+	l.emit(true, func() string {
+		return fmt.Sprintf("[conn] 拨号失败 %s %s %s 原因=%s err=%s",
+			l.name, network, l.dstLabel(dst), dialReason(err), trimErr(err))
+	})
 }
 
 // closed reports a finished flow. r carries the splice outcome; reason
@@ -194,13 +202,15 @@ func (l *connLogger) closed(network, dst string, started time.Time, r spliceResu
 		l.countShort()
 		return
 	}
-	line := fmt.Sprintf("[conn] 断开 %s %s %s 时长=%s 上行=%s 下行=%s 原因=%s",
-		l.name, network, l.dstLabel(dst),
-		time.Since(started).Round(time.Second), humanBytes(r.up), humanBytes(r.down), reason)
-	if r.firstErr != nil && abnormal {
-		line += " err=" + trimErr(r.firstErr)
-	}
-	l.emit(abnormal, line)
+	l.emit(abnormal, func() string {
+		line := fmt.Sprintf("[conn] 断开 %s %s %s 时长=%s 上行=%s 下行=%s 原因=%s",
+			l.name, network, l.dstLabel(dst),
+			time.Since(started).Round(time.Second), humanBytes(r.up), humanBytes(r.down), reason)
+		if r.firstErr != nil && abnormal {
+			line += " err=" + trimErr(r.firstErr)
+		}
+		return line
+	})
 }
 
 // classifyClose names who ended a flow from the direction that finished

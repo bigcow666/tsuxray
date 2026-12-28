@@ -57,10 +57,11 @@ type Mesh struct {
 	// where to (find.go).
 	Find *Finder
 
-	cfg   Config // what the sessions it makes are made with
-	keep  func(*mesh.Map) error
-	news  news.News // something is due, or may be
-	flaws eventLog
+	cfg    Config                 // what it is run with
+	speaks atomic.Pointer[Config] // and what of that is of the sessions it makes (sessionConfig)
+	keep   func(*mesh.Map) error
+	news   news.News // something is due, or may be
+	flaws  eventLog
 
 	// The server that runs it, and until when; both before there is a session.
 	server *Server
@@ -131,6 +132,7 @@ const (
 func NewMesh(m *mesh.Map, keep func(*mesh.Map) error, cfg Config) *Mesh {
 	x := &Mesh{m: m, keep: keep, cfg: cfg, near: map[mesh.ID]*neighbour{}, dials: map[mesh.ID]*dialing{}, wires: map[wayTo][]*wayConn{},
 		talks: map[mesh.ID]*talk{}, halves: map[mesh.ID]uint32{}, may: map[mesh.ID]mesh.Cert{}, missed: map[mesh.ID]*missed{}, over: map[mesh.ID]uint32{}, beside: map[talkKey]*talk{}, whole: map[mesh.ID]chan []byte{}}
+	x.GoBy(cfg)
 	x.direct.Store(&map[mesh.ID]*nodeSession{})
 	x.heardOn.Store(&map[talkKey]*talk{})
 	x.inside.Store(&insideNets{})

@@ -13,6 +13,81 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 313.33 — 2026-12-28
+
+The QUIC look goes on where a network cuts its site's name off, a download and an upload are
+out of each other's way, and holes that other VPNs were known for are closed in this one. It is
+of the generation of 310 and works with any 310, 312 or 313 at the other end; for what is new,
+upgrade both.
+
+### When you update
+
+- **`-client-to-client`: a yamabiko that the other clients are to reach needs `let-in = true`** in its
+  config, once it is of this release too. It lets in what answers it now, and nothing that begins.
+- **What a program asks by `-control` at an address and port** is `GET /v1/users`, `GET /v1/flows` and
+  `POST /v1/reload`, as up to 312.25. What 313.05 had there besides is had by `-control unix:PATH`.
+
+### Added
+
+- **The QUIC look chooses its site, and leaves one that a network cuts off** (`-look quic`). Some
+  networks read the name in a connection's first packet, and behind one that they do not let through
+  drop what the client sends to that port for three minutes: all of the tunnel stood still. Now the
+  client goes on at another port of the server, in another name: 0.4 to 1.7 s later behind a rest, 1.3
+  to 2.6 s where a session has just begun. It does not ask for that name again for a day. `-look-name`
+  can be left out: the client then chooses among sixteen sites, by the password and the server's
+  address, and each of its paths asks for one of its own. The other port takes a server as new, on
+  Linux, that may change its host's nftables. With another the cut has to end by itself, and does not
+  come back.
+
+### Faster
+
+- **A download and an upload at once are out of each other's way.** The acknowledgements of the one
+  went on top of the other, which had all of the line, and queued; and the download took that queue
+  for its own and kept stopping to let it out. On a line of 300 and 20 Mbit/s and 30 ms what is asked
+  for beside them is there in 35 ms, not 63, and on one of 100 and 10 Mbit/s and 80 ms in 87, not
+  134. The download goes at 283 Mbit/s on the first, not 275, and where another machine uploads on the
+  same line at 277, not 262. A line with next to no way up has fewer acknowledgements to carry. Either
+  end has its part of this by itself.
+- **Many connections at once take less of the processor.** The stream layer looked at every stream twice
+  a turn, for its window and for whether it is finished, and now looks once. With 64 downloads at once
+  both ends together take some 9 % less. (By PatchouliTC, pull request 60, whose measurement this is.)
+- **So does a connection on which streams come and go.** What ended in the last minute is remembered,
+  and once that was more than a thousand streams each turn went through them all. Now it looks at the
+  oldest. With 40 new ones a second both ends together take a fifth of what they took. (By
+  PatchouliTC, pull request 61, whose measurement this is.)
+
+### Fixed
+
+- **One client of a server cannot have what another sends to it** (`-gateway` on Linux). By going out
+  by the server's own port to where another would come from, it had that one's packets come to it:
+  sealed, but the other had no session
+  ([CVE-2021-3773](https://nvd.nist.gov/vuln/detail/CVE-2021-3773)). No client goes out by a port of
+  the server's now, nor of another program's on its host, and it keeps every other that it takes.
+- **A network's own routes lead nothing around the tunnel** (`-routes`, and yamabiko's adapter). A
+  network whose DHCP gave a route narrower than the tunnel's had what that covers go by it in the clear
+  ([TunnelVision, CVE-2024-3661](https://nvd.nist.gov/vuln/detail/CVE-2024-3661)). Such a route is
+  covered as soon as it comes, and the log says so. (Tried on Linux; the other systems have the same
+  code.)
+- **Somebody on a client's own network cannot speak to its address in the tunnel** (the same, on Linux),
+  and so learn which connections it has there
+  ([CVE-2019-14899](https://nvd.nist.gov/vuln/detail/CVE-2019-14899)).
+- **`-control` at an address and port takes no orders.** In 313.05 any program or user of the server's
+  machine could have it print its password there, read files by it and change its settings. Now it
+  answers what 312.25 did: `GET /v1/users`, `GET /v1/flows` and `POST /v1/reload`. The rest is had by
+  `-control unix:PATH`, a socket file that the system opens to who may write the `-config` file and to
+  nobody else; who stays on 313.05 should use that. (Nobody could from outside, and there is no
+  `-control` unless it is given.)
+- **Strangers have some 8 MB of a server's memory at the most.** Under the look a server carries them
+  to the site: 1024 at once, but for each of up to 16 sites that its clients ask for, and each in
+  64 kB. That was 1.1 GB, which one machine could hold with 5 Mbit/s and no password. There are 1024
+  in all now. And strangers who talk to a site go on with it when no client asks for it any more,
+  where they were cut off.
+- **A server for one client ends when its adapter can no longer be read** (without `-multi` or
+  `-peers`), as one for several does, and systemd starts it again. It went on, heard its client and sent
+  it nothing.
+- **What comes behind a frame of a kind that is not known is read**, as PROTOCOL.md has it. No release
+  sends one to an end that has not said it knows it; a later one may.
+
 ## 313.05 — 2026-12-27
 
 One's own machines become one network, a server is replaced under what its clients have open,

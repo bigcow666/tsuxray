@@ -264,7 +264,7 @@ func makeOwn(dir, name string) error {
 
 // askKeeper has the keeper that was just started start yamabiko, if it has not.
 func askKeeper() error {
-	client := overSocket(filepath.Join(serviceData, keeperSocket))
+	client := overControl("unix:"+keeperSocket, filepath.Join(serviceData, "yamabiko.toml"))
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		resp, err := client.Post("http://localhost/start", "", nil)
 		if err != nil {
@@ -317,6 +317,18 @@ func runKept(uid string) {
 	serviceRun.user = uid
 	serviceRun.auto.Store(startsWithSystem())
 	lives(filepath.Join(serviceData, "yamabiko.toml"), false)
+}
+
+// giveToUser gives a socket to the user the service was installed for.
+func giveToUser(path string) error {
+	uid, err := strconv.Atoi(serviceRun.user)
+	if err == nil {
+		err = os.Chown(path, uid, -1)
+	}
+	if err == nil {
+		err = os.Chmod(path, 0o600)
+	}
+	return err
 }
 
 func startsWithSystem() bool {

@@ -32,21 +32,34 @@ func TestRunAndroidTun(t *testing.T) {
 	const password = "a test password, not used anywhere else"
 	t.Setenv("TSUBASA_PASSWORD", "")
 
-
 	// 312 removed the single-TCP tunnel; this test now needs UDP loopback.
 	// Some sandboxes block UDP entirely: probe and skip honestly there.
 	{
 		echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil { t.Skipf("no UDP loopback: %v", err) }
-		go func() { b := make([]byte, 64); n, a, e := echo.ReadFromUDP(b); if e == nil { _, _ = echo.WriteToUDP(b[:n], a) } }()
+		if err != nil {
+			t.Skipf("no UDP loopback: %v", err)
+		}
+		go func() {
+			b := make([]byte, 64)
+			n, a, e := echo.ReadFromUDP(b)
+			if e == nil {
+				_, _ = echo.WriteToUDP(b[:n], a)
+			}
+		}()
 		c, err := net.DialUDP("udp", nil, echo.LocalAddr().(*net.UDPAddr))
-		if err != nil { echo.Close(); t.Skipf("no UDP loopback: %v", err) }
+		if err != nil {
+			echo.Close()
+			t.Skipf("no UDP loopback: %v", err)
+		}
 		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 		_, _ = c.Write([]byte("ping"))
 		b := make([]byte, 64)
 		_, err = c.Read(b)
-		c.Close(); echo.Close()
-		if err != nil { t.Skipf("UDP loopback blocked in this sandbox: %v", err) }
+		c.Close()
+		echo.Close()
+		if err != nil {
+			t.Skipf("UDP loopback blocked in this sandbox: %v", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

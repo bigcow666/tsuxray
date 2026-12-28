@@ -224,7 +224,7 @@ tun-addr = "10.9.0.2/24"
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestControlFieldsDoesNotOverwriteUnreadableConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +288,7 @@ func TestControlFieldsRejectsUnknownJSONField(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +324,7 @@ server = "198.51.100.4:443"
 tun-addr = "10.9.0.2/24"
 `
 	for name, extra := range map[string]string{
+		"the look without a name, which is chosen then":                "look = \"quic\"\n",
 		"the look with its name":                                       "look = \"quic\"\nlook-name = \"www.example.org\"\n",
 		"the TLS look of the TCP channel, read as UDP's":               "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\ntcp-sni = \"www.example.org\"\ntcp-insecure = \"yes\"\n",
 		"the TLS look under TCP headers":                               "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n",
@@ -337,7 +338,6 @@ tun-addr = "10.9.0.2/24"
 		}
 	}
 	for name, tc := range map[string]struct{ extra, want string }{
-		"the look without a name":         {"look = \"quic\"\n", "look-name"},
 		"the TLS look with UDP first":     {"look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp-auto\"\n", `which is "quic"`},
 		"the QUIC look under TCP headers": {"look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n", `which is "tls"`},
 		"the look and the obfuscation":    {"look = \"quic\"\nlook-name = \"www.example.org\"\n[obfs]\nenabled = true\n", "obfuscation"},

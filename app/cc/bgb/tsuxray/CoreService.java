@@ -260,7 +260,11 @@ public class CoreService extends Service {
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(tunReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(tunReceiver, filter);
+            // API<33 无 RECEIVER_NOT_EXPORTED: 用签名权限挡
+            // 外部 App 伪造 TUN_EVENT 广播 (:tun 同签名自动
+            // 持有, 外部 App 拿不到)。
+            registerReceiver(tunReceiver, filter,
+                    getPackageName() + ".permission.TUN_EVENT", null);
         }
         // 常驻 WakeLock 开关运行中切换立即生效不用重连: 主进程内
         // prefs 变更同步回调到这里 (开关在 MainActivity 同进程写)。
@@ -507,15 +511,28 @@ public class CoreService extends Service {
         String line = intent.getStringExtra("line");
         int pid = intent.getIntExtra("pid", 0);
         long token = intent.getLongExtra("token", 0);
+        // token 守卫覆盖全部 kind (含 log/heartbeat): 旧会话
+        // 迟到或伪造广播不许续心跳/改 pid/喂日志解析
+        // (zombie/smart-dns 判定), 否则旧会话能把新会话
+        // 判活判死都带偏。tunToken=0 (尚无会话) 时一律丢弃
+        // (3855): startTun 先写 tunToken 再拉子进程, 合法事件
+        // 不可能在 token 未写时到达; 原放行让伪造/迟到广播
+        // 在无会话时也能改 pid/心跳/状态。
+        if (tunToken == 0 || token != tunToken) return;
         if (pid > 0) tunPid = pid;
-        // 任何来自子进程的广播都算心跳 (含周期 heartbeat)。
         if (pid > 0) tunLastHeartbeat = System.currentTimeMillis();
         if ("heartbeat".equals(kind)) {
             // 只更新心跳时间, 不打日志。
         } else if ("log".equals(kind)) {
             if (line != null && !line.isEmpty()) {
-                LogBus.add(line);
-                onTunLogLine(line);
+                // 3853: 核心日志一批一广播, 行以 \n 连接;
+                // 逐行拆回 LogBus 并逐行解析, 内容/顺序与
+                // 逐行广播一致 (单行日志拆分无变化)。
+                for (String l : line.split("\n")) {
+                    if (l.isEmpty()) continue;
+                    LogBus.add(l);
+                    onTunLogLine(l);
+                }
             }
         } else if ("transport-udp".equals(kind)
                 || "smart-dns-failed".equals(kind)
@@ -636,6 +653,7 @@ public class CoreService extends Service {
                 boolean activeMem = running && desiredRunning()
                         && active != null && active.integrated;
                 monitorWait(MonitorPolicy.memSleepMs(activeMem));
+                if (!memWatchdogRunning) break; // destroy 后不许再查/重建
                 try { checkMemoryOnce(); } catch (Exception ignored) {}
             }
         }, "mem-watchdog");
@@ -907,6 +925,7 @@ public class CoreService extends Service {
                         pre != null, desiredRunning(), stopRequested,
                         switchInProgress, pre != null && pre.ready,
                         "starting".equals(tunState), monitorMs()));
+                if (!monitorRunning) break; // destroy 后不许再判活/重建
                 Stack a = active;
                 // 无网挂起的兜底恢复: 回调漏报时轮询发现已验证
                 // 网络立即重建; 长时间只有未验证网络时每 5 分钟
@@ -2092,6 +2111,7 @@ public class CoreService extends Service {
     }
 
     private int tryStartXray(Stack s, String[] cmd) {
+        Process started = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
@@ -2099,6 +2119,7 @@ public class CoreService extends Service {
             pb.environment().put("XRAY_LOCATION_ASSET",
                     getFilesDir().getAbsolutePath());
             Process xp = pb.start();
+            started = xp;
             s.xrayProcess = xp;
             s.xrayReady = false;
             Thread xr = new Thread(() -> {
@@ -2132,7 +2153,10 @@ public class CoreService extends Service {
             xr.setDaemon(true);
             xr.start();
             for (int i = 0; i < 50; i++) {
-                if (s.intentionalStop) return -1;
+                if (s.intentionalStop) {
+                    stopXray(s, xp); // 只停自己拉的进程, 不误杀新栈
+                    return -1;
+                }
                 if (!xp.isAlive()) {
                     LogBus.add("Xray 进程提前退出 (gen=" + s.gen + ")");
                     return -1;
@@ -2148,18 +2172,30 @@ public class CoreService extends Service {
                     Thread.sleep(100);
                 }
             }
+            // 启动超时: 进程还活着占着入站端口, 不杀就是孤儿
+            // (下次启动撞端口/旧配置继续服务)。destroy 并确认。
+            LogBus.add("Xray 启动超时, 杀掉未就绪进程 (gen=" + s.gen + ")");
+            stopXray(s, xp);
             return -1;
         } catch (Exception e) {
+            // 拉起后异常 (读线程/等待中断等) 不留孤儿占端口 (3855)。
+            if (started != null) stopXray(s, started);
             LogBus.add("Xray 拉起失败 (gen=" + s.gen + "): " + e);
             return -1;
         }
     }
 
     private void stopXray(Stack s) {
-        s.xrayReady = false;
-        Process xp = s.xrayProcess;
+        stopXray(s, s.xrayProcess);
+    }
+
+    // 只停捕获的进程 (3855): s.xrayProcess 可能已被新一轮
+    // tryStart 换成新进程, 旧路径的 stop 不许误杀它; 清字段
+    // 也只清自己那个。
+    private void stopXray(Stack s, Process xp) {
+        if (s.xrayProcess == xp) s.xrayReady = false;
         if (xp != null) {
-            s.xrayProcess = null;
+            if (s.xrayProcess == xp) s.xrayProcess = null;
             xp.destroy();
             try {
                 if (!xp.waitFor(2, TimeUnit.SECONDS)) {
@@ -2774,6 +2810,9 @@ public class CoreService extends Service {
     @Override
     public void onDestroy() {
         monitorRunning = false;
+        memWatchdogRunning = false;
+        wakeMonitors(); // 两条监视线程立即醒来见停标记自退, 不睡满档位
+
         if (wakeLockPrefsListener != null) {
             try {
                 getSharedPreferences("cfg", MODE_PRIVATE)

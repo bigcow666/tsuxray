@@ -82,6 +82,11 @@ func buildUDP(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
 	return pkt, true
 }
 
+// Packet is the UDP packet from src to dst with payload in it.
+func Packet(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
+	return buildUDP(src, dst, payload)
+}
+
 func sum16(b []byte, s uint32) uint32 {
 	i := 0
 	for ; i+1 < len(b); i += 2 {

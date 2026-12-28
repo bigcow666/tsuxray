@@ -143,8 +143,9 @@ func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 // SetupGateway enables IP forwarding and NATs tunSubnet, the network of the tunnel
 // at dev, out the WAN interface, and has the host's firewall forward it (openFor),
 // returning a revert func that removes exactly what it added (rules are comment-
-// tagged) and restores the prior ip_forward value.
-func SetupGateway(tunSubnet string, dev TunDevice) (func(), error) {
+// tagged) and restores the prior ip_forward value. No client goes out by a port of own, the
+// server's, nor of another program's (lendRules).
+func SetupGateway(tunSubnet string, dev TunDevice, own []uint16) (func(), error) {
 	v4, v6, err := splitCIDRs(strings.Split(tunSubnet, ","))
 	if err != nil {
 		return nil, err
@@ -152,12 +153,12 @@ func SetupGateway(tunSubnet string, dev TunDevice) (func(), error) {
 	if len(v4) > 1 || len(v6) > 1 || len(v4)+len(v6) == 0 {
 		return nil, fmt.Errorf("netcfg: gateway subnet %q: one IPv4 network, one IPv6 network, or one of each", tunSubnet)
 	}
-	return passOn(dev.Name(), v4, v6, func(opened []opening) { sayIfShut(dev, opened) })
+	return passOn(dev.Name(), v4, v6, own, func(opened []opening) { sayIfShut(dev, opened) })
 }
 
 // passOn is SetupGateway for the networks v4 and v6 behind the adapter tun. then is called once
 // the host's firewall has been asked for all of it.
-func passOn(tun string, v4, v6 []string, then func([]opening)) (func(), error) {
+func passOn(tun string, v4, v6 []string, own []uint16, then func([]opening)) (func(), error) {
 	var nets []backNet
 	var opened []opening
 	revert := func() {}
@@ -191,9 +192,13 @@ func passOn(tun string, v4, v6 []string, then func([]opening)) (func(), error) {
 	}
 	var failed error
 	undo := kept(func(again bool) func() {
-		var undos []func()
+		unlend, lent := lend(nets, own, again)
+		undos, shut := []func(){unlend}, own
+		if lent {
+			shut = nil
+		}
 		for _, n := range nets {
-			undo, err := masquerade(n, again)
+			undo, err := masquerade(n, shut, again)
 			switch {
 			case err != nil && again:
 				log.Print(err)
@@ -219,15 +224,24 @@ func passOn(tun string, v4, v6 []string, then func([]opening)) (func(), error) {
 	return func() { undo(); revert() }, nil
 }
 
-// masquerade has what n sends go out under the host's address, until undo: by iptables, or,
-// without that command, by a table of nft's own.
-func masquerade(n backNet, again bool) (undo func(), err error) {
+// masquerade has what n sends go out under the host's address, and by no port of shut, until
+// undo: by iptables, or, without that command, by a table of nft's own.
+func masquerade(n backNet, shut []uint16, again bool) (undo func(), err error) {
+	first, last := systemPorts()
+	first, last = lentPorts(first, last, shut)
 	cmd := map[string]string{"ip": "iptables", "ip6": "ip6tables"}[n.fam]
 	if _, err := exec.LookPath(cmd); err == nil {
-		undo = func() { _, _ = command.Run(cmd, gatewayMasquerade("-D", n.subnet, n.out)...) }
-		undo() // one that a run that was killed has left
-		if out, err := command.Run(cmd, gatewayMasquerade("-A", n.subnet, n.out)...); err != nil {
-			return undo, fmt.Errorf("netcfg: %s: NAT for %s: %v (%s)", cmd, n.subnet, err, strings.TrimSpace(string(out)))
+		rules := gatewayMasquerade(n.subnet, n.out, shut, first, last)
+		undo = func() {
+			for _, r := range rules {
+				_, _ = command.Run(cmd, undoRule(r)...)
+			}
+		}
+		undo() // those that a run that was killed has left
+		for _, r := range rules {
+			if out, err := command.Run(cmd, r...); err != nil {
+				return undo, fmt.Errorf("netcfg: %s: NAT for %s: %v (%s)", cmd, n.subnet, err, strings.TrimSpace(string(out)))
+			}
 		}
 		return undo, nil
 	}
@@ -235,7 +249,7 @@ func masquerade(n backNet, again bool) (undo func(), err error) {
 	if _, err := exec.LookPath("nft"); err != nil {
 		return undo, fmt.Errorf("netcfg: -gateway needs %s or nft for %s, and this host has neither", cmd, n.subnet)
 	}
-	if out, err := loadTable(n.fam+" "+gatewayNftTable(n.subnet), gatewayNftRules(n.fam, n.subnet, n.out), again); err != nil {
+	if out, err := loadTable(n.fam+" "+gatewayNftTable(n.subnet), gatewayNftRules(n.fam, n.subnet, n.out, shut, first, last), again); err != nil {
 		return undo, fmt.Errorf("netcfg: nft: NAT for %s: %v (%s)", n.subnet, err, strings.TrimSpace(string(out)))
 	}
 	return undo, nil

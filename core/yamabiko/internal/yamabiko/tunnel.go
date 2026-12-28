@@ -355,8 +355,9 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	defer func() { stop(); waitDesk() }()
 
 	// TCP for the tunnel as streams, as with an adapter of yamabiko's own.
-	streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
-	streams.http3, streams.toApps = doc.Bool("streams.http3", false), toApps
+	streams := newStreamRouter(nil, false, false)
+	streams.goBy(doc)
+	streams.toApps = toApps
 	streams.own = tunPrefix.Masked()
 	if tun6.IsValid() {
 		streams.own6 = tun6.Masked()
@@ -378,26 +379,22 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	if desk != nil {
 		sys.routers = append(sys.routers, desk)
 	}
-	sys.routers = append(sys.routers, dr, streams)
+	streams.before = append(sys.routers, dr)
+	sys.routers = append(streams.before, streams)
+	if !doc.Bool("let-in", false) {
+		sys.routers = append(sys.routers, new(onlyAnswers))
+	}
 	go sys.pump(ctx)
 
 	mux := newTunMux(sys)
 	muxEnded := make(chan error, 1)
 	go func() { muxEnded <- mux.Run(ctx) }()
 
-	keepalive := doc.Dur("keepalive", 15*time.Second)
-	active := strings.TrimSpace(doc.Str("active", ""))
-	switch {
-	case goesInside(active) || noExit(doc):
-	case haveNode:
-		active = activeNode.Name
-	default:
-		active = exitNames[0]
-	}
+	active := pre.active
 	live := newMovingTunnel(ctx, mux, movingParts{
 		doc: doc, cfg: cfg, nodes: nodes, haveNode: haveNode, active: active,
-		exitNames: exitNames, addrs: addrs, keepalive: keepalive,
-		systemAdapter: true, known: known,
+		exitNames: exitNames, addrs: addrs, keepalive: doc.Dur("keepalive", defaultKeepalive),
+		systemAdapter: true, known: known, via: pre.via,
 	})
 	defer func() { // an exit is told that this client goes, and the system may end the program as soon as this returns
 		stop()
@@ -405,7 +402,9 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	}()
 	cache.from(live.exits)
 	streams.setOpener(live)
-	control := newControl(live, live.names, "", nil, outside, desk, stop)
+	apps := new(appsRouter) // no program is told from another here
+	apps.direct.Store(outside)
+	control := newControl(live, live.names(), "", apps, desk, stop)
 	node.keeper = keeps(control)
 	node.start()
 	defer node.stop()

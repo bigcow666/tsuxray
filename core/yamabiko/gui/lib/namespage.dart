@@ -199,12 +199,14 @@ class NamesView extends StatefulWidget {
 
   /// Called after a save of settings that wait for a restart.
   final VoidCallback? onSaved;
+  final bool readOnly;
   const NamesView(
       {super.key,
       required this.report,
       required this.tryName,
       required this.getFields,
       required this.saveFields,
+      this.readOnly = false,
       this.onSaved});
 
   @override
@@ -219,7 +221,8 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
   final _findFocus = FocusNode();
   String? _tried;
 
-  bool _ofRules = false; // the rules are shown, and not the recent names
+  // The rules are shown, and not the recent names: there are none at rest.
+  late bool _ofRules = widget.readOnly;
   List<NameRule> _rules = [];
   List<NameRule> _found = []; // of them, those the find field finds
   Map<String, dynamic>? _fields;
@@ -231,6 +234,12 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
   void initState() {
     super.initState();
     _loadRules();
+  }
+
+  @override
+  void didUpdateWidget(NamesView old) {
+    super.didUpdateWidget(old);
+    if (old.readOnly && !widget.readOnly && !edited) _loadRules();
   }
 
   @override
@@ -401,7 +410,7 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
     String count(int found, int of) => found == of ? '$of' : '$found / $of';
     return Keys(
       find: _findFocus,
-      save: _dirty && !_saving ? _save : null,
+      save: _dirty && !_saving && !widget.readOnly ? _save : null,
       child: CustomScrollView(slivers: [
         SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -476,13 +485,16 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                             child: Text(tr('Reload'))),
                       TextButton.icon(
                           key: const ValueKey('add-rule'),
-                          onPressed: _fields == null ? null : _add,
+                          onPressed:
+                              _fields == null || widget.readOnly ? null : _add,
                           icon: const Icon(Icons.add, size: 18),
                           label: Text(tr('Add a rule'))),
                       const SizedBox(width: 6),
                       FilledButton(
                           key: const ValueKey('save-rules'),
-                          onPressed: _dirty && !_saving ? _save : null,
+                          onPressed: _dirty && !_saving && !widget.readOnly
+                              ? _save
+                              : null,
                           child: Text(tr('Save rules'))),
                     ]),
                 ]),
@@ -517,7 +529,8 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
           sliver: _ofRules
               ? SliverList.builder(
                   itemCount: _found.length,
-                  itemBuilder: (context, i) => _ruleRow(_found[i], i))
+                  itemBuilder: (context, i) => ReadOnly(
+                      on: widget.readOnly, child: _ruleRow(_found[i], i)))
               : DecoratedSliver(
                   decoration: BoxDecoration(
                       color: context.board,

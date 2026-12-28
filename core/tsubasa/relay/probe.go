@@ -40,6 +40,7 @@ func Probe(ctx context.Context, addr string, cfg Config) (time.Duration, error) 
 		// time is from the first flight to the session, a flight sent again and
 		// its wait included: how long a dial to the node takes, as it is now.
 		cfg.oneKey = !cfg.Hellos.Take(raw.RemoteAddr().String(), cfg.TwoKeys)
+		cfg.to = placeAt(raw.RemoteAddr().(*net.UDPAddr))
 		sess, took, err := handshakeQUIC(raw, cfg)
 		if err == nil && cfg.Hellos != nil {
 			cfg.Hellos.answered(raw.RemoteAddr().String(), sess.PeerAnnounced(crypto.CapTwoKeys))

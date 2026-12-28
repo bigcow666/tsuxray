@@ -3,6 +3,7 @@
 package yamabiko
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
@@ -28,8 +30,8 @@ import (
 // UDP flows go the same way when the exit takes datagrams (relay.OpenUDP): the
 // engine ends each flow here and the exit keeps a socket to its destination;
 // the datagrams between share the stream connection's rate control and have
-// repairs of their own (stream/brief.go). DNS (port 53) stays in the tunnel, where
-// the names desk reads the answers.
+// repairs of their own (stream/brief.go). A question about a name is no flow: the exit
+// asks it, and the answer comes as if it had been a packet's (ask).
 //
 // A connection is placed when its first packet (for TCP, a SYN) is seen and
 // stays where it was placed: one that began in the tunnel -- before this
@@ -44,7 +46,19 @@ type streamRouter struct {
 	// synthesizer to wait for the session, not in the packet
 	// tunnel for its whole life.
 	everStreams atomic.Bool
-	engine      injector
+	// synthSuppressUntil (unix nano): after a dialSynth wait timed
+	// out or OpenStream said ErrNoStreams (the exit takes no
+	// streams, or never came up), new SYNs are not held on the
+	// synthesizer again until this passes: one 6s reset per
+	// connection for a whole session was the failure latch
+	// missing. While suppressed a SYN places in the packet
+	// tunnel at once (3854 placement; 3855's drop-for-
+	// retransmission regressed and 3856 reverts it). The latch
+	// itself and the ErrNoStreams latch stay. available()
+	// seeing streams again clears it and re-arms everStreams
+	// at once.
+	synthSuppressUntil atomic.Int64
+	engine             injector
 	// synth, when set (Android TUN MTU 9000, no via chain),
 	// terminates eligible IPv4 TCP stream flows itself instead
 	// of the netstack engine. Nil everywhere else: desktop,
@@ -54,16 +68,24 @@ type streamRouter struct {
 	udp    bool // UDP goes as datagrams on streams
 	http3  bool // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
 	toApps func([]byte) error
+	// before are those that see what is for the tunnel first, and so the answers to questions.
+	before relay.Routers
 	own    netip.Prefix // the adapter's network: what is for it goes as packets, from this end's own address
 	own6   netip.Prefix // and its IPv6 one, where IPv6 is carried
 	fit    fit          // what a datagram has to fit, where the adapter takes larger (within 0: it does not)
 	// stray says of a source that nothing can be answered to it through the
-	// tunnel: an address of this machine's other interfaces. nil where other
-	// machines' traffic comes in too.
-	stray func(netip.Addr) bool
+	// tunnel: an address of this machine's other interfaces. nil: of none.
+	stray   func(netip.Addr) bool
+	gateway bool // other machines' traffic comes in too, and none is
 
 	mu    sync.Mutex
 	flows map[flowKey]*flowState
+	// wakeCh is closed (and replaced) when an opener is set, so a
+	// dialSynth waiting for the session wakes at once instead of
+	// at its next poll. Guarded by wakeMu, separate from mu:
+	// setOpener must not queue behind route placement.
+	wakeMu sync.Mutex
+	wakeCh chan struct{}
 	// Single-flow synth fast path, as androidRouter's: a known
 	// synthesized tuple skips the map/clock/sweep per ACK, refreshed
 	// through the full path every 10s. Guarded by mu.
@@ -71,7 +93,10 @@ type streamRouter struct {
 	fastAt    time.Time
 	fastValid bool
 	lastSweep time.Time
-	now       func() time.Time
+	// sweepRunning bounds the background sweep to one goroutine
+	// (3856: the periodic sweep no longer runs on a packet).
+	sweepRunning atomic.Bool
+	now          func() time.Time
 }
 
 type openerBox struct{ streamOpener }
@@ -106,11 +131,13 @@ const (
 	flowIdle    = 30 * time.Minute // a connection silent this long is forgotten
 	flowClosing = time.Minute      // and one that has sent FIN or RST, after this
 	// A UDP flow's placement must outlive the engine's relay of it
-	// (netstack udpRelayIdle, five minutes on Android): forgetting
+	// (netstack udpRelayIdle, five minutes in this build): forgetting
 	// the placement first lets the next packet be re-placed —
 	// possibly the other way — while the old relay still exists,
-	// splitting the flow.
+	// splitting the flow. (Upstream's two minutes assumes its engine
+	// lets go in one; the grafted engine holds five.)
 	udpIdle   = 6 * time.Minute
+	askedFor  = 10 * time.Second // an answer to a question about a name is waited for this long
 	flowSweep = 30 * time.Second
 )
 
@@ -118,13 +145,55 @@ func newStreamRouter(engine injector, tcp, udp bool) *streamRouter {
 	return &streamRouter{engine: engine, tcp: tcp, udp: udp, flows: make(map[flowKey]*flowState), now: time.Now}
 }
 
+// goBy has the connections that begin from now on go as d says.
+func (r *streamRouter) goBy(d *conf.Doc) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tcp, r.udp, r.http3 = d.Bool("streams.tcp", true), d.Bool("streams.udp", false), d.Bool("streams.http3", false)
+	r.gateway = d.Bool("gateway.enabled", false)
+	return nil
+}
+
+// takes says whether TCP, and UDP, are to go as streams.
+func (r *streamRouter) takes() (tcp, udp bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tcp, r.udp
+}
+
 // setOpener gives the router the client that opens streams.
-func (r *streamRouter) setOpener(o streamOpener) { r.opener.Store(&openerBox{o}) }
+func (r *streamRouter) setOpener(o streamOpener) {
+	r.opener.Store(&openerBox{o})
+	r.signalWake()
+}
+
+// signalWake wakes every dialSynth waiter to re-check the opener.
+func (r *streamRouter) signalWake() {
+	r.wakeMu.Lock()
+	if r.wakeCh != nil {
+		close(r.wakeCh)
+		r.wakeCh = nil
+	}
+	r.wakeMu.Unlock()
+}
+
+// wakeChan is the channel signalWake closes next; capture it
+// before waiting so a signal in between is not missed (the
+// captured channel is the one that gets closed).
+func (r *streamRouter) wakeChan() <-chan struct{} {
+	r.wakeMu.Lock()
+	defer r.wakeMu.Unlock()
+	if r.wakeCh == nil {
+		r.wakeCh = make(chan struct{})
+	}
+	return r.wakeCh
+}
 
 // enableSynth turns on the aggressive TCP synthesizer for eligible
 // IPv4 TCP stream flows. out writes synthesized packets to the TUN.
-// Tombstones are stretched to the router's closing bound so a late
-// retransmitted FIN/SYN still meets the synthesizer, not gVisor.
+// Tombstones keep the synthesizer's own 5s default: the router's
+// 60s closing placement is a separate bound, and stretching the
+// tombstone to it held tuples (and their buffers) a minute.
 func (r *streamRouter) enableSynth(out func(pkt []byte) error) {
 	r.enableSynthV(out, nil)
 }
@@ -132,8 +201,6 @@ func (r *streamRouter) enableSynth(out func(pkt []byte) error) {
 func (r *streamRouter) enableSynthV(out func(pkt []byte) error, outv func(hdr, payload []byte) error) {
 	s := newTCPSynth(out, r.dialSynth)
 	s.outv = outv
-	s.cfg.timeWait = flowClosing
-	s.cfg.rstTombstone = flowClosing
 	r.synth = s
 }
 
@@ -159,14 +226,54 @@ func (r *streamRouter) dialSynth(addr string) (net.Conn, error) {
 	// available() as before.
 	deadline := time.Now().Add(6 * time.Second)
 	for {
+		// Capture the wake channel before the check: an opener
+		// set between the check and the wait closes this very
+		// channel, so the wait below returns at once.
+		wake := r.wakeChan()
 		if b := r.opener.Load(); b != nil && b.StreamsAvailable() {
-			return b.OpenStream(addr)
+			conn, err := b.OpenStream(addr)
+			if errors.Is(err, relay.ErrNoStreams) {
+				// StreamsAvailable said yes but the open
+				// says the session takes none (3855 P3):
+				// latch like the wait timeout, or every
+				// following SYN repeats this dial+reset.
+				r.latchNoStreams()
+			}
+			return conn, err
 		}
 		if time.Now().After(deadline) {
+			// Failure latch: this exit/session does not take
+			// streams (yet). Clear everStreams and suppress
+			// further holds for 45s so following SYNs place
+			// in the packet tunnel at once instead of each
+			// eating a 6s reset; available() re-arms the
+			// moment streams are seen again. The first
+			// handshake hold itself stays: it is this one
+			// wait, not a per-connection tax.
+			r.latchNoStreams()
 			return nil, errors.New("yamabiko: no streams for tcp")
 		}
-		time.Sleep(20 * time.Millisecond)
+		// Wake at once when an opener is set, and when
+		// available() sees streams flip on (it signalWakes).
+		// StreamsAvailable flipping inside the client with no
+		// new SYN to notice it has no hook reaching this
+		// router, so a 20ms poll stays as that flip's fallback
+		// only (3856: 50ms notice was first-packet waste): the
+		// wake is the primary path, the poll just bounds the
+		// notice to 20ms.
+		select {
+		case <-wake:
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
+}
+
+// latchNoStreams records that this exit/session takes no streams:
+// everStreams clears and synth holds suppress for 45s (see
+// synthSuppressUntil). available() re-arms on seeing streams.
+func (r *streamRouter) latchNoStreams() {
+	r.everStreams.Store(false)
+	r.synthSuppressUntil.Store(time.Now().Add(45 * time.Second).UnixNano())
 }
 
 // synthEligible is the integration gate on top of the synthesizer's
@@ -182,9 +289,11 @@ func (r *streamRouter) synthEligible(pkt []byte, k flowKey) bool {
 }
 
 // placedOpener is an opener with more than one client behind it: openerTo is
-// the one a connection to addr goes by, nil when there is none to carry it.
+// the one a connection to addr goes by, and openerOf the one that pkt does, which is of
+// none; nil when there is none to carry it.
 type placedOpener interface {
 	openerTo(addr netip.Addr) relay.Transport
+	openerOf(pkt []byte) relay.Transport
 }
 
 // wayTo is where a connection to addr goes (bookedDialer).
@@ -201,7 +310,7 @@ func (r *streamRouter) wayTo(addr string) flows.Way {
 // the client that has it carries them.
 func (r *streamRouter) available(udp bool, dst netip.Addr) bool {
 	b := r.opener.Load()
-	if b == nil || (r.own.IsValid() && r.own.Contains(dst)) || (r.own6.IsValid() && r.own6.Contains(dst)) {
+	if b == nil || r.within(dst) {
 		return false
 	}
 	var o any = b.streamOpener
@@ -216,10 +325,68 @@ func (r *streamRouter) available(udp bool, dst netip.Addr) bool {
 	}
 	so, ok := o.(streamOpener)
 	if r.tcp && ok && so.StreamsAvailable() {
+		// Wake dialSynth waiters unconditionally (3855 P1):
+		// everStreams already true does not prove no waiter is
+		// parked (opener replaced, streams flipped off and on
+		// with no available() call between). signalWake is a
+		// no-op when nobody captured the channel.
 		r.everStreams.Store(true)
+		r.synthSuppressUntil.Store(0)
+		r.signalWake()
 		return true
 	}
 	return false
+}
+
+// within says whether dst is in the adapter's own networks.
+func (r *streamRouter) within(dst netip.Addr) bool {
+	return r.own.IsValid() && r.own.Contains(dst) || r.own6.IsValid() && r.own6.Contains(dst)
+}
+
+// ask has the exit that a question about a name goes by ask it itself, and says whether it does.
+// askOpener is ask's guard, shared with the android router's DNS
+// retry (3856): a question is only tracked for retransmission
+// when this path would actually carry the retransmit.
+func (r *streamRouter) askOpener(k flowKey, pkt []byte) (datagramOpener, bool) {
+	b := r.opener.Load()
+	if _, udp := r.takes(); !udp || b == nil || r.within(k.dst.Addr()) {
+		return nil, false
+	}
+	var o any = b.streamOpener
+	if p, ok := o.(placedOpener); ok {
+		o = p.openerOf(pkt)
+	}
+	d, ok := o.(datagramOpener)
+	if !ok || !d.DatagramsAvailable() {
+		return nil, false
+	}
+	return d, true
+}
+
+func (r *streamRouter) ask(k flowKey, pkt []byte) bool {
+	d, ok := r.askOpener(k, pkt)
+	if !ok {
+		return false
+	}
+	_, q, _ := behindIP(pkt)
+	q = bytes.Clone(q[8:])
+	go func() {
+		f, err := d.OpenUDP(k.dst.String())
+		if err != nil {
+			return // it is asked again, as one that was lost is
+		}
+		defer f.Close()
+		_ = f.SetReadDeadline(time.Now().Add(askedFor))
+		if f.SendDatagram(q) != nil {
+			return
+		}
+		if a, err := f.ReadDatagram(); err == nil {
+			if pkt, ok := names.Packet(k.dst, k.src, a); ok && r.before.RouteInbound(pkt) {
+				_ = r.toApps(pkt)
+			}
+		}
+	}()
+	return true
 }
 
 // unreached says whether the exit a connection to dst goes by has had no session yet.
@@ -266,8 +433,11 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 	}
 	if !ok {
 		var udp bool
-		if k, udp = udpFlow(pkt); !udp || k.dst.Port() == 53 {
-			return true // DNS stays in the tunnel, where the names desk reads its answers
+		if k, udp = udpFlow(pkt); !udp {
+			return true
+		}
+		if k.dst.Port() == 53 {
+			return !r.ask(k, pkt)
 		}
 		flags = tcpSYN // a UDP flow is placed at its first packet, whatever it is
 	}
@@ -283,8 +453,9 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 				r.mu.Unlock()
 				return false
 			}
+			stray := !k.udp && !r.gateway && r.stray != nil && r.stray(k.src.Addr())
 			r.mu.Unlock()
-			if !k.udp && r.stray != nil && r.stray(k.src.Addr()) {
+			if stray {
 				// It went out beside the tunnel until its address was routed
 				// into it. The engine resets what it does not know, and the
 				// program opens another connection now and not at a timeout.
@@ -321,6 +492,7 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 			!(r.own.IsValid() && r.own.Contains(k.dst.Addr())) &&
 			!(r.own6.IsValid() && r.own6.Contains(k.dst.Addr())) &&
 			(r.opener.Load() == nil || r.everStreams.Load()) &&
+			time.Now().UnixNano() >= r.synthSuppressUntil.Load() &&
 			r.synth.tryAccept(pkt) {
 			// Placed before the session is up: the synthesizer
 			// holds the SYN and dialSynth waits for the
@@ -338,9 +510,7 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 			if flags&(tcpFIN|tcpRST) != 0 {
 				f.closing = true
 			}
-			if now.Sub(r.lastSweep) >= flowSweep {
-				r.sweepLocked(now)
-			}
+			r.maybeSweepLocked(now, flags&tcpSYN != 0)
 			r.mu.Unlock()
 			return false
 		}
@@ -360,9 +530,7 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 		f.closing = true
 	}
 	stream, synth := f.stream, f.synth
-	if now.Sub(r.lastSweep) >= flowSweep {
-		r.sweepLocked(now)
-	}
+	r.maybeSweepLocked(now, flags&tcpSYN != 0)
 	r.mu.Unlock()
 	if synth {
 		return false // consumed by tryAccept above
@@ -375,6 +543,31 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 }
 
 func (r *streamRouter) RouteInbound([]byte) bool { return true }
+
+// maybeSweepLocked starts the periodic sweep in the background
+// when it is due (3856): the first packet after an idle spell no
+// longer pays a full flow-table scan, and at most one sweep
+// goroutine runs. The sweep judges idleness at the captured now,
+// so a delayed sweep only ever keeps entries a little longer --
+// placements and expiry bounds are otherwise unchanged. Called
+// with r.mu held; the goroutine re-takes it. A SYN never
+// triggers it (3856 Part A): the sweep defers to the next
+// non-SYN packet.
+func (r *streamRouter) maybeSweepLocked(now time.Time, syn bool) {
+	if syn || now.Sub(r.lastSweep) < flowSweep {
+		return
+	}
+	r.lastSweep = now
+	if !r.sweepRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer r.sweepRunning.Store(false)
+		r.mu.Lock()
+		r.sweepLocked(now)
+		r.mu.Unlock()
+	}()
+}
 
 func (r *streamRouter) sweepLocked(now time.Time) {
 	r.lastSweep = now

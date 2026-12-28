@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -689,9 +690,13 @@ func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
 			t.Fatalf("rate limit: packet %d was tunnelled", i)
 		}
 	}
-	if len(*rback) != refusalBurst || rr.nQUICRefused.Load() != refusalBurst+5 {
-		t.Errorf("rate limit: %d ICMP, counter %d; want %d, %d",
-			len(*rback), rr.nQUICRefused.Load(), refusalBurst, refusalBurst+5)
+	// Only refusals actually sent count as refused; the 5 the
+	// bucket denied are silent drops, counted apart.
+	if len(*rback) != refusalBurst || rr.nQUICRefused.Load() != refusalBurst ||
+		rr.nRefuseBucketDropped.Load() != 5 {
+		t.Errorf("rate limit: %d ICMP, refused %d, bucket-dropped %d; want %d, %d, 5",
+			len(*rback), rr.nQUICRefused.Load(), rr.nRefuseBucketDropped.Load(),
+			refusalBurst, refusalBurst)
 	}
 	// No writeBack (adapter gone): still refused, no panic, no tunnel.
 	nr, _, _ := testRouter(androidGlobal, true)
@@ -1294,4 +1299,153 @@ func TestAndroidConfigIPv6TunnelValidates(t *testing.T) {
 			t.Errorf("%s: validated, want refused", name)
 		}
 	}
+}
+
+// 3855: refusal is per-flow, not per-packet. The same QUIC
+// flow's repeats inside the TTL spend no bucket token and get
+// no second ICMP; a new flow still refuses at once. After the
+// TTL the flow refuses again.
+func TestAndroidRefusalPerFlow(t *testing.T) {
+	r, _, back := testRouter(androidSplit, true)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	quic := func(sport uint16) []byte {
+		return udpPacket(tunSrc, "198.51.100.9", sport, 443, []byte("x"))
+	}
+	for i := 0; i < 5; i++ {
+		if r.RouteOutbound(quic(40001)) {
+			t.Fatal("QUIC tunnelled")
+		}
+	}
+	if len(*back) != 1 {
+		t.Fatalf("%d refusals for one flow, want 1", len(*back))
+	}
+	if r.RouteOutbound(quic(40002)) || len(*back) != 2 {
+		t.Fatalf("new flow refusals=%d, want 2", len(*back))
+	}
+	now = now.Add(refusedFlowTTL + time.Second)
+	if r.RouteOutbound(quic(40001)) || len(*back) != 3 {
+		t.Fatalf("after TTL refusals=%d, want 3", len(*back))
+	}
+	// Bucket-denied drops aggregate-log (held counter), and a
+	// reply that cannot be built spends no token.
+	r2 := &androidRouter{now: func() time.Time { return now }}
+	r2.refuseLogAt = now // inside the aggregate window
+	r2.sendRefusal("BUCKET", netip.MustParseAddr("198.51.100.9"), nil, true)
+	if r2.refuseHeldBucket != 1 || r2.nRefuseBucketDropped.Load() != 1 {
+		t.Fatalf("bucket drop held=%d counted=%d, want 1/1",
+			r2.refuseHeldBucket, r2.nRefuseBucketDropped.Load())
+	}
+	if reply, dropped := r2.refuse4([]byte{0x45}); reply != nil || dropped {
+		t.Fatalf("unbuildable reply=%v dropped=%v, want nil/false", reply, dropped)
+	}
+	if r2.refuseTok != 0 {
+		t.Fatalf("unbuildable packet spent a token: tok=%v", r2.refuseTok)
+	}
+	// AAAA NODATA is counted/logged through the same aggregate.
+	r3, _, back3 := testRouter(androidSplit, true)
+	r3.now = func() time.Time { return now }
+	r3.refuseLogAt = now
+	q := udpPacket(tunSrc, "223.5.5.5", 53020, 53, androidDNSQuestion(9, "www.google.com", 28))
+	if r3.RouteOutbound(q) || len(*back3) != 1 {
+		t.Fatalf("AAAA back=%d, want 1 NODATA", len(*back3))
+	}
+	if r3.refuseHeldAAAA != 1 {
+		t.Fatalf("AAAA held=%d, want 1 (counted/logged consistently)", r3.refuseHeldAAAA)
+	}
+}
+
+// 3856: a steered DNS question is retransmitted once after the
+// retry delay if unanswered, an identical question in flight is
+// coalesced instead of forwarded twice, a different name under
+// the same ID/port is not coalesced, and an answer closes the
+// flight so the next identical question forwards again.
+type dnsCountInjector struct {
+	mu   sync.Mutex
+	pkts [][]byte
+}
+
+func (f *dnsCountInjector) Inject(pkt []byte) {
+	f.mu.Lock()
+	f.pkts = append(f.pkts, append([]byte(nil), pkt...))
+	f.mu.Unlock()
+}
+
+func (f *dnsCountInjector) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.pkts)
+}
+
+func TestAndroidDNSRetryAndCoalesce(t *testing.T) {
+	r, _, _ := testRouter(androidSplit, true)
+	direct := &dnsCountInjector{}
+	r.direct = direct
+	r.dnsRetryAfter = 30 * time.Millisecond
+	q := func(name string) []byte {
+		return udpPacket(tunSrc, "1.1.1.1", 53000, 53, androidDNSQuestion(0x4242, name, 1))
+	}
+	if r.RouteOutbound(q("www.baidu.com")) {
+		t.Fatal("direct DNS question tunnelled")
+	}
+	if direct.count() != 1 {
+		t.Fatalf("injects=%d, want 1", direct.count())
+	}
+	// Duplicate in flight: coalesced, not forwarded.
+	if r.RouteOutbound(q("www.baidu.com")) || direct.count() != 1 {
+		t.Fatalf("duplicate forwarded: injects=%d", direct.count())
+	}
+	// Same ID/port, different name: not coalesced.
+	if r.RouteOutbound(q("other.baidu.com")) || direct.count() != 2 {
+		t.Fatalf("different name coalesced: injects=%d", direct.count())
+	}
+	// Unanswered: each tracked question retransmits once.
+	deadline := time.Now().Add(3 * time.Second)
+	for direct.count() < 4 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if direct.count() != 4 {
+		t.Fatalf("after retry injects=%d, want 4 (2 questions + 2 retries)", direct.count())
+	}
+	time.Sleep(90 * time.Millisecond)
+	if direct.count() != 4 {
+		t.Fatalf("retried more than once: injects=%d", direct.count())
+	}
+	// An answer closes the flight; the same question then
+	// forwards again instead of coalescing into a dead flight.
+	ans := androidDNSQuestion(0x4242, "www.baidu.com", 1)
+	binary.BigEndian.PutUint16(ans[2:], 0x8180)
+	r.RouteInbound(udpPacket("223.5.5.5", tunSrc, 53, 53000, ans))
+	if r.RouteOutbound(q("www.baidu.com")) || direct.count() != 5 {
+		t.Fatalf("post-answer question not forwarded: injects=%d", direct.count())
+	}
+}
+
+// 3856: the periodic sweep runs in the background, bounded to
+// one goroutine, and still expires idle entries.
+func TestAndroidSweepRunsInBackground(t *testing.T) {
+	r, _, _ := testRouter(androidSplit, true)
+	now := time.Now()
+	key := flowKey{src: netip.MustParseAddrPort("172.19.0.1:40000"), dst: netip.MustParseAddrPort("198.51.100.9:443")}
+	r.mu.Lock()
+	r.flows[key] = &flowState{verdict: 1, last: now.Add(-2 * flowIdle)}
+	r.sweep = now.Add(-flowSweep)
+	// A SYN defers the sweep: not claimed, entry untouched.
+	r.maybeSweepLocked(now, true)
+	if !r.sweep.Equal(now.Add(-flowSweep)) {
+		t.Fatal("SYN claimed the sweep")
+	}
+	r.maybeSweepLocked(now, false)
+	r.mu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		_, seen := r.flows[key]
+		r.mu.Unlock()
+		if !seen && !r.sweepRunning.Load() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("background sweep did not expire the idle flow")
 }

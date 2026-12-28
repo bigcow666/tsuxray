@@ -24,6 +24,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/logs"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
+	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"net/netip"
 	"path/filepath"
 )
@@ -44,69 +45,9 @@ func (f *fakeControlTransport) SwitchTo(i int) error {
 	return nil
 }
 
-func TestLocalGuard(t *testing.T) {
-	h := localGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-	cases := []struct {
-		name   string
-		remote string
-		hdr    map[string]string
-		want   int
-	}{
-		{"loopback v4", "127.0.0.1:5000", nil, http.StatusOK},
-		{"loopback v6", "[::1]:5000", nil, http.StatusOK},
-		{"remote peer blocked", "203.0.113.7:5000", nil, http.StatusForbidden},
-		{"cross-site fetch blocked", "127.0.0.1:5000", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
-		{"same-origin fetch ok", "127.0.0.1:5000", map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusOK},
-		{"foreign origin blocked", "127.0.0.1:5000", map[string]string{"Origin": "http://evil.example"}, http.StatusForbidden},
-		{"loopback origin ok", "127.0.0.1:5000", map[string]string{"Origin": "http://127.0.0.1:5000"}, http.StatusOK},
-		{"localhost origin ok", "127.0.0.1:5000", map[string]string{"Origin": "http://localhost:5000"}, http.StatusOK},
-		{"uppercase localhost origin ok", "127.0.0.1:5000", map[string]string{"Origin": "https://LOCALHOST:5000"}, http.StatusOK},
-		{"non-http loopback origin blocked", "127.0.0.1:5000", map[string]string{"Origin": "file://localhost"}, http.StatusForbidden},
-		{"userinfo origin blocked", "127.0.0.1:5000", map[string]string{"Origin": "http://evil.example@localhost"}, http.StatusForbidden},
-	}
-	for _, c := range cases {
-		req := httptest.NewRequest("POST", "/switch?exit=x", nil)
-		req.Host = "127.0.0.1:9301"
-		req.RemoteAddr = c.remote
-		for k, v := range c.hdr {
-			req.Header.Set(k, v)
-		}
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		if rr.Code != c.want {
-			t.Errorf("%s: got %d, want %d", c.name, rr.Code, c.want)
-		}
-	}
-}
-
-func TestLocalGuardRejectsReboundHost(t *testing.T) {
-	h := localGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-	for _, host := range []string{"evil.example:9301", "localhost.evil.example", "192.0.2.1:9301", ""} {
-		req := httptest.NewRequest(http.MethodGet, "/config", nil)
-		req.RemoteAddr = "127.0.0.1:5000"
-		req.Host = host
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		if rr.Code != http.StatusForbidden {
-			t.Errorf("Host %q: status = %d, want 403", host, rr.Code)
-		}
-	}
-	for _, host := range []string{"localhost:9301", "LOCALHOST:9301", "127.0.0.1:9301", "[::1]:9301"} {
-		req := httptest.NewRequest(http.MethodGet, "/status", nil)
-		req.RemoteAddr = "127.0.0.1:5000"
-		req.Host = host
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Errorf("Host %q: status = %d, want 200", host, rr.Code)
-		}
-	}
-}
-
 func TestControlReadEndpointRequiresGET(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +81,7 @@ func TestControlReadEndpointRequiresGET(t *testing.T) {
 func TestControlSwitchRequiresPOST(t *testing.T) {
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}
-	stop, _, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, tr, []string{"a", "b"}, "", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +154,7 @@ func TestControlNodesLeavesFakeTCPUnderALookUnprobed(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +208,7 @@ func TestControlNodesUsesGlobalPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +278,7 @@ func TestControlNodesSaysTheLeastOfThree(t *testing.T) {
 	}
 	w, r := httptest.NewRecorder(), httptest.NewRequest("GET", "http://127.0.0.1/nodes", nil)
 	r.RemoteAddr = "127.0.0.1:1"
-	newControl(&fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil).ServeHTTP(w, r)
+	newControl(&fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil).ServeHTTP(w, r)
 	var nodes []nodeStat
 	if err := json.Unmarshal(w.Body.Bytes(), &nodes); err != nil || len(nodes) != 1 || !nodes[0].OK || nodes[0].RTTms >= 250 || asked.Load() != 3 {
 		t.Fatalf("%s, asked %d times: %v", w.Body, asked.Load(), err)
@@ -370,6 +311,16 @@ func requireUDP(t *testing.T) {
 	if _, err := c.Read(make([]byte, 64)); err != nil {
 		t.Skipf("UDP loopback blocked: %v", err)
 	}
+}
+
+// atAddress is runControl with all of it at an address and port, as where no socket file can be
+// had: for tests of what is asked there, and not of who may.
+func atAddress(addr string, cli relay.Transport, exits []string, cfgPath string, apps *appsRouter, desk *names.Desk, quit func()) (stop func(), where string, err error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, "", err
+	}
+	return answers(newControl(cli, exits, cfgPath, apps, desk, quit), cfgPath, ln), addr, nil
 }
 
 func freeTCPAddr(t *testing.T) string {
@@ -427,7 +378,7 @@ func TestControlNodesChecksPlainExits(t *testing.T) {
 			t.Fatal(err)
 		}
 		addr := freeTCPAddr(t)
-		stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
+		stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -497,7 +448,7 @@ func TestControlNodesChecksPlainExits(t *testing.T) {
 
 func TestControlLogs(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +514,7 @@ func TestControlQuit(t *testing.T) {
 	}
 	addr := freeTCPAddr(t)
 	asked := make(chan struct{}, 4)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, func() { asked <- struct{}{} }, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, func() { asked <- struct{}{} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +548,7 @@ func TestControlQuit(t *testing.T) {
 
 	// With nothing to stop it by, it says so.
 	addr2 := freeTCPAddr(t)
-	stop2, _, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	stop2, _, err := atAddress(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,3 +573,49 @@ func TestTheLogReachesTheRingWithoutAStderr(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("the handle is invalid") }
+
+// 3855 P6: on the phone path (cfgPath "", token "") a socket
+// that fails to bind must NOT open the catch-all: driving
+// POSTs stay refused at the TCP door, lookable GETs answer.
+// The desktop (real cfgPath, no token) keeps its catch-all.
+func TestServeControlPhonePathNoCatchAll(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	badSock := filepath.Join(t.TempDir(), "no-such-dir", "config.toml")
+	for _, tc := range []struct {
+		name    string
+		cfgPath string
+		token   string
+		want    int
+	}{
+		{"phone no token", "", "", http.StatusForbidden},
+		{"phone with token", "", "tok", http.StatusForbidden},
+		{"desktop no token", filepath.Join(t.TempDir(), "yamabiko.toml"), "", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := freeTCPAddr(t)
+			stop, _, err := serveControl(addr, tc.cfgPath, badSock, tc.token, handler)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			resp, err := http.Post("http://"+addr+"/quit", "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("POST /quit = %d, want %d", resp.StatusCode, tc.want)
+			}
+			resp, err = http.Get("http://" + addr + "/status")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /status = %d, want 200 (lookable)", resp.StatusCode)
+			}
+		})
+	}
+}

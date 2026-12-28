@@ -301,7 +301,7 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 	cfg = carriedConfig(cfg)
 	cfg.carry = port
 	cfg.wayOutOf = func(*net.UDPAddr) (net.IP, int, error) { return carriedFar.IP, 0, nil } // the chain's client watches the way out
-	return &Client{app: app, servers: []*net.UDPAddr{carriedFar}, cfg: cfg, keepalive: keepalive, silence: make(chan *link.Link, 1)}
+	return newClient(app, []*net.UDPAddr{carriedFar}, cfg, keepalive)
 }
 
 // NewCarriedClientVia is NewCarriedClient with a chain of its own: relays are

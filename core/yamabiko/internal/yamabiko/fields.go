@@ -51,6 +51,7 @@ type cfgFields struct {
 	TunAddr     string         `json:"tun_addr"`
 	Tun         string         `json:"tun"`
 	TunMTU      int            `json:"tun_mtu"`
+	LetIn       *bool          `json:"let_in,omitempty"` // what begins at the server's side may come in
 	MTU         int            `json:"mtu"`
 	MaxRate     string         `json:"max_rate"`    // the uplink's speed, as 30M: what the streams yamabiko sends keep under
 	ConnWindow  string         `json:"conn_window"` // as 32M: how far downloads run ahead of what is read, all together
@@ -75,7 +76,8 @@ type cfgFields struct {
 	ObfsEnabled bool           `json:"obfs_enabled"`
 	ObfsPrefix  string         `json:"obfs_prefix"`
 	Look        string         `json:"look"`      // "none", "quic" or "tls"
-	LookName    string         `json:"look_name"` // the server name the look asks for
+	LookName    string         `json:"look_name"` // the server name the look asks for; "": chosen
+	LookCut     []string       `json:"look_cut"`  // to read: the names that are cut off on the way, and not asked for
 	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
 	Direct      []string       `json:"direct"`
 	RouteRules  []string       `json:"route_rules"`
@@ -185,6 +187,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
+		LetIn:          boolField(d, "let-in"),
 		Tun:            d.Str("tun", "yamabiko0"),
 		TunMTU:         tunMTU(d),
 		MTU:            d.Int("mtu", 1452),
@@ -393,6 +396,9 @@ func composeTOML(f cfgFields, password string) string {
 		fmt.Fprintf(&b, "active = %s\n", q(f.Active))
 	}
 	fmt.Fprintf(&b, "tun-addr = %s\n", q(f.TunAddr))
+	if f.LetIn != nil {
+		fmt.Fprintf(&b, "let-in = %v\n", *f.LetIn)
+	}
 	fmt.Fprintf(&b, "tun      = %s\n", q(f.Tun))
 	fmt.Fprintf(&b, "tun-mtu  = %d\n", f.TunMTU)
 	fmt.Fprintf(&b, "mtu      = %d\n", f.MTU)

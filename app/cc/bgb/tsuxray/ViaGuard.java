@@ -301,10 +301,10 @@ static void validateLookTransport(String look, String transport)
         throw new Exception("look 只支持 quic/tls, 当前 " + l);
 }
 
-// 313.05 官方建议: look-name 若是 google/youtube/facebook
+// 313.33 官方建议: look-name 若是 google/youtube/facebook
 // (www. 前缀同) 宜换, 部分网络拦这些名字会全停 3 分钟;
 // 官方只建议不禁止, App 只提醒不拦截 (li 定), 填了照常开。
-// 去掉 [obfs] 段里 prefix = "tls" 一行 (313.05 迁移)。
+// 去掉 [obfs] 段里 prefix = "tls" 一行 (313.33 迁移)。
 static String stripObfsPrefixTls(String config) {
     if (config == null || config.isEmpty()) return config;
     StringBuilder sb = new StringBuilder();
@@ -483,7 +483,7 @@ static boolean isIpv6(String h) {
                             "transport")));
         // 落盘自启也拦 look×transport (不经 MainActivity):
         // 核心会静默把 tls+udp 变 quic, 必须明说拒绝。
-        // 存量落盘迁移 (313.05): [obfs] prefix="tls" 每包
+        // 存量落盘迁移 (313.33): [obfs] prefix="tls" 每包
         // 17 03 03 头一条规则全识别, 官方要求删; 不写时
         // 只在 TCP 头下才像 TLS。prefix="none" 保留。
         r.config = stripObfsPrefixTls(r.config);

@@ -34,6 +34,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -80,7 +81,7 @@ func main() {
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
 	obfsOn := flag.Bool("obfs", false, "client: wrap the wire in PSK-keyed obfuscation (a server older than 312.25 has to be given it too). Server: a server knows which of its clients obfuscate and answers them so, with or without this; kept for command lines that have it")
 	look := flag.String("look", "", "client: how the wire looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. The handshake's datagrams are 1250 bytes, so the path must carry those. A server older than 312.25 has to be given it too. Server: only what -link prints for its clients; it answers each in whatever look the client has")
-	lookName := flag.String("look-name", "", "client: "+"with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server's address for. A server with no -look-site carries strangers there")
+	lookName := flag.String("look-name", "", "client: "+"with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server's address for. A server with no -look-site carries strangers there. Empty: one is chosen, and another where a network on the way cuts that one off")
 	lookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")
 	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least, streams on all that add something. 1 = one path")
@@ -100,10 +101,10 @@ func main() {
 	firewall := flag.Bool("firewall", true, "server, on Linux: have rules of this server's own in the host's firewall while it runs, beside the host's (docs/how-it-works.md, A server and its host's firewall); the log says which. false: leave the firewall alone")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
-	controlAddr := flag.String("control", "", "server: serve the local control interface here, a loopback address (127.0.0.1:PORT) or unix:PATH: POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them, GET /v1/map is what a node knows of its network (docs/how-it-works.md)")
+	controlAddr := flag.String("control", "", "server: serve the local control interface here: unix:PATH, a socket file for who may write the -config file, or a loopback address (127.0.0.1:PORT), where anybody on this machine can ask and there is only what tells of the clients. POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them; by the file there is more (docs/how-it-works.md)")
 	meshDir := flag.String("mesh", "", "server: be one of a network of one's own machines, which is kept in this directory ('tsubasa-tun mesh' says how a machine comes into one). The machines make sessions with one another and all hold one map of the network (implies -multi)")
 	out := flag.String("out", "", "server, with -mesh: where what the clients send to the internet goes out: nothing, by this server's own line; NAME, at another machine of the network, one that is an exit; BY>NAME, at that one by way of BY and no other way, which can read none of it. Another machine that goes out here does so by this one's line whatever this says")
-	clientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another's inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client's address refused (implies -multi)")
+	clientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another's inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client's address refused (implies -multi). A yamabiko that the others are to reach needs let-in = true in its config")
 	carryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client's -via). The chain's last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")
 	carryPassword := flag.String("carry-password", "", "server: the password of the chain's last hop (prefer TSUBASA_CARRY_PASSWORD). The chain's, and none of the server's own: a relay that held one of those could answer the server's clients in its place")
 	via := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain's first relay, comma-separated for failover, in place of -server. The session is with the server at the chain's end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")
@@ -365,6 +366,9 @@ func main() {
 			cfg.ConnWindow = uint64(min(64<<20, debug.SetMemoryLimit(-1)/4))
 		}
 		cfg.Users, cfg.Inner = relay.NewUsers(), adapterAddrs(*tunAddr)
+		if *firewall && runtime.GOOS == "linux" {
+			cfg.Spare = relay.SparePorts()
+		}
 		ctl := control{users: cfg.Users, set: set, peers: func() ([]relay.Peer, error) {
 			if *peersPath == "" {
 				return nil, errors.New("the server was started without -peers: it has no clients of their own to read")
@@ -378,7 +382,7 @@ func main() {
 			cfg.Mesh = relay.NewMesh(m, mesh.Dir(*meshDir).Keep, cfg)
 			cfg.Mesh.Out, cfg.Mesh.Runs = *out, "tsubasa-tun "+version.Version
 			v4, _, _ := netcfg.TunAddrs(*tunAddr) // which the adapter has by now
-			nets = netcfg.InsideNets(dev.Name(), v4.Addr(), was.Inside)
+			nets = netcfg.InsideNets(dev.Name(), v4.Addr(), was.Inside, append(relay.PortsAt(*listen), cfg.Spare...))
 			cfg.Mesh.Adapter = relay.Adapter{Addr: v4.Addr(), MTU: *tunMTU, Write: func(p []byte) error { _, err := dev.Write(p); return err }}
 			cfg.Mesh.Nets = func(others []netip.Prefix, exit bool) {
 				inside.Store(&others)
@@ -388,7 +392,7 @@ func main() {
 			}
 			ctl.mesh, set.mesh = cfg.Mesh, cfg.Mesh
 			cfg.Mesh.Keeper = ctl.handler()
-			if ln, err := controlListen("unix:" + meshSocket(*meshDir)); err != nil {
+			if ln, _, err := controlListen("unix:"+meshSocket(*meshDir), *cfgPath); err != nil {
 				log.Printf("tsubasa-tun: 'tsubasa-tun mesh' will not reach this server while it runs: %v", err)
 			} else {
 				defer ln.Close()
@@ -398,14 +402,14 @@ func main() {
 		}
 		closeControl := func() {}
 		if *controlAddr != "" {
-			ln, err := controlListen(*controlAddr)
+			ln, where, err := controlListen(*controlAddr, *cfgPath)
 			if err != nil {
-				anew.Fatalf("tsubasa-tun: %v", err)
+				anew.Fatalf("tsubasa-tun: -control: %v", err)
 			}
 			closeControl = func() { _ = ln.Close() }
 			defer closeControl()
 			go ctl.serve(ctx, ln)
-			log.Printf("tsubasa-tun server: the control interface is on %s", ln.Addr())
+			log.Printf("tsubasa-tun server: the control interface is at %s", where)
 		}
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP) // never comes on Windows
@@ -548,6 +552,8 @@ func main() {
 			anew.Fatalf("tsubasa-tun: route setup: %v", err)
 		}
 		defer routes.Close()
+		v4, v6, _ := netcfg.TunAddrs(*tunAddr) // checked when the adapter was set up
+		defer netcfg.Shelter(dev.Name(), v4.Addr(), v6.Addr())()
 		log.Printf("tsubasa-tun: routing %v through %s", cidrs, dev.Name())
 	}
 	<-ctx.Done()
@@ -586,7 +592,7 @@ type tunServerOptions struct {
 func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {
 	cfg.Idle = opts.idle
 	if opts.gateway {
-		revert, err := netcfg.SetupGateway(opts.tunSubnet, dev)
+		revert, err := netcfg.SetupGateway(opts.tunSubnet, dev, append(relay.PortsAt(opts.listen), cfg.Spare...))
 		if err != nil {
 			return fmt.Errorf("gateway setup: %w", err)
 		}

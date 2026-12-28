@@ -78,10 +78,19 @@ type TunDevice interface {
 	Write([]byte) (int, error)
 }
 
-// gatewayMasquerade is a gateway's rule for iptables or ip6tables, -A or -D: the
-// tunnel's network masqueraded out of wan.
-func gatewayMasquerade(verb, subnet, wan string) []string {
-	return []string{"-w", "-t", "nat", verb, "POSTROUTING", "-s", subnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", gatewayIptTag}
+// gatewayMasquerade is a gateway's rules for iptables or ip6tables: the tunnel's network
+// masqueraded out of wan, and what it sends by a port of shut by one from first to last.
+func gatewayMasquerade(subnet, wan string, shut []uint16, first, last int) (rules [][]string) {
+	rule := func(what ...string) {
+		rules = append(rules, append(append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-o", wan}, what...), "-m", "comment", "--comment", gatewayIptTag))
+	}
+	for _, run := range portRuns(shut, ":") {
+		for _, proto := range []string{"udp", "tcp"} {
+			rule("-p", proto, "--sport", run, "-j", "MASQUERADE", "--to-ports", fmt.Sprintf("%d-%d", first, last))
+		}
+	}
+	rule("-j", "MASQUERADE")
+	return rules
 }
 
 // otherGateways6 is otherGateways for IPv6: `ip6tables -t nat -S`, and nft's
@@ -131,15 +140,21 @@ func otherGateways(iptNat, nftTables string) bool {
 	return false
 }
 
-// gatewayNftRules is the table that masquerades a tunnel's network out of wan, for a host
-// without the iptables command (a current Debian installs only nft).
-func gatewayNftRules(fam, subnet, wan string) string {
+// gatewayNftRules is the table that does the same, for a host without the iptables command (a
+// current Debian installs only nft).
+func gatewayNftRules(fam, subnet, wan string, shut []uint16, first, last int) string {
+	others := ""
+	if len(shut) > 0 {
+		for _, proto := range []string{"udp", "tcp"} {
+			others += fmt.Sprintf("\t\tFAM saddr SUBNET oifname \"WAN\" %s sport { %s } masquerade to :%d-%d\n", proto, strings.Join(portRuns(shut, "-"), ", "), first, last)
+		}
+	}
 	return strings.NewReplacer("FAM", fam, "TABLE", gatewayNftTable(subnet), "SUBNET", subnet, "WAN", wan).Replace(`table FAM TABLE
 delete table FAM TABLE
 table FAM TABLE {
 	chain postrouting {
 		type nat hook postrouting priority 100;
-		FAM saddr SUBNET oifname "WAN" masquerade
+` + others + `		FAM saddr SUBNET oifname "WAN" masquerade
 	}
 }
 `)

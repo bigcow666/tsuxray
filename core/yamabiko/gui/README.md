@@ -67,13 +67,13 @@ flutter run -d windows
 ```
 
 The panel asks the core where the `control` key of the `yamabiko.toml` beside
-it (or the one `YAMABIKO_CONFIG` names) says: a socket file (`unix:PATH`, PATH
-taken from that file's folder where it is relative) or an address and port. A
-dart-define names it outright:
+it (or the one `YAMABIKO_CONFIG` names) says: at a socket file (`unix:PATH`, PATH
+taken from that file's folder where it is relative), or, with an address and port
+there, at the socket file that yamabiko has beside it. A dart-define names one
+outright, and at an address (`http://127.0.0.1:9301`) the panel only shows:
 
 ```sh
 flutter run -d windows --dart-define=YAMABIKO_CONTROL=unix:C:\yamabiko\yamabiko.sock
-flutter run -d windows --dart-define=YAMABIKO_CONTROL=http://127.0.0.1:9301
 ```
 
 Release build:
@@ -119,7 +119,9 @@ others -- the panel offers **Start service** when yamabiko is not running. It
 starts yamabiko directly when the configuration only listens as a proxy
 (`socks-listen`), and through the system's prompt for administrator rights
 (UAC on Windows, an administrator's password on a Mac, `pkexec` on Linux)
-when it creates an adapter.
+when it creates an adapter. Until then the servers and the settings can be
+viewed and not changed: the yamabiko beside the panel reads them for it
+(`yamabiko -fields`).
 
 On Windows and on a Mac it can start with the system: **Start with Windows** or
 **Start with macOS**, beside the start button and in the menu of the pill at the
@@ -134,10 +136,14 @@ and the same menu takes it out of the services again. What goes where is in
 
 Closing the panel leaves the tunnel up. To stop yamabiko, or to start it
 again, open the menu on the **In service** pill at the top right; yamabiko
-puts the routes and DNS back as it does on an interrupt. It reads its
-settings when it starts, so after a save the panel shows a strip offering the
-restart. With nothing beside the panel to start, the menu offers only the
-stop.
+puts the routes and DNS back as it does on an interrupt. With nothing beside
+the panel to start, the menu offers only the stop.
+
+Settings are in effect as they are saved, and nothing that is open is cut. A
+strip says so where one waits for the next start, the adapter's address say,
+and offers it: yamabiko then starts again by itself, with the rights it has.
+Where the server does not answer to what was saved, the strip gives the
+reason; everything goes on as before, and yamabiko keeps trying.
 
 When there is a newer release a strip says so, with those machines of your
 network that run an older one. **Update** has each of them become it, one after

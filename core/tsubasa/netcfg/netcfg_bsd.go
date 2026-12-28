@@ -62,7 +62,9 @@ func tableOf(tunName string) (*routeTable, error) {
 	if err := validateInterfaceName(tunName); err != nil {
 		return nil, err
 	}
-	return &routeTable{tun: tunName, snapshot: ribSnapshot, write: writeRIBRoutes, add: ribAdd, del: ribDel, reach: offHost,
+	return &routeTable{tun: tunName, snapshot: ribSnapshot, given: func() (map[routeSpec]bool, error) {
+		return ribRoutesOf(unix.AF_UNSPEC, func(flags int) bool { return !given(flags) })
+	}, write: writeRIBRoutes, add: ribAdd, del: ribDel, reach: offHost,
 		out: func(v6 bool) (gw, iface string, err error) {
 			if v6 {
 				return ribDefault(unix.AF_INET6)

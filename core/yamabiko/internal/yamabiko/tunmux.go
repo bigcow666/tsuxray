@@ -118,28 +118,50 @@ func (m *tunMux) Place(f tunPlacer) {
 	m.mu.Unlock()
 }
 
+// ownedReader is a device that hands over its read buffer
+// (the Android TUN): the packet queues to the port with no
+// copy (3856 Part A). Ownership moves with the buffer; the
+// port returns it to the pool on its next read, exactly as
+// the copied buffer was. Devices without it keep the copy.
+type ownedReader interface {
+	ReadPacketOwned() (*[]byte, error)
+}
+
 // Run reads the device until ctx ends or the device fails.
 func (m *tunMux) Run(ctx context.Context) error {
 	defer relay.WakeAtEnd(ctx, m.app)()
+	owned, _ := m.app.(ownedReader)
 	for ctx.Err() == nil {
-		pkt, err := m.app.ReadPacket()
-		if err != nil {
-			if errors.Is(err, relay.ErrNoPacket) {
-				continue
-			}
-			return err
-		}
-		p := m.portFor(pkt, time.Now())
-		if p == nil {
-			continue // no client yet
-		}
 		var bp *[]byte
-		if len(pkt) <= muxBufSize {
-			bp = m.pool.Get().(*[]byte)
-			*bp = append((*bp)[:0], pkt...)
+		if owned != nil {
+			var err error
+			bp, err = owned.ReadPacketOwned()
+			if err != nil {
+				if errors.Is(err, relay.ErrNoPacket) {
+					continue
+				}
+				return err
+			}
 		} else {
-			b := append([]byte(nil), pkt...)
-			bp = &b
+			pkt, err := m.app.ReadPacket()
+			if err != nil {
+				if errors.Is(err, relay.ErrNoPacket) {
+					continue
+				}
+				return err
+			}
+			if len(pkt) <= muxBufSize {
+				bp = m.pool.Get().(*[]byte)
+				*bp = append((*bp)[:0], pkt...)
+			} else {
+				b := append([]byte(nil), pkt...)
+				bp = &b
+			}
+		}
+		p := m.portFor(*bp, time.Now())
+		if p == nil {
+			m.put(bp)
+			continue // no client yet
 		}
 		select {
 		case p.in <- bp:
@@ -160,7 +182,10 @@ func (m *tunMux) put(bp *[]byte) {
 func (m *tunMux) portFor(pkt []byte, now time.Time) *tunPort {
 	k, closing, ok := flowOf(pkt)
 	m.mu.Lock()
-	if now.Sub(m.lastSweep) > muxSweepEvery {
+	// A SYN never pays the sweep (3856 Part A): it defers to
+	// the next non-SYN packet.
+	if _, flags, tcp := tcpFlow(pkt); now.Sub(m.lastSweep) > muxSweepEvery &&
+		!(tcp && flags&tcpSYN != 0) {
 		m.sweepLocked(now)
 	}
 	place := m.place

@@ -28,8 +28,8 @@ func adapterMTU(d *conf.Doc, within int) int {
 // tunnel takes, whatever the adapter's MTU: as the system did when that was the
 // adapter's. A TCP connection is told so as it opens; a larger packet that may
 // not be cut is answered as a router with that MTU answers it; one that may is
-// let through, for the link to cut. It is the last router, and sees only what
-// the others leave for the tunnel.
+// let through, for the link to cut. Behind it is onlyAnswers
+// alone, and it sees only what the others leave for the tunnel.
 type fit struct {
 	within int
 	toApp  func([]byte) error

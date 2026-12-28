@@ -99,7 +99,7 @@ func runPanelled(t *testing.T, cfg string, finds bool) panelled {
 // asks waits for the system to ask p for the names, or to do so no longer.
 func (p panelled) asks(want bool) {
 	p.t.Helper()
-	for end := time.Now().Add(5 * time.Second); p.asked.Load() != want; time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(5 * time.Second); p.asked.Load() != want || p.meshNode.asks.Load() != want; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			p.t.Fatalf("the system asks it for the names: %v", !want)
 		}
@@ -307,6 +307,29 @@ func TestTheMachinesFromThePanel(t *testing.T) {
 	}
 	if got := desk.sees().names(); got != "desk first server" {
 		t.Fatalf("in the network are %s", got)
+	}
+}
+
+// Every name asked for at that address goes direct, but only once the system has been told to ask
+// there for those of the machines, and not where a resolver is as well: it is the server's own
+// address as a rule, and many a server has one.
+func TestWhereEveryOtherNameGoesDirect(t *testing.T) {
+	n := &meshNode{asked: netip.MustParseAddr("10.9.0.1")}
+	theNode.Store(n)
+	t.Cleanup(func() { theNode.Store(nil) })
+	at := func(resolvers ...netip.Addr) bool {
+		o, err := deskOptions(deskParts{skip: resolvers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o.HostsAt(n.asked)
+	}
+	if at() {
+		t.Error("it is so for a machine that is in no network")
+	}
+	n.asks.Store(true)
+	if !at() || at(n.asked) {
+		t.Errorf("for one that is in one: %v, and with a resolver there %v", at(), at(n.asked))
 	}
 }
 

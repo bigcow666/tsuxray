@@ -255,7 +255,7 @@ func Thaw(cfg Config, f *Frozen) (*Conn, []*Stream) {
 		c.ctrl = append(c.ctrl, ctrlFrame{w.Type, w.ID, w.Max, w.Off, w.Code})
 	}
 	for id, high := range f.Gone {
-		c.forgotten[id] = goneStream{now, high}
+		c.forget(id, high)
 	}
 	var open []*Stream
 	for i := range f.Streams {

@@ -983,7 +983,7 @@ func TestASilentSessionIsAskedAgainWhenTheWayCarries(t *testing.T) {
 		}
 	}
 	mute.Store(false)
-	if !cli.answeredAgain(l, tun, time.Time{}) {
+	if !cli.answeredAgain(l, tun, time.Time{}, time.Time{}) {
 		t.Fatalf("the way carries again, and the silent session did not answer within %v", l.AnswerTime())
 	}
 }
@@ -1250,7 +1250,7 @@ func TestPacketClientOwnsConfiguredObfuscator(t *testing.T) {
 	c := NewPacketClient(noopPacketIO{}, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 1}}, Config{
 		PSK: crypto.DerivePSK("packet client obfuscator test"), Obfs: true, Autotune: time.Minute,
 	}, 0)
-	if c.obf == nil {
+	if c.cfg().obf == nil {
 		t.Fatal("NewPacketClient did not retain an obfuscator for live autotuning")
 	}
 }
@@ -1281,15 +1281,15 @@ func TestTheTunerKeepsWhatClearlyLosesLess(t *testing.T) {
 // first, and nothing without.
 func TestWhatTheTunerTries(t *testing.T) {
 	psk := crypto.DerivePSK("obfs autotune dimension test pre-shared key, long")
-	if modes := (&Client{cfg: Config{PSK: psk}}).tuneModes(); modes != nil {
+	if modes := (&settings{Config: Config{PSK: psk}}).tuneModes(); modes != nil {
 		t.Fatalf("no obfuscation, and %v to try", modes)
 	}
 	for prefix, want := range map[string][]obfs.Mode{
 		"": {obfs.ModePlain, obfs.ModeTLS}, "none": {obfs.ModePlain, obfs.ModeTLS}, "tls": {obfs.ModeTLS, obfs.ModePlain},
 	} {
 		cfg := Config{PSK: psk, Obfs: true, ObfsPrefix: prefix, Autotune: time.Minute}
-		c := &Client{cfg: cfg, obf: cfg.newObf()}
-		if got := c.tuneModes(); !slices.Equal(got, want) {
+		s := &settings{Config: cfg, obf: cfg.newObf()}
+		if got := s.tuneModes(); !slices.Equal(got, want) {
 			t.Errorf("set to %s: %v, want %v", prefix, got, want)
 		}
 	}

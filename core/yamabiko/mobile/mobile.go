@@ -53,6 +53,18 @@ func Start(config string) error {
 		})
 }
 
+// SetConfigPath tells the core where the application keeps the
+// configuration file whose text StartTun is handed, so the control
+// socket binds beside it in the application's sandbox (config.sock
+// for config.toml) instead of ".sock" in the process working
+// directory, which Android does not let it write. Call before
+// StartTun. An older downloaded core without this call simply never
+// gets it: the application catches the missing symbol and the run
+// keeps the old behaviour.
+func SetConfigPath(path string) {
+	yamabiko.SetAndroidConfigPath(path)
+}
+
 // Protector keeps the core's own sockets out of the VPN adapter it
 // serves: the application's VpnService.protect, called with each socket's
 // descriptor before the socket connects. It must report whether the

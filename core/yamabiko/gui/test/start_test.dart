@@ -38,6 +38,8 @@ class Starter extends CoreLauncher {
   @override
   Future<String> home() async => 'jp';
   @override
+  Future<Map<String, dynamic>> fields() async => const {};
+  @override
   Future<String> version() async => '310.40';
   @override
   Future<CoreLauncher> start() async {

@@ -72,3 +72,25 @@ func TestQueueFullKeepsState(t *testing.T) {
 	}
 	events.queue = nil
 }
+
+// 3855 P8: same state kind coalesces in enqueue (newest detail
+// wins, one entry); log batches do not coalesce.
+func TestEmitEventCoalescesState(t *testing.T) {
+	events.Lock()
+	events.queue = nil
+	events.handler = nil
+	events.Unlock()
+	emitEvent("transport-udp", "first")
+	emitEvent("transport-udp", "second")
+	emitEvent("logbatch", "a")
+	emitEvent("logbatch", "b")
+	events.Lock()
+	defer events.Unlock()
+	if len(events.queue) != 3 {
+		t.Fatalf("queue=%+v, want 3 entries", events.queue)
+	}
+	if events.queue[0].kind != "transport-udp" || events.queue[0].detail != "second" {
+		t.Fatalf("coalesced entry=%+v", events.queue[0])
+	}
+	events.queue = nil
+}

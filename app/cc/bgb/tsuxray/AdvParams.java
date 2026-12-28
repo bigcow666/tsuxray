@@ -23,7 +23,7 @@ final class AdvParams {
         {"fec.harq", "fec.harq true/false (官方 true, 只对312及以前服务端)", "b"},
         {"obfs.prefix", "obfs.prefix tls/none (313 默认不写, tls 每包可识别慎填)", "s"},
         {"look", "look quic/tls/none (quic配udp/fake-TCP自动, tls只配faketcp, 开则自动关 obfs)", "s"},
-        {"look-name", "look-name 伪装域名 (look 开时必填, 不建议 google/youtube/facebook, 只提醒不拦截)", "s"},
+        {"look-name", "look-name 伪装域名 (可空=核心自动选站, 不建议 google/youtube/facebook, 只提醒不拦截)", "s"},
         {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
         {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
         {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},

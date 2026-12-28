@@ -164,7 +164,9 @@ func newTCPSynth(out func(pkt []byte) error, dial func(addr string) (net.Conn, e
 // tryAccept decides whether a SYN packet is a shape this endpoint can
 // terminate. If it is, the flow is taken over, the stream is dialed
 // asynchronously, and true is returned; the SYN-ACK follows a successful
-// dial and a reset follows a failed one. If it is not, false is
+// dial and a reset follows a failed one. (3856 reverts 3855's immediate
+// SYN-ACK: it regressed the datapath; 3854 Dialing timing restored.)
+// If it is not, false is
 // returned with no side effect and no packet emitted, so the caller can
 // hand the flow to the netstack instead. A SYN for a flow already owned
 // here (a retransmission, or a new incarnation of a tombstoned tuple)
@@ -609,7 +611,17 @@ type synthFlow struct {
 	peerTS   uint32
 	dialAddr string
 
-	state      atomic.Int32
+	state atomic.Int32
+	// lastFullChunk (unix nano): when the reader last handed over
+	// a chunk of at least a segment. aggWait aggregation applies
+	// only while bulk data is actually flowing (recent full
+	// chunk); a first/idle chunk is interactive data and goes at
+	// once instead of waiting out aggWait on every exchange.
+	lastFullChunk atomic.Int64
+	// downBusy: the loop has downstream bytes pending or
+	// unacknowledged (published in afterEvent). Aggregation
+	// also applies then: bulk trickle after the first chunk.
+	downBusy   atomic.Bool
 	events     chan *synthPkt
 	cancel     chan struct{}
 	cancelOnce sync.Once
@@ -671,8 +683,7 @@ type synthFlow struct {
 	synAckAt       time.Time
 	synAckRTO      time.Duration
 	lastActive     time.Time
-	nagleBy        time.Time // small downstream data must flush by then
-	swsBy          time.Time // silly-window deferral ends then
+	holdBy         time.Time // shared Nagle/SWS deferral deadline: total hold <= nagleHold
 	persistAt      time.Time
 	probeOut       bool // a persist probe byte is outstanding, sequence not yet consumed
 	persistBackoff time.Duration
@@ -690,10 +701,10 @@ func newSynthFlow(s *tcpSynth, key flowKey, syn *synthPkt) *synthFlow {
 		s: s, key: key, cfg: s.cfg,
 		appISN: syn.seq, synWnd: syn.wnd, peerTS: syn.tsval,
 		dialAddr: key.dst.String(),
-		events:   make(chan *synthPkt, 64),
+		events:   make(chan *synthPkt, 16),
 		cancel:   make(chan struct{}),
 		done:     make(chan struct{}),
-		dialCh:   make(chan synthDial, 1),
+		dialCh:   make(chan synthDial), // unbuffered: see loop's dial goroutine
 	}
 	f.peerMSS = 536
 	if syn.hasMSS {
@@ -762,6 +773,20 @@ func (f *synthFlow) loop() {
 	f.rto = f.cfg.rtoInit
 	go func() {
 		conn, err := f.s.dial(f.dialAddr)
+		// done has priority: if the loop already exited, close
+		// the late connection here. dialCh is unbuffered, so
+		// the send below can only complete into a live loop;
+		// with the old buffered channel both cases were ready
+		// after exit and the select could pick the send,
+		// leaking the connection nobody would ever close.
+		select {
+		case <-f.done:
+			if conn != nil {
+				conn.Close()
+			}
+			return
+		default:
+		}
 		select {
 		case f.dialCh <- synthDial{conn, err}:
 		case <-f.done:
@@ -869,6 +894,7 @@ func (f *synthFlow) loop() {
 
 // afterEvent runs the sends every event may have unblocked.
 func (f *synthFlow) afterEvent() {
+	f.downBusy.Store(f.pendingLen > 0 || len(f.segs) > 0)
 	f.maybeCloseWrite()
 	f.trySend()
 	if f.ackNeeded && !f.now().Before(f.ackBy) {
@@ -910,11 +936,8 @@ func (f *synthFlow) nextDeadline() (time.Time, bool) {
 		if f.ackNeeded {
 			consider(f.ackBy)
 		}
-		if !f.nagleBy.IsZero() && f.pendingLen > 0 {
-			consider(f.nagleBy)
-		}
-		if !f.swsBy.IsZero() && f.pendingLen > 0 {
-			consider(f.swsBy)
+		if !f.holdBy.IsZero() && f.pendingLen > 0 {
+			consider(f.holdBy)
 		}
 		consider(f.persistAt)
 		if f.rstAfterFlush {
@@ -1018,7 +1041,7 @@ func (f *synthFlow) enterTombstone(state int32) {
 	f.ackNeeded = false
 	f.persistAt = time.Time{}
 	f.probeOut = false
-	f.nagleBy, f.swsBy = time.Time{}, time.Time{}
+	f.holdBy = time.Time{}
 }
 
 func (f *synthFlow) onDial(d synthDial) bool {
@@ -1028,6 +1051,16 @@ func (f *synthFlow) onDial(d synthDial) bool {
 			d.conn.Close()
 		}
 		return false
+	}
+	if st := f.state.Load(); st == synthStateRST || st == synthStateTimeWait {
+		// Kept from 3855, adapted to Dialing timing (3856): if
+		// the flow already tombstoned while the dial was in
+		// flight, the tombstone stands and the late stream is
+		// closed, never resurrected into the flow.
+		if d.conn != nil {
+			d.conn.Close()
+		}
+		return true
 	}
 	if d.err != nil || d.conn == nil {
 		if d.conn != nil {
@@ -1067,12 +1100,14 @@ func (f *synthFlow) onDial(d synthDial) bool {
 	return true
 }
 
-// reader moves stream bytes to the loop. A first chunk smaller than a
+// reader moves stream bytes to the loop. A chunk smaller than a
 // segment waits up to aggWait for company, filling toward one full
-// segment, when the connection honours read deadlines; a full chunk is
-// handed over at once. This, with the loop's Nagle hold, is the whole
-// aggregation policy: bulk data leaves in maxSeg segments, interactive
-// data is delayed by at most aggWait plus nagleHold.
+// segment, when the connection honours read deadlines -- but only
+// while bulk data is flowing (a recent full chunk, or downstream
+// bytes already pending/unacknowledged): a first/idle chunk is
+// interactive data and is handed over at once, not delayed aggWait
+// on every exchange. A full chunk is handed over at once. This,
+// with the loop's Nagle hold, is the whole aggregation policy.
 func (f *synthFlow) reader(conn net.Conn, readCh chan<- synthRead) {
 	defer f.s.wg.Done()
 	for {
@@ -1103,7 +1138,11 @@ func (f *synthFlow) reader(conn net.Conn, readCh chan<- synthRead) {
 				}
 			}
 		}
-		if n > 0 && err == nil && n < f.maxSeg && f.cfg.aggWait > 0 {
+		if n >= f.maxSeg {
+			f.lastFullChunk.Store(f.now().UnixNano())
+		}
+		recentFull := f.now().UnixNano()-f.lastFullChunk.Load() < int64(100*time.Millisecond)
+		if n > 0 && err == nil && n < f.maxSeg && f.cfg.aggWait > 0 && (recentFull || f.downBusy.Load()) {
 			if derr := conn.SetReadDeadline(f.now().Add(f.cfg.aggWait)); derr == nil {
 				for n < f.maxSeg && err == nil {
 					var m int
@@ -1450,7 +1489,7 @@ func (f *synthFlow) onAckAdvance(p *synthPkt, now time.Time) {
 		}
 	}
 	if len(f.segs) == 0 && cap(f.segs) > 64 {
-		f.segs = f.segs[:0]
+		f.segs = nil // release the grown array, not just its length
 	}
 	f.una = p.ack
 	f.dupAcks = 0
@@ -1698,12 +1737,21 @@ func (f *synthFlow) onData(p *synthPkt, now time.Time) {
 	}
 	outOfOrder := seqGT(seq, f.rcvNxt)
 	hadOOO := len(f.ooo) > 0
+	firstUp := f.rcvNxt == f.appISN+1 // no upstream byte accepted yet
 	if !f.insertOOO(seq, data, fin) {
 		f.sendAck() // reassembly table full; the application retransmits
 		return
 	}
 	delivered := f.drainOOO()
 	switch {
+	case firstUp && delivered > 0:
+		// First uplink bytes (3856): ACK at once, PSH or not.
+		// The delayed-ACK wait here held the application's
+		// Nagle/second write (and its request pipeline) for up
+		// to 40ms on every new connection's first exchange.
+		f.sendAck()
+	case p.flags&tcpPSH != 0 && delivered > 0:
+		f.sendAck() // PSH: the application is waiting on this data's ACK
 	case f.appFin && fin:
 		f.sendAck()
 	case outOfOrder || (hadOOO && delivered > 0):
@@ -1849,14 +1897,16 @@ func (f *synthFlow) windowField() uint16 {
 // deferrals keep segment counts down without stalling interactive
 // traffic: Nagle holds a small tail while earlier data is
 // unacknowledged, for at most nagleHold; silly-window avoidance holds
-// a window-limited sliver for at most 40ms hoping the window opens by
+// a window-limited sliver hoping the window opens by a segment; both
+// share one holdBy deadline (total <= nagleHold, not serial 40+10ms),
+// hoping the window opens by
 // a segment. A pending FIN or reset flushes immediately.
 func (f *synthFlow) trySend() {
 	if f.state.Load() != synthStateEstablished {
 		return
 	}
 	if f.pendingLen == 0 {
-		f.nagleBy, f.swsBy = time.Time{}, time.Time{}
+		f.holdBy = time.Time{}
 		if !f.finPending() && !f.rstAfterFlush {
 			return // nothing to segment, no FIN/reset owed: skip the clock
 		}
@@ -1865,29 +1915,28 @@ func (f *synthFlow) trySend() {
 	for f.pendingLen > 0 {
 		allow := int64(f.una) + int64(min(f.peerWnd, f.cwnd, uint32(f.cfg.maxUnacked))) - int64(f.sndNxt)
 		if allow <= 0 {
-			f.nagleBy, f.swsBy = time.Time{}, time.Time{}
+			f.holdBy = time.Time{}
 			break
 		}
 		segCap := min(f.maxSeg, f.cfg.mtu-40-f.ackOptionsLen())
 		segLen := min(segCap, f.pendingLen, int(allow))
 		flush := f.finPending() || f.rstAfterFlush
-		if !flush && len(f.segs) > 0 && segLen < segCap && segLen < f.pendingLen && segLen < 4096 {
-			if f.swsBy.IsZero() {
-				f.swsBy = now.Add(40 * time.Millisecond)
+		// Silly-window sliver and Nagle small tail share ONE
+		// hold deadline of nagleHold (10ms): the old serial
+		// 40ms SWS then 10ms Nagle held interactive tails
+		// 50ms. Whichever deferral starts first sets the
+		// deadline; the other does not extend it.
+		sws := segLen < segCap && segLen < f.pendingLen && segLen < 4096
+		nagle := f.pendingLen < segCap && f.cfg.nagleHold > 0
+		if !flush && len(f.segs) > 0 && (sws || nagle) {
+			if f.holdBy.IsZero() {
+				f.holdBy = now.Add(f.cfg.nagleHold)
 			}
-			if now.Before(f.swsBy) {
+			if now.Before(f.holdBy) {
 				break
 			}
 		}
-		if !flush && len(f.segs) > 0 && f.pendingLen < segCap && f.cfg.nagleHold > 0 {
-			if f.nagleBy.IsZero() {
-				f.nagleBy = now.Add(f.cfg.nagleHold)
-			}
-			if now.Before(f.nagleBy) {
-				break
-			}
-		}
-		f.swsBy = time.Time{}
+		f.holdBy = time.Time{}
 		last := segLen == f.pendingLen
 		data, chunk := f.takePending(segLen)
 		g := &synthSeg{seq: f.sndNxt, data: data, chunk: chunk, sentAt: now}
@@ -1908,7 +1957,7 @@ func (f *synthFlow) trySend() {
 		}
 		f.emit(flags, g.seq, data)
 		if f.pendingLen == 0 || f.pendingLen >= f.maxSeg {
-			f.nagleBy = time.Time{}
+			f.holdBy = time.Time{}
 		}
 	}
 	if f.pendingLen == 0 && f.finPending() {

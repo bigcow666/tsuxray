@@ -50,6 +50,24 @@ public final class HomePollPolicyTest {
                 1000, "traffic-1s");
         eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, false),
                 5000, "idle-5s");
+        // 3855 warmup: first waits one fast interval (real dt,
+        // no spike), repeats respect 700ms cadence, cap stops.
+        eq(HomePollPolicy.warmupDelayMs(t0, t0, 0), 700,
+                "warmup-first-waits-fast-interval");
+        eq(HomePollPolicy.warmupDelayMs(t0, t0 + 100, t0 + 50), 650,
+                "warmup-respects-cadence");
+        eq(HomePollPolicy.warmupDelayMs(t0, t0 + 1000, t0 + 100), 0,
+                "warmup-due-now");
+        eq(HomePollPolicy.warmupDelayMs(t0, t0 + 15000, t0 + 14000), -1,
+                "warmup-cap-stops");
+        eq(HomePollPolicy.warmupDelayMs(0, t0, 0), -1,
+                "warmup-no-episode");
+        // Speed min-dt window: <250ms no rate, >15s stale.
+        eq(HomePollPolicy.speedDtOk(0), false, "speed-dt-0-no");
+        eq(HomePollPolicy.speedDtOk(249), false, "speed-dt-249-no");
+        eq(HomePollPolicy.speedDtOk(250), true, "speed-dt-250-ok");
+        eq(HomePollPolicy.speedDtOk(700), true, "speed-dt-700-ok");
+        eq(HomePollPolicy.speedDtOk(15001), false, "speed-dt-stale-no");
         System.out.println("ALL PASS");
     }
 }

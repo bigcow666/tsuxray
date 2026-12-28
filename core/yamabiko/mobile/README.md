@@ -25,11 +25,7 @@ phone**. See [vpn/README.md](vpn/README.md).
 Building for iOS needs macOS with Xcode; the Go framework is not kept in the
 repository.
 
-    go install golang.org/x/mobile/cmd/gomobile@latest
-    go install golang.org/x/mobile/cmd/gobind@latest
-    go get golang.org/x/mobile/bind@latest
-    gomobile init
-    gomobile bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+    sh mobile/bind.sh     # Yamabiko.xcframework
 
     mkdir -p mobile/trial/packages/yamabiko_core/ios/yamabiko_core/Frameworks
     cp -R Yamabiko.xcframework mobile/trial/packages/yamabiko_core/ios/yamabiko_core/Frameworks/

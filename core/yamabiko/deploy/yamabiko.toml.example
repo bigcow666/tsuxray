@@ -37,7 +37,7 @@ keepalive = "15s"
 # report   = "1h"           # a scorecard of the path to each server, in the log each interval
 # autotune = "30m"          # try both obfs prefixes, keep the one that loses less (needs obfs)
 # metrics  = "127.0.0.1:9300" # serve metrics: JSON at /, Prometheus at /metrics, /healthz
-# control  = "unix:yamabiko.sock" # control plane, a socket file beside this one (or "127.0.0.1:9301"): GET /status, POST /switch?exit=NAME (seamless), /logs, POST /quit
+# control  = "unix:yamabiko.sock" # control plane, a socket file beside this one (at an address, "127.0.0.1:9301", it only tells): GET /status, POST /switch?exit=NAME (seamless), /logs, POST /quit
                             # GET /status?since=S, S being the last answer's "since", answers once there is another
 
 [fec]

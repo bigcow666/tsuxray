@@ -506,6 +506,9 @@ of several clients, the upstream socket on a relay (the service behind sees
 the source port it knew), the error correction asked for each way -- and
 goes on reading what arrives on the old one. Streams go on across it.
 
+It is how yamabiko takes other settings while it runs, too: the new session is made as they say,
+under another look, with more paths, and where nobody answers to them the old one stays.
+
 **A machine that sleeps leaves none.** A client whose connections go as streams is
 waited for: when it says nothing for two minutes (`-idle`) the server sends it nothing
 more, and keeps its session and what it has open for a day after it was last heard. A
@@ -591,11 +594,30 @@ and how many of the packets arrived.
 How fast to send is decided once, on that account, by one rate control
 (after BBR): the stream layer sends its packets by it, and `-cc` paces
 application datagrams by it. A queue on the way back — the other
-direction's traffic — lengthens the round trip and slows neither. A
+direction's traffic — lengthens the round trip and slows neither: there may
+be as much more under way as arrives while word of it waits there. A
 datagram that was not sent because there was something to send, such as a
 keepalive, a report with nothing to ride or a stream acknowledgement alone,
 takes no room on the path in the account, and how fast such datagrams
-arrive is not taken for how fast the path is.
+arrive is not taken for how fast the path is. The acknowledgements do take
+their time of the rate: the packet that goes next waits for it, up to as
+long again as for itself. And where what an end sends waits on its way for
+more than a quarter of a round trip, it acknowledges every 5 ms and no longer
+every eight packets: 1000 Mbit/s of packets are 10 of those, and some lines have
+no more than that to send by.
+
+Both matter to an end that downloads and uploads at once. With the
+acknowledgements of the one on top of all that the other sends, the way out
+had a queue as long as a round trip, and the server took it for one of its
+own and stopped every so often to let it out. (The two programs on a line
+made for it, 15 or 40 ms each way; medians of three runs of 8 s, before and
+after.)
+
+| the line, down and up | the download | the upload | a small answer beside them |
+|---|---|---|---|
+| 300 and 20 Mbit/s, 30 ms | 275 → 283 Mbit/s | 18.1 → 18.0 Mbit/s | 63 → 35 ms |
+| 100 and 10 Mbit/s, 80 ms | 94 → 94 Mbit/s | 8.4 → 8.9 Mbit/s | 134 → 87 ms |
+| 300 and 20 Mbit/s, 30 ms, the upload another machine's | 262 → 277 Mbit/s | | 107 → 106 ms |
 
 Nor is how fast application datagrams arrive that nobody paces: a call's, or a
 game's, are all there was to send. They show what the path carries once they
@@ -1094,7 +1116,7 @@ and timing of what the tunnel carries.
 
 ## The QUIC look
 
-*Options: `-look quic`, `-look-name NAME` (the client). A server needs none; `-look-site HOST:PORT` gives it a site of its own. In yamabiko: `look`, `look-name`; in a share link, `look=quic&sni=NAME`.*
+*Options: `-look quic` (the client), and `-look-name NAME` for a site that you choose yourself. A server needs none; `-look-site HOST:PORT` gives it a site of its own. In yamabiko: `look`, `look-name`; in a share link, `look=quic`, and `sni=NAME`.*
 
 Obfuscation makes the wire look like nothing. The QUIC look makes it look like
 the commonest thing on UDP port 443: a browser opening an HTTP/3 connection to
@@ -1103,8 +1125,8 @@ and it is for the UDP transport.
 
 **The handshake.** The client's first flight is a browser's, byte for byte in
 its shape: a TLS ClientHello taken from a capture of Chrome, in QUIC Initial
-packets, two datagrams of 1250 bytes, asking for the site named by
-`-look-name`. Anyone on the way can open these, so what is in each is laid out as
+packets, two datagrams of 1250 bytes, asking for a site by its name.
+Anyone on the way can open these, so what is in each is laid out as
 Chrome lays it out too, the beginning and the end of the hello in the first and what is
 between in the second, in pieces and in an order drawn each time. Two of its fields are large and random-looking in a browser too,
 and those carry tsubasa's handshake: the post-quantum key share holds the
@@ -1140,7 +1162,8 @@ each other -- how repairs are wanted, how often reports, which ports there are -
 in these three datagrams. After that an end speaks when there is traffic, or after 27
 seconds without any to keep the way open, as a browser does that waits for an answer: not
 some time after each exchange, and not to a client that has left. Each further route of a
-session (`-paths`) opens the same way.
+session (`-paths`) opens the same way, and asks for a site of its own: the connections that a
+page has open go to several, and one site has one.
 
 **A browser's hours.** A browser keeps a connection for as long as it waits for something
 there, and no longer. Of 158 connections of Chrome's to HTTP/3 sites 135 ended 29 seconds
@@ -1175,9 +1198,9 @@ as of a browser's.
 
 **To anyone else, the server is the site.** Which site, the server reads in its
 clients' handshakes: a stranger is carried to the site it asks for, at port
-443, if a client that is there asks for it too, and otherwise to the one the
-longest-standing client asks for. So setting the site at the client is all
-there is to do, and clients may each have their own. Until a client has asked
+443, if a route of a client that is there asks for it too, and otherwise to the one the
+longest-standing client asks for. So there is nothing to set at the server,
+and clients may each have their own. Until a client has asked
 for one, after a start, a stranger gets no answer, as from a server without a
 look. A name with no address on the internet is not followed: a client could
 otherwise show strangers what is on the server's own network.
@@ -1191,21 +1214,49 @@ average. Like a QUIC server, the tsubasa server sends an address it has not
 validated at most three times what that address sent, so it is no better an
 amplifier than the site itself.
 
-Choose a site that the server reaches quickly, that serves HTTP/3, and that a
-client on your network might plausibly ask this server's address for. **It has to open
-from the client's own line, without the tunnel.** Some networks read the name in the
-first packet of a connection, and after one that they do not let through they drop
-whatever the client sends to that address and port for three minutes: all that uses the
-tunnel stands still for as long. (In 312.25 this page named three such as good ones:
-www.google.com, www.youtube.com and www.facebook.com.) Best is one that takes a request
-behind the hello of a browser that has been there. Of 25 names tried 14 do,
-www.fastly.com, developer.mozilla.org, www.shopify.com, www.epicgames.com,
-www.canva.com and caddyserver.com among them. The others take a browser's ticket and
-have it wait for their answer, www.cloudflare.com and www.bing.com among them: in their
-names what goes behind the hello is unlike a browser. The
-server asks the site what its answers look like, has its own follow them, and
-says in its log (`-v`) when a site will not do. The name is visible to anyone
-on the path, exactly as a browser's is.
+**Which site.** Without `-look-name` the client chooses, among sixteen that serve HTTP/3,
+answer as the server does, take a request behind the hello of a browser that has been there,
+and opened from a line where names are read. The password and the server's address draw
+which: whoever comes to one server asks for the same few each time, and nobody else can tell
+which those are. One of your own has to do as much, with connection IDs of 8 bytes or more,
+and best is one that somebody on your network might plausibly ask this server's address for.
+The server asks each site what its answers look like, has its own follow them, and says in
+its log (`-v`) when a site will not do. The name is visible to anyone on the path, exactly as
+a browser's is.
+
+**When a name is cut off.** Some networks read the name in the first packet of a connection,
+and after one that they do not let through they drop whatever the client sends to that address
+and port for three minutes; what the server sends still arrives
+([as measured in 2024](https://gfw.report/publications/usenixsecurity25/en/)). All that used the
+tunnel stood still for as long. (In 312.25 this page named three such as good ones:
+www.google.com, www.youtube.com and www.facebook.com.)
+
+So each hello is the trial of its name. When nothing that goes behind one is answered, for 0.3
+seconds at the least and for longer than chance would have it one time in a hundred, the
+client asks the server for another session: at the port that it is at, and at another at the same
+time, each in the name of another site. The first to answer has it, and what is open goes on
+there. If the old port does not answer in the other name either, in the time a handshake may
+take, and the hello itself had an answer, it was the name that did it. (With no answer it may be
+the port; a second time in the same name counts.) It is not asked for again for a day, in later runs
+either, and the log says so; the next run begins at the port where this one was. A name of your own
+is left in the same way, for those that the client chooses, and taken up again after the day.
+
+The other ports are those of the host that no program has
+([A server and its host's firewall](#a-server-and-its-hosts-firewall)). A client under a look is
+told of them in the answer to its hello, since nothing that it asks later may arrive, and goes
+there only then: a browser goes to one port of a site's. A server older than this has none for it,
+nor has one that may not change its host's nftables, nor any under TCP headers. There the cut has to end
+by itself, and over UDP the name is left then all the same.
+
+Measured between network namespaces, through a program that cuts names off as such a network does,
+with a request ten times a second and 60 ms there and back; with nothing cut off the first answer
+comes 0.6 s after the start of yamabiko:
+
+| the name is cut off | before | now |
+|---|---|---|
+| from the start: the first answer | 180.7 s | 1.9 s; 2.5 s with one route, 3.1 s over 200 ms |
+| behind a rest: the longest that a request took, 0.16 s else | 181 s | 0.6 to 1.0 s; 2.2 s over 200 ms |
+| and yamabiko is started again: the first answer | what is left of the three minutes | 0.6 s |
 
 What the look does not do is listed under [Limitations](#limitations).
 
@@ -1247,6 +1298,26 @@ routes are recorded and **auto-reverted on exit** — the box's networking chang
 only for the process lifetime. The built-in gateway setup is not available on
 Windows; use a Linux landing or configure Windows forwarding/NAT separately.
 
+**A network's own routes lead nothing around the tunnel.** Whoever hands out a network's
+addresses can hand out routes with them. One that is narrower than the tunnel's wins, and what
+it covers would go by that network in the clear, with nothing to show for it
+([TunnelVision, CVE-2024-3661](https://nvd.nist.gov/vuln/detail/CVE-2024-3661)). The system says of each
+route that comes which it is. One that would take out by a gateway what the tunnel is to have is
+covered by two of half its size that lead into the tunnel, as the default route is, and the
+log says so; one for a single address, which has no halves, is taken out until the client ends.
+On Linux that was done 7 to 25 ms after the route had come. (Windows, macOS and FreeBSD have
+the same code; it has not been tried there against such a network.) Private networks stay the
+network's, and what another tunnel was given is left as it is. What is to go outside all the same is
+for yamabiko's `route.direct`.
+
+**What is for the address in the tunnel has to come by the tunnel.** Linux takes a packet for any
+address of its own by any interface. Somebody on the client's own network could speak to its
+address in the tunnel, tell by what came of it which connections it had there, and put something
+into one ([CVE-2019-14899](https://nvd.nist.gov/vuln/detail/CVE-2019-14899)). While the client's
+routes are up a rule of its own, in nftables or iptables, turns such a packet away, unless it is this
+machine's. Windows takes none by another interface anyway; for macOS and FreeBSD nothing is done
+yet.
+
 ```sh
 # landing (becomes the internet egress; -streams is for yamabiko clients, whose TCP then goes as streams)
 TSUBASA_PASSWORD=… tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -streams -multi
@@ -1286,10 +1357,14 @@ no inner address. The file says so for it, `ips = "none"`, rather than leaving
 it out: its packets are then refused, from any address, and it is served
 streams alone, which the server must take (`-streams`).
 
-**Changing clients while the server runs.** `-control 127.0.0.1:PORT` (or
-`unix:PATH`, whose file mode says who may use it; no other address is taken)
-serves a small HTTP interface beside the tunnel, for a program that manages
-the clients:
+**Changing clients while the server runs.** `-control unix:PATH` serves a small
+HTTP interface beside the tunnel, for a program that manages the clients. PATH is a
+socket file, which the system opens to who may write the `-config` file and to
+nobody else; without one, to the user the server runs as (on Windows, to who may
+write in its directory and to who started the server). There is no password: whoever could read it where it is
+kept could as well use the file. `-control 127.0.0.1:PORT` is an address and port,
+where anybody on the machine can ask, and only the first three of these are had
+there; no other address is taken.
 
 - `POST /v1/reload` reads the `-peers` file again. A client
   that stayed as it was keeps its sessions; one removed, given `refuse`, or
@@ -1397,6 +1472,8 @@ that client itself, without the system's forwarding, so it works on every
 system and without `-gateway`, and for clients that came by any transport or
 through a chain of relays; what a password may send from still holds. Only
 packets addressed to one client go this way: nothing is sent to all of them.
+A yamabiko lets in what answers it and nothing that begins, so one that the
+others are to reach has `let-in = true` in its config.
 
 The tunnel carries IPv6 beside IPv4: a second address after a comma
 (`-tun-addr 10.9.0.2/24,fd09::2/64`, a network of the same kind at both ends)
@@ -1491,10 +1568,10 @@ makes the bytes arrive whole, and it is the one that measures the path:
 - **It paces by the rate the path was measured to deliver, does not take
   loss alone for congestion, and is slowed by a queue on the way out only.**
   An upload made while a download comes the other way goes at the path's
-  rate. Cruising, it keeps on the way out as much queue as its own pacing
-  leaves between its packets, a couple of milliseconds, so that the path
-  never waits for it. A longer one, which a probe leaves or somebody else's burst,
-  drains: what is sent is held 1.2 % under what the path was measured to deliver. And a
+  rate, less what the download's acknowledgements take. Cruising, it keeps on
+  the way out as much queue as its own pacing leaves between its packets, a
+  couple of milliseconds, so that the path never waits for it. A longer one,
+  which a probe leaves or somebody else's burst, drains: what is sent is held 1.2 % under what the path was measured to deliver. And a
   round trip no longer than the shortest by more
   than that keeps the shortest valid, so the path is emptied to measure it
   again only when such round trips stop coming. On a path that loses a share of its
@@ -1522,10 +1599,12 @@ makes the bytes arrive whole, and it is the one that measures the path:
   there be as much under way as the path holds by its shortest round trip,
   and as much again for a queue. A round trip longer than that allows for is
   either the sender's own queue, or the path has become longer: by its route,
-  or by what others have waiting on it. The sender lets what it has under way
-  run down for one round trip, and what the round trip is then is the path's.
-  What others have waiting is gone along with, once; the sender's own queue
-  may be as long as the path was with nothing of its own on it. A start that
+  or by what others have waiting on it. (What the way back alone takes longer
+  is neither. It shows in when reports come, and not in when packets arrive.)
+  The sender lets what it has under way run down for one round trip, and what
+  the round trip is then is the path's. What others have waiting is gone along
+  with, once; the sender's own queue may be as long as the path was with
+  nothing of its own on it. A start that
   leaves a queue as long asks too, when it has emptied its own: those that
   share a line ask together, and see it empty. (Asked every
   ten seconds, a download of 90 Mbit/s whose round trip went from 60 to
@@ -1618,7 +1697,8 @@ stream, opened to where it goes, and the datagrams are the stream's. On the way 
 packets of the tunnel like any other. They go among those, with the same repairs, are in
 order again at the end, and are held back by nothing. One that has no room in a packet is
 cut in two, but not one of QUIC, whose sender tries how long they may be and goes by what
-is lost.
+is lost. A question about a name is asked by the server too, of the resolver that it was
+for, and its stream ends with the answer.
 
 Downloads over real QUIC, 200 Mbit/s and 60 ms between network namespaces, medians of
 four runs and more:
@@ -1747,7 +1827,7 @@ delivers more (below). The raw
 fake-TCP wire serves on Linux, and dials from Linux and from Windows, over IPv4 and
 over IPv6. On Linux it needs root (CAP_NET_RAW, and CAP_NET_ADMIN at a server).
 
-**A server's port is the system's until somebody shows that he is a client.** The system's
+**A server's port is the system's until somebody proves to be a client.** The system's
 own TCP answers whoever comes, as at any server, and what comes is read beside it. When a
 packet has come that only a client can have sent, this end takes the connection over: the
 system's socket keeps its place, is shown nothing more and says nothing more, and what
@@ -1856,7 +1936,7 @@ again. A browser does not end a TCP connection at rest, nor says anything on it:
 Chrome's that were left alone the sites ended Google's after 240 seconds, and others were
 open after 350. So these flows are kept, and one speaks after 45 seconds of silence.
 
-**A stranger finds the site here too**, the one he finds over UDP
+**A stranger finds the site here too**, the same one as over UDP
 ([The QUIC look](#the-quic-look)): `-look-site`, or the one the clients ask for. A client is
 known by the sealed part of its hello, as over UDP, and by nothing before that: until then
 the server has said no more than its system says to everyone. What cannot be a client's hello
@@ -1864,7 +1944,7 @@ is a stranger's with its first bytes, a recorded one with its last, and a connec
 at once is in doubt: the site is at its other end from the tenth of a second on, and what
 it does with it, waiting, answering, ending, is done. Beside an HTTPS server and
 over 40 ms there and back a stranger was told the same as by that server itself, to the byte and to the
-hundredth of a second, whether he asked for a page, sent nonsense, half a hello or zeros, or
+hundredth of a second, whether they asked for a page, sent nonsense, half a hello or zeros, or
 ended at once; one who said nothing was closed after 3.18 s and by the site after 3.08. A file
 of 30 MB came at 38 MB/s from either. What can still be told from outside
 is a client's own connection, by who watches the whole of it: nothing in it but the handshake
@@ -1910,7 +1990,7 @@ core, had 2 Mbit/s and has 980 to 1040, four times each; with no flood it has
 2610 to 2880, as it had.
 
 **Every free port of the host leads to the server** that listens on one, at all of
-the host's addresses and under no TCP headers. A client whose flows to one port
+the host's addresses. A client whose flows to one port
 are blocked, for some minutes or for good, goes on by another. Nothing has to be
 opened for it: the kernel changes the port before the host's firewall sees the
 packet. A port that a program has is that program's, one that takes it later too,
@@ -1919,8 +1999,10 @@ drawn for it, as a server with a range tells of its ports, and clients as they a
 make use of it; once a client has come by one, each session is told of seven. (A
 provider's filter often has one port open, and the host does not know. A client
 that was told of thirty-one tried them in turn when the line had been gone: after
-25 s without it 40 to 52 went by, and 30 to 35 with none told.) Under a look none
-are told, since a browser goes to one port of a site's; and at none of them does a
+25 s without it 40 to 52 went by, and 30 to 35 with none told.) Under a look they are
+told as ports to spare, for when a site's name is cut off
+([The QUIC look](#the-quic-look)), since a browser goes to one port of a site's; and only there
+by a server that takes flows under TCP headers too. At none of them does a
 stranger hear anything. A connection that asks once a second, with the server's
 port cut off for 40 s, had to wait at most, three to five times each:
 
@@ -1953,6 +2035,20 @@ began a flow by it last, for two hours, and for strangers at the rates above. Th
 same goes for a device that has yamabiko's `[gateway]` for its own: a console, say.
 It is the kernel's work, 0.2 µs more for each packet that is forwarded, of the 20 or
 so that a server spends on one.
+
+**No client goes out by a port of the host's.** NAT leaves a client the port that it
+took, and does not ask whether a program of the host has it. So a client could go out
+by the server's own port to where another client would come from, and what that one
+then sent to the server came to the first
+([CVE-2021-3773](https://nvd.nist.gov/vuln/detail/CVE-2021-3773)): sealed, but the
+other had no session. A processor's branch predictor had the same hole, a table that
+all its programs write to and are led by, and was mended by writing down whose an entry
+is. The server does that for ports: its own are the host's from the start, with those
+that it tells sessions of, and that of any other program is once somebody has spoken to
+it. A client that takes one of these goes out by another, the same for all that it speaks
+to; it keeps every other, since a game may need the one it took. Only the first packet of
+a flow is looked at. On a host without the `nft` command the server's own ports alone are
+kept.
 
 **What clients send as packets goes a shorter way**, with `-gateway`. Once a flow has
 been answered, the kernel passes on by its flow table what comes out of the tunnel's
@@ -2011,8 +2107,8 @@ secret and the X25519 one together. An ML-KEM key is
 280 bytes) -- which is that small so as to pass a
 path that drops by size before anything is known about it. So the handshake's first message
 is sent many times over, each time with another piece of the key where its padding was, some
-of them sums of the others; any eight to ten, as many as it was cut in, make the key. The
-server answers the same way with the ciphertext. A datagram that is lost costs nothing, for
+of them sums of the others; any eight to ten, as many as it was cut in, make the key, or in one
+case of some three hundred one more. The server answers the same way with the ciphertext. A datagram that is lost costs nothing, for
 another does as well: with 5 % lost each way over 100 ms a session was there after 106 ms
 in the mean and 110 in one case in a hundred, where a handshake of two datagrams with the
 exchange behind it took 284 and 475; with 30 % 107 and 114, and 315 and 956 (200 sessions
@@ -2172,6 +2268,7 @@ UDP. Internally:
 | `mesh`  | what a network of one owner's machines knows of itself: keys, certificates, what each node says, and which of it a neighbour lacks |
 | `internal/dht`   | a few bytes put into BitTorrent's distributed hash table, and fetched from it (BEP 5, 42 to 44) |
 | `anew`  | a program begins again in its own place, and tries the settings it is given, or its newest release, before they stay |
+| `local` | where a program is asked on its own machine: a socket file for who may write its configuration, and what anybody is told at an address and port |
 | `internal/update`| a program's newest release: found, known by the author's signature, and put in the place of the one that runs |
 | `internal/calib` | self-calibration: window sweep + byte-exact edges + path-MTU discovery |
 | `internal/obfs`  | optional outer obfuscation: PSK-keyed keystream XOR, and under TCP headers a TLS record's header |
@@ -2209,7 +2306,7 @@ UDP. Internally:
   tunnel's, not a page load's. Only yamabiko's sessions with nothing open let their
   connections go, as a browser does, and only where the server is as new; the
   others keep them up. Several connections to one server at once, as `-paths` makes,
-  are not a browser's either.
+  each ask for a site of their own, but no such sites are at one address.
   The first answer in the name of a site the server has
   not asked yet is shorter than the site's. The flight is a capture of one
   browser version (Chrome 158) and ages with it. It needs a path that carries

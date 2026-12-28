@@ -618,6 +618,8 @@ func TestTCPSynthDialFailureResets(t *testing.T) {
 	if !h.s.tryAccept(h.synPkt()) {
 		t.Fatal("SYN refused")
 	}
+	// 3856 (3854 timing restored): no SYN-ACK before the dial;
+	// the failure reset is the RFC 793 seq-0 form.
 	p := parseSynthOut(t, h.waitPackets(1)[0])
 	if p.flags != tcpRST|tcpACK || p.seq != 0 || p.ack != synthAppSeq {
 		t.Fatalf("dial-failure reset flags=%#x seq=%d ack=%d", p.flags, p.seq, p.ack)
@@ -659,6 +661,8 @@ func TestTCPSynthSynRetransmitAndCancelWhileDialing(t *testing.T) {
 	if h.dialCount() != 1 {
 		t.Fatalf("dials=%d, want 1", h.dialCount())
 	}
+	// No SYN-ACK while the dial blocks (3854 timing).
+	h.assertNoPackets(30 * time.Millisecond)
 	// Application resets before the SYN-ACK: cancel the dial.
 	rst := h.appPkt(synthAppSeq, 0, tcpRST, 0, nil, nil)
 	if !h.s.handle(rst) {
@@ -668,6 +672,48 @@ func TestTCPSynthSynRetransmitAndCancelWhileDialing(t *testing.T) {
 	conn.waitFor(t, "dialed connection closed after cancel", func(c *synthFakeConn) bool { return c.closed })
 	h.assertNoPackets(30 * time.Millisecond)
 	h.waitFlowCount(0)
+}
+
+// 3856: a dial that never lands resets at dialTimeout in the
+// seq-0 form, with no SYN-ACK before it.
+func TestTCPSynthDialTimeoutResets(t *testing.T) {
+	h := newSynthHarness(t, func(c *synthConfig) {
+		c.dialTimeout = 60 * time.Millisecond
+	})
+	release := make(chan struct{})
+	defer close(release)
+	h.dialFn = func(string) (net.Conn, error) {
+		<-release
+		return newSynthFakeConn(), nil
+	}
+	if !h.s.tryAccept(h.synPkt()) {
+		t.Fatal("SYN refused")
+	}
+	p := parseSynthOut(t, h.waitPackets(1)[0])
+	if p.flags != tcpRST|tcpACK || p.seq != 0 || p.ack != synthAppSeq {
+		t.Fatalf("dial-timeout reset flags=%#x seq=%d ack=%d", p.flags, p.seq, p.ack)
+	}
+	h.waitFlowCount(0)
+}
+
+// 3856: the first uplink bytes are ACKed at once, PSH or not,
+// instead of waiting out the 40ms delayed ACK; later small
+// writes keep the delayed-ACK policy.
+func TestTCPSynthFirstUplinkAckedAtOnce(t *testing.T) {
+	h := newSynthHarness(t, nil)
+	ourISN := h.handshake(synthBigWnd)
+	h.clearPackets()
+	// First bytes, no PSH, well under a full segment.
+	h.s.handle(h.appPkt(synthAppSeq, ourISN+1, tcpACK, synthBigWnd, []byte("hello"), nil))
+	p := parseSynthOut(t, h.waitPackets(1)[0])
+	if p.flags&tcpACK == 0 || p.ack != synthAppSeq+5 {
+		t.Fatalf("first-uplink ACK flags=%#x ack=%d, want ack=%d", p.flags, p.ack, synthAppSeq+5)
+	}
+	// Second small write: delayed ACK applies again (no packet
+	// well inside the 40ms ceiling).
+	h.clearPackets()
+	h.s.handle(h.appPkt(synthAppSeq+5, ourISN+1, tcpACK, synthBigWnd, []byte("world"), nil))
+	h.assertNoPackets(15 * time.Millisecond)
 }
 
 func TestTCPSynthSynRetransmitAfterSynAck(t *testing.T) {
@@ -724,7 +770,21 @@ func TestTCPSynthAggregation(t *testing.T) {
 			conn.feed(data)
 			conn.feedErr(io.EOF)
 			wantSegs := (len(data) + synthSegLen - 1) / synthSegLen
+			// The first/idle chunk is exempt from aggWait, so
+			// one small leading segment is allowed; the rest
+			// aggregate to full segments while unacked.
 			pkts := h.waitPackets(wantSegs)
+			for len(pkts) < wantSegs+1 {
+				got := 0
+				for _, raw := range pkts {
+					got += len(parseSynthOut(t, raw).payload)
+				}
+				if got >= len(data) {
+					break
+				}
+				pkts = h.waitPackets(len(pkts) + 1)
+			}
+			wantSegs = len(pkts)
 			var got []byte
 			seq := synAck.seq + 1
 			for i, raw := range pkts[:wantSegs] {
@@ -732,7 +792,7 @@ func TestTCPSynthAggregation(t *testing.T) {
 				if p.seq != seq {
 					t.Fatalf("segment %d seq=%d want %d", i, p.seq, seq)
 				}
-				if i < wantSegs-1 && len(p.payload) != synthSegLen {
+				if i > 0 && i < wantSegs-1 && len(p.payload) != synthSegLen {
 					t.Fatalf("segment %d payload=%d want %d", i, len(p.payload), synthSegLen)
 				}
 				if len(raw) > 9000 {
@@ -941,11 +1001,19 @@ func TestTCPSynthUpstreamWindowCloseAndReopen(t *testing.T) {
 	conn.mu.Unlock()
 	a := synthPattern(synthTestMSS)
 	h.s.handle(h.appPkt(synthAppSeq, ourISN+1, tcpACK, synthBigWnd, a, nil))
-	h.s.handle(h.appPkt(synthAppSeq+synthTestMSS, ourISN+1, tcpACK, synthBigWnd, a, nil))
-	// Two full segments ACK at once; the buffer is full behind the
-	// blocked writer, so the advertised window is zero.
+	// First uplink segment ACKs at once (3856).
 	p := parseSynthOut(t, h.waitPackets(1)[0])
-	if p.ack != synthAppSeq+2*synthTestMSS || p.wnd != 0 {
+	if p.ack != synthAppSeq+synthTestMSS {
+		t.Fatalf("first-segment ACK ack=%d", p.ack)
+	}
+	h.clearPackets()
+	h.s.handle(h.appPkt(synthAppSeq+synthTestMSS, ourISN+1, tcpACK, synthBigWnd, a, nil))
+	// The buffer is full behind the blocked writer, so the
+	// advertised window closes to zero.
+	p = h.waitPacketWhere("full-buffer ACK", func(q *synthOutPkt) bool {
+		return q.ack == synthAppSeq+2*synthTestMSS
+	})
+	if p.wnd != 0 {
 		t.Fatalf("full-buffer ACK ack=%d wnd=%d", p.ack, p.wnd)
 	}
 	h.clearPackets()
@@ -959,13 +1027,21 @@ func TestTCPSynthUpstreamWindowCloseAndReopen(t *testing.T) {
 func TestTCPSynthDelayedAck(t *testing.T) {
 	h := newSynthHarness(t, nil)
 	ourISN := h.handshake(synthBigWnd)
-	h.s.handle(h.appPkt(synthAppSeq, ourISN+1, tcpACK|tcpPSH, synthBigWnd, []byte("hi"), nil))
+	// First bytes ACK at once (3856); the delayed ACK governs
+	// later small writes.
+	h.s.handle(h.appPkt(synthAppSeq, ourISN+1, tcpACK, synthBigWnd, []byte("hi"), nil))
+	p := parseSynthOut(t, h.waitPackets(1)[0])
+	if p.ack != synthAppSeq+2 {
+		t.Fatalf("first-uplink ACK=%d", p.ack)
+	}
+	h.clearPackets()
+	h.s.handle(h.appPkt(synthAppSeq+2, ourISN+1, tcpACK, synthBigWnd, []byte("yo"), nil))
 	time.Sleep(10 * time.Millisecond)
 	if n := len(h.packets()); n != 0 {
 		t.Fatalf("ACK sent before the delayed-ACK timer (%d packets)", n)
 	}
-	p := parseSynthOut(t, h.waitPackets(1)[0])
-	if p.ack != synthAppSeq+2 {
+	p = parseSynthOut(t, h.waitPackets(1)[0])
+	if p.ack != synthAppSeq+4 {
 		t.Fatalf("delayed ACK=%d", p.ack)
 	}
 }
@@ -1136,6 +1212,8 @@ func TestTCPSynthMaxFlowsRefuse(t *testing.T) {
 		}
 	}
 	h.waitPackets(2)
+	time.Sleep(300 * time.Millisecond)
+	before := len(h.packets())
 	h.srcPort = 20003
 	if h.s.tryAccept(h.synPkt()) {
 		t.Fatal("SYN beyond the flow cap accepted")
@@ -1144,8 +1222,8 @@ func TestTCPSynthMaxFlowsRefuse(t *testing.T) {
 		t.Fatalf("dials=%d", h.dialCount())
 	}
 	time.Sleep(30 * time.Millisecond)
-	if n := len(h.packets()); n != 2 {
-		t.Fatalf("refused SYN produced packets: %d total", n)
+	if n := len(h.packets()); n != before {
+		t.Fatalf("refused SYN produced packets: %d total, before %d", n, before)
 	}
 }
 
@@ -1391,4 +1469,76 @@ func TestSynthChunkReleaseIdempotent(t *testing.T) {
 	}
 	var nilChunk *synthChunk
 	nilChunk.release()
+}
+
+// PSH data is ACKed at once, not at the delayed-ACK ceiling.
+func TestTCPSynthPSHImmediateAck(t *testing.T) {
+	h := newSynthHarness(t, nil)
+	ourISN := h.handshake(synthBigWnd)
+	h.s.handle(h.appPkt(synthAppSeq, ourISN+1, tcpACK|tcpPSH, synthBigWnd, []byte("hi"), nil))
+	p := parseSynthOut(t, h.waitPackets(1)[0])
+	if p.ack != synthAppSeq+2 {
+		t.Fatalf("PSH ACK=%d", p.ack)
+	}
+}
+
+// SWS sliver + Nagle tail share one hold deadline (<= nagleHold),
+// not the old serial 40ms + 10ms.
+func TestTCPSynthSharedHoldDeadline(t *testing.T) {
+	var out [][]byte
+	s := newTCPSynth(func(pkt []byte) error {
+		out = append(out, append([]byte(nil), pkt...))
+		return nil
+	}, func(string) (net.Conn, error) { return newSynthFakeConn(), nil })
+	syn, ok := parseSynthPkt(buildSynthAppPkt(12345, synthAppISN, 0, tcpSYN, 65535, nil, synthSYNOpts(synthTestMSS, 7)), true)
+	if !ok {
+		t.Fatal("syn parse")
+	}
+	key, _ := synthKey(buildSynthAppPkt(12345, synthAppISN, 0, tcpSYN, 65535, nil, synthSYNOpts(synthTestMSS, 7)))
+	f := newSynthFlow(s, key, syn)
+	now := time.Now()
+	f.cfg.now = func() time.Time { return now }
+	f.cfg.nagleHold = 10 * time.Millisecond
+	f.state.Store(synthStateEstablished)
+	f.una, f.sndNxt, f.rcvNxt = 1000, 2000, synthAppSeq
+	f.peerWnd = 1500 // allow = una+wnd-sndNxt = 500: a sliver
+	f.cwnd = 1 << 20
+	f.segs = []*synthSeg{{seq: 1000, data: make([]byte, 1000), sentAt: now}}
+	f.pending = []*synthChunk{{data: make([]byte, 900), refs: 1}}
+	f.pendingLen = 900
+	f.trySend()
+	if len(out) != 0 {
+		t.Fatalf("held segment sent at once: %d packets", len(out))
+	}
+	now = now.Add(11 * time.Millisecond) // past nagleHold, well under old 40ms SWS
+	f.trySend()
+	if len(out) != 1 {
+		t.Fatalf("segment still held after shared deadline: %d packets", len(out))
+	}
+}
+
+// A dial that returns after the flow loop exited has its
+// connection closed by the dial goroutine, not leaked.
+func TestTCPSynthDialAfterCloseNotLeaked(t *testing.T) {
+	release := make(chan net.Conn, 1)
+	s := newTCPSynth(func([]byte) error { return nil },
+		func(string) (net.Conn, error) { return <-release, nil })
+	syn := buildSynthAppPkt(12347, synthAppISN, 0, tcpSYN, 65535, nil, synthSYNOpts(synthTestMSS, 7))
+	if !s.tryAccept(syn) {
+		t.Fatal("SYN refused")
+	}
+	s.closeAll()
+	conn := newSynthFakeConn()
+	release <- conn
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn.mu.Lock()
+		closed := conn.closed
+		conn.mu.Unlock()
+		if closed {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("late dial connection leaked (never closed)")
 }

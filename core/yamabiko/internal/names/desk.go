@@ -77,6 +77,9 @@ type Options struct {
 	Domestic, Tunnel Resolver
 	// Subnet is the domestic network a probe asks as for.
 	Subnet netip.Prefix
+	// Findings names all that what the probes find depends on: what was found by
+	// other options is of no use (GoBy).
+	Findings string
 	// Own reports a local port as one of the resolvers' own sockets, whose
 	// packets the desk must let through untouched.
 	Own    func(port uint16) bool
@@ -200,8 +203,9 @@ type Desk struct {
 	// to Remember.
 	News, Learned news.News
 
-	opt   Options
+	how   atomic.Pointer[Options] // opt
 	rules atomic.Pointer[Rules]
+	up    atomic.Bool // the tunnel is (TunnelUp)
 
 	mu        sync.Mutex
 	table     *table
@@ -241,7 +245,6 @@ func New(opt Options) *Desk {
 		opt.Auto = false
 	}
 	d := &Desk{
-		opt:       opt,
 		table:     newTable(opt.Direct, opt.Skip, opt.Carry6),
 		classes:   map[string]class{},
 		sites:     map[string]class{},
@@ -257,8 +260,53 @@ func New(opt Options) *Desk {
 		sweeper:   time.NewTimer(time.Hour),
 	}
 	d.sweeper.Stop() // nothing runs out yet
+	d.how.Store(&opt)
 	d.rules.Store(opt.Rules)
 	return d
+}
+
+// opt is what the desk goes by now.
+func (d *Desk) opt() *Options { return d.how.Load() }
+
+// GoBy has the desk go by other options, from the next question on: other resolvers, another
+// country's networks to go direct. (The rules are SetRules's.) The addresses given out lately have
+// their routes as those say, at once; and what the probes found is forgotten if the options have
+// other Findings.
+func (d *Desk) GoBy(next Options) {
+	was := d.opt()
+	if next.Now = was.Now; next.Tunnel == nil || !next.Subnet.IsValid() {
+		next.Auto = false
+	}
+	both := next
+	if next.Own != nil && was.Own != nil { // what is out by the ones before has its answer yet
+		both.Own = func(port uint16) bool { return next.Own(port) || was.Own(port) }
+	}
+	d.mu.Lock()
+	d.how.Store(&both)
+	d.table.direct, d.table.skip = next.Direct, next.Skip
+	if next.Findings != was.Findings {
+		clear(d.classes)
+		clear(d.sites)
+	}
+	if next.ServeStale <= 0 {
+		clear(d.cache)
+	}
+	d.againLocked(d.rules.Load())
+	d.mu.Unlock()
+	if w, ok := next.Domestic.(interface{ Warm() }); ok && next.Domestic != was.Domestic {
+		w.Warm()
+	}
+	if w, ok := next.Tunnel.(interface{ Warm() }); ok && next.Tunnel != was.Tunnel && d.up.Load() {
+		w.Warm()
+	}
+	time.AfterFunc(2*answerTimeout, func() {
+		d.how.CompareAndSwap(&both, &next)
+		for _, r := range []Resolver{was.Domestic, was.Tunnel} {
+			if c, ok := r.(interface{ Close() }); ok && r != next.Domestic && r != next.Tunnel {
+				c.Close()
+			}
+		}
+	})
 }
 
 // SetRules replaces the rules, and reports whether they differ from those in
@@ -284,7 +332,15 @@ func (d *Desk) SetRules(r *Rules) bool {
 			delete(d.cache, key) // it goes another way now, and is asked for there
 		}
 	}
-	now, old := d.opt.Now(), d.table.entries
+	d.againLocked(r)
+	clear(d.renewals)
+	return true
+}
+
+// againLocked works out anew which way each address given out lately is to go, as r says of the
+// names it was given out for.
+func (d *Desk) againLocked(r *Rules) {
+	now, old := d.opt().Now(), d.table.entries
 	d.table.entries = map[netip.Addr]*entry{}
 	for a, t := range d.told {
 		if now.Sub(t.at) >= d.table.hold {
@@ -301,8 +357,6 @@ func (d *Desk) SetRules(r *Rules) bool {
 	}
 	d.expireLocked(now.Add(d.table.hold))
 	d.enqueue(changed(old, d.table.entries), nil)
-	clear(d.renewals)
-	return true
 }
 
 // Run makes the route changes the desk decides on, in the order it decided
@@ -312,14 +366,14 @@ func (d *Desk) Run(ctx context.Context) {
 	defer d.sweeper.Stop()
 	// Not the tunnel's: its routes may not be made yet, and a connection
 	// opened now would go beside it.
-	if w, ok := d.opt.Domestic.(interface{ Warm() }); ok {
+	if w, ok := d.opt().Domestic.(interface{ Warm() }); ok {
 		w.Warm()
 	}
 	for {
 		d.drain()
 		select {
 		case <-ctx.Done():
-			for _, r := range []Resolver{d.opt.Domestic, d.opt.Tunnel} {
+			for _, r := range []Resolver{d.opt().Domestic, d.opt().Tunnel} {
 				if c, ok := r.(interface{ Close() }); ok {
 					c.Close() // before the routes go: nothing is opened once they have
 				}
@@ -340,7 +394,7 @@ func (d *Desk) Run(ctx context.Context) {
 func (d *Desk) sweep() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := d.opt.Now()
+	now := d.opt().Now()
 	d.due = time.Time{}
 	d.enqueue(d.table.sweep(now), nil)
 	for _, e := range d.table.entries {
@@ -371,14 +425,15 @@ func (d *Desk) sweep() {
 func (d *Desk) expireLocked(at time.Time) {
 	if d.due.IsZero() || at.Before(d.due) {
 		d.due = at
-		d.sweeper.Reset(at.Sub(d.opt.Now()) + 30*time.Second)
+		d.sweeper.Reset(at.Sub(d.opt().Now()) + 30*time.Second)
 	}
 }
 
 // TunnelUp says the tunnel's routes are made: the resolvers asked through it
 // may open their connections now.
 func (d *Desk) TunnelUp() {
-	if w, ok := d.opt.Tunnel.(interface{ Warm() }); ok {
+	d.up.Store(true)
+	if w, ok := d.opt().Tunnel.(interface{ Warm() }); ok {
 		w.Warm()
 	}
 }
@@ -422,15 +477,15 @@ func (d *Desk) drain() {
 }
 
 func (d *Desk) route(c change) {
-	if d.opt.Routes == nil {
+	if d.opt().Routes == nil {
 		return
 	}
 	var err error
 	if c.Before != routeNone {
-		err = d.opt.Routes.Clear(c.Addr)
+		err = d.opt().Routes.Clear(c.Addr)
 	}
 	if c.Route != routeNone {
-		if e := d.opt.Routes.Set(c.Addr, c.Route == routeTunnel); e != nil {
+		if e := d.opt().Routes.Set(c.Addr, c.Route == routeTunnel); e != nil {
 			err = e
 		}
 	}
@@ -440,7 +495,7 @@ func (d *Desk) route(c change) {
 		first := d.stats.RouteErrors == 1
 		d.mu.Unlock()
 		if first { // say it once: every later one would say the same
-			d.opt.Logf("names: a route for %v could not be changed (%v); it goes where its address goes", c.Addr, err)
+			d.opt().Logf("names: a route for %v could not be changed (%v); it goes where its address goes", c.Addr, err)
 		}
 	}
 }
@@ -452,34 +507,34 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 	if !ok || u.Dst.Port() != 53 {
 		return true
 	}
-	if d.opt.Own != nil && d.opt.Own(u.Src.Port()) {
+	if d.opt().Own != nil && d.opt().Own(u.Src.Port()) {
 		return true // one of the desk's own questions, on its way out
 	}
 	_, q, ok := parseQuery(u.Payload)
 	if !ok || q.Class != classIN {
 		return true
 	}
-	if d.opt.Hosts != nil {
-		if addrs, ok := d.opt.Hosts(q.Name); ok {
+	if d.opt().Hosts != nil {
+		if addrs, ok := d.opt().Hosts(q.Name); ok {
 			d.count(func(s *Stats) { s.Questions++ })
 			d.answer(u, hostReply(u.Payload, q, addrs))
 			return false
 		}
 	}
-	if d.opt.HostsAt != nil && d.opt.HostsAt(u.Dst.Addr()) {
+	if d.opt().HostsAt != nil && d.opt().HostsAt(u.Dst.Addr()) {
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
 		d.resolve(u, q, Direct, "", false)
 		return false
 	}
-	now := d.opt.Now()
-	if q.Type == typeAAAA && d.opt.Refuse6 {
+	now := d.opt().Now()
+	if q.Type == typeAAAA && d.opt().Refuse6 {
 		d.count(func(s *Stats) { s.Questions++; s.Refused6++ })
 		d.answer(u, reply(u.Payload, q, rcodeOK))
 		return false
 	}
 	// With IPv6 carried, what goes direct has no IPv6 address: its AAAA
 	// question is answered with none, here and below.
-	six := q.Type == typeAAAA && d.opt.Carry6
+	six := q.Type == typeAAAA && d.opt().Carry6
 	none := func() bool {
 		d.answer(u, reply(u.Payload, q, rcodeOK))
 		return false
@@ -505,7 +560,7 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 	}
 	d.mu.Lock()
 	d.stats.Questions++
-	if !d.opt.Auto {
+	if !d.opt().Auto {
 		d.mu.Unlock()
 		return d.onward(u, q, Decision{}, now)
 	}
@@ -630,14 +685,14 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 	if !ok || u.Src.Port() != 53 {
 		return true
 	}
-	if d.opt.Own != nil && d.opt.Own(u.Dst.Port()) {
+	if d.opt().Own != nil && d.opt().Own(u.Dst.Port()) {
 		return true // an answer to one of the desk's own questions
 	}
 	id, q, _, _, addrs, ok := parseResponse(u.Payload)
 	if !ok || q.Class != classIN {
 		return true
 	}
-	now := d.opt.Now()
+	now := d.opt().Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.renewedLocked(holdKey{u.Dst, u.Src, id}, q, u.Payload, now) {
@@ -658,7 +713,7 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 			// until it runs out, for each copy a retransmission brings back.
 			return false
 		}
-		if d.opt.Auto && (q.Type == typeA || q.Type == typeAAAA) { // an AAAA answer is held only where its question was
+		if d.opt().Auto && (q.Type == typeA || q.Type == typeAAAA) { // an AAAA answer is held only where its question was
 			if p := d.probes[siteOf(q.Name)]; p != nil {
 				if w := p.waiters[key]; w != nil && w.q.Name == q.Name {
 					w.resp = append([]byte(nil), pkt...)
@@ -688,19 +743,19 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 	// it may need (the table counts a route from when it is queued): it goes
 	// behind them.
 	held := append([]byte(nil), pkt...)
-	d.enqueue(changes, func() { _ = d.opt.ToApp(held) })
+	d.enqueue(changes, func() { _ = d.opt().ToApp(held) })
 	return false
 }
 
 // ask asks, through the tunnel, what a domestic client would be told name
 // resolves to. known is false when no answer came.
 func (d *Desk) ask(name string) (domestic, known bool) {
-	msg, ok := buildQuery(uint16(d.seq.Add(1)*40503), name, typeA, d.opt.Subnet)
+	msg, ok := buildQuery(uint16(d.seq.Add(1)*40503), name, typeA, d.opt().Subnet)
 	if !ok {
 		return false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	resp, err := d.opt.Tunnel.Exchange(ctx, msg)
+	resp, err := d.opt().Tunnel.Exchange(ctx, msg)
 	cancel()
 	if err != nil {
 		return false, false
@@ -710,7 +765,7 @@ func (d *Desk) ask(name string) (domestic, known bool) {
 		return false, false
 	}
 	for _, a := range addrs {
-		if d.opt.Direct.Contains(a.Addr) {
+		if d.opt().Direct.Contains(a.Addr) {
 			return true, true
 		}
 	}
@@ -755,7 +810,7 @@ func (d *Desk) confirmLocked(name string) {
 		domestic, known := d.ask(name)
 		d.mu.Lock()
 		delete(d.confirm, name)
-		d.noteClassLocked(name, domestic, known, d.opt.Now())
+		d.noteClassLocked(name, domestic, known, d.opt().Now())
 		d.mu.Unlock()
 	}()
 }
@@ -765,7 +820,7 @@ func (d *Desk) confirmLocked(name string) {
 // site, which then go the way the site does.
 func (d *Desk) probe(site, name string) {
 	domestic, known := d.ask(name)
-	now := d.opt.Now()
+	now := d.opt().Now()
 	d.mu.Lock()
 	p := d.probes[site]
 	delete(d.probes, site)
@@ -821,7 +876,7 @@ func (d *Desk) probe(site, name string) {
 			d.resolve(datagram{Src: w.from.Src, Dst: w.from.Dst, Payload: w.query}, w.q, None, by, by == "site")
 		case w.resp != nil:
 			if d.RouteInbound(w.resp) { // sorted now: this reads it and lets it go
-				_ = d.opt.ToApp(w.resp)
+				_ = d.opt().ToApp(w.resp)
 			}
 		}
 		// A foreign name whose answer has not come yet: it passes when it does.
@@ -854,17 +909,17 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 			dec.Verdict = "domestic"
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
-		resp, err := d.opt.Domestic.Exchange(ctx, u.Payload)
+		resp, err := d.opt().Domestic.Exchange(ctx, u.Payload)
 		cancel()
-		if err != nil && d.opt.Tunnel != nil {
+		if err != nil && d.opt().Tunnel != nil {
 			// The resolvers outside did not answer. Through the tunnel the name
 			// still resolves, to wherever it is served from abroad.
 			ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
-			resp, err = d.opt.Tunnel.Exchange(ctx, u.Payload)
+			resp, err = d.opt().Tunnel.Exchange(ctx, u.Payload)
 			cancel()
 			dec.Asked, dec.Note = "tunnel", "the domestic resolvers did not answer"
 		}
-		now := d.opt.Now()
+		now := d.opt().Now()
 		if err != nil {
 			d.count(func(s *Stats) { s.Failed++ })
 			dec.Asked, dec.Note = "", "no resolver answered"
@@ -873,16 +928,16 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 			return
 		}
 		_, _, _, _, addrs, _ := parseResponse(resp) // Exchange has checked it is the answer
-		if provisional && q.Type == typeA && dec.Asked == "domestic" && !anyIn(d.opt.Direct, addrs) {
+		if provisional && q.Type == typeA && dec.Asked == "domestic" && !anyIn(d.opt().Direct, addrs) {
 			domestic, known := d.ask(q.Name)
 			d.mu.Lock()
 			d.stats.Rechecked++
 			d.stats.Probes++
-			d.noteClassLocked(q.Name, domestic, known, d.opt.Now())
+			d.noteClassLocked(q.Name, domestic, known, d.opt().Now())
 			d.mu.Unlock()
-			if known && !domestic && d.opt.Tunnel != nil {
+			if known && !domestic && d.opt().Tunnel != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
-				tresp, terr := d.opt.Tunnel.Exchange(ctx, u.Payload)
+				tresp, terr := d.opt().Tunnel.Exchange(ctx, u.Payload)
 				cancel()
 				if terr == nil {
 					resp = tresp
@@ -914,7 +969,7 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 // resolver it asked.
 func (d *Desk) answer(u datagram, msg []byte) {
 	if pkt, ok := buildUDP(u.Dst, u.Src, msg); ok {
-		_ = d.opt.ToApp(pkt)
+		_ = d.opt().ToApp(pkt)
 	}
 }
 
@@ -1081,7 +1136,7 @@ func Destination(pkt []byte) (netip.Addr, bool) {
 func (d *Desk) LaneOf(addr netip.Addr) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.table.laneOf(addr.Unmap(), d.opt.Now())
+	return d.table.laneOf(addr.Unmap(), d.opt().Now())
 }
 
 // DropAnswers lets go of the answers kept (cache.go). A lane set to another
@@ -1109,7 +1164,7 @@ func (d *Desk) Try(name string) (verdict, by string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := d.opt.Now()
+	now := d.opt().Now()
 	for _, look := range []struct {
 		m   map[string]class
 		key string
@@ -1157,7 +1212,7 @@ type Memory struct {
 func (d *Desk) Remember() (Memory, uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := d.opt.Now()
+	now := d.opt().Now()
 	var m Memory
 	for _, from := range []struct {
 		src map[string]class
@@ -1182,7 +1237,7 @@ func (d *Desk) Remember() (Memory, uint64) {
 func (d *Desk) Recall(m Memory) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := d.opt.Now()
+	now := d.opt().Now()
 	took := 0
 	for _, from := range []struct {
 		src []Sorted

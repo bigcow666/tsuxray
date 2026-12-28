@@ -72,7 +72,9 @@ String nodeSummary(Map<String, dynamic> n) {
     '${n['server'] ?? ''}',
     transport,
     if (look.isNotEmpty)
-      tr('as a visit to {site}', {'site': n['sni']})
+      '${n['sni'] ?? ''}'.isEmpty
+          ? tr('as a visit to a site')
+          : tr('as a visit to {site}', {'site': n['sni']})
     else if (n['obfs'] == true)
       tr('obfuscated'),
   ].join(' · ');
@@ -83,17 +85,20 @@ String nodeSummary(Map<String, dynamic> n) {
 String? nodeProblem(Map<String, dynamic> n) {
   final name = '${n['name'] ?? ''}'.trim();
   final server = '${n['server'] ?? ''}'.trim();
-  final look = '${n['look'] ?? ''}';
   if (name.isEmpty) return tr('A server needs a name.');
   final port = int.tryParse(server.substring(server.lastIndexOf(':') + 1));
   if (!server.contains(':') || port == null || port <= 0 || port > 65535) {
     return tr('The address is host:port, as in example.org:443.');
   }
-  if (look.isNotEmpty && '${n['sni'] ?? ''}'.trim().isEmpty) {
-    return tr('Name the site to visit.');
-  }
   return null;
 }
+
+/// What there is to say of the site a visit goes to, [cut] being those that
+/// the network does not let through.
+String siteHelp(Object? site, Object? cut) =>
+    cut is List && cut.contains('${site ?? ''}'.trim())
+        ? tr('The network cuts this one off: another is visited.')
+        : tr('Empty: chosen, and changed where the network cuts it off.');
 
 /// What a session can be dressed as: one of these, since the last leaves the
 /// obfuscation nothing to hide.
@@ -124,8 +129,13 @@ class SettingsView extends StatefulWidget {
 
   /// yamabiko is a service of Windows, whose control address is its own.
   final bool service;
+  final bool readOnly;
   const SettingsView(
-      {super.key, required this.api, this.service = false, this.onSaved});
+      {super.key,
+      required this.api,
+      this.service = false,
+      this.readOnly = false,
+      this.onSaved});
   @override
   State<SettingsView> createState() => _SettingsViewState();
 }
@@ -180,6 +190,14 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   void dispose() {
     _raw.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(SettingsView old) {
+    super.didUpdateWidget(old);
+    if (old.readOnly && !widget.readOnly && !edited) {
+      _rawMode ? _enterRaw() : _load();
+    }
   }
 
   void _tell(String note, {required bool ok}) => setState(() {
@@ -456,7 +474,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       final note = await send();
       if (!widget.api.afar) widget.onSaved?.call();
       if (!mounted) return;
-      _tell(note.isEmpty ? tr('saved') : note, ok: true);
+      _tell(saidOfSave(note), ok: true);
       if (reload) await _load(keepNote: true);
     } catch (e) {
       if (!mounted) return;
@@ -608,9 +626,10 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     final reload = busy ? null : (_rawMode ? _enterRaw : _load);
     // A form that was never read has nothing to send: saved, it would write a
     // file of its blanks over the real one.
-    final save = busy || (_rawMode ? !_rawLoaded : _loads == 0)
-        ? null
-        : (_rawMode ? _saveRaw : _save);
+    final save =
+        busy || widget.readOnly || (_rawMode ? !_rawLoaded : _loads == 0)
+            ? null
+            : (_rawMode ? _saveRaw : _save);
     return Keys(
       save: save,
       child: Padding(
@@ -697,6 +716,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 padding: const EdgeInsets.all(12),
                 child: TextField(
                   controller: _raw,
+                  readOnly: widget.readOnly,
                   expands: true,
                   maxLines: null,
                   style: const TextStyle(
@@ -738,17 +758,20 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             alignment: Alignment.topLeft,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 860),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: switch (_section) {
-                    SettingsSection.servers => _servers(),
-                    SettingsSection.routing => _routing(),
-                    SettingsSection.names => _names(),
-                    SettingsSection.mode => _mode(),
-                    SettingsSection.wire => _wire(),
-                    SettingsSection.repair => _repair(),
-                    SettingsSection.upkeep => _upkeep(),
-                  }),
+              child: ReadOnly(
+                on: widget.readOnly,
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: switch (_section) {
+                      SettingsSection.servers => _servers(),
+                      SettingsSection.routing => _routing(),
+                      SettingsSection.names => _names(),
+                      SettingsSection.mode => _mode(),
+                      SettingsSection.wire => _wire(),
+                      SettingsSection.repair => _repair(),
+                      SettingsSection.upkeep => _upkeep(),
+                    }),
+              ),
             ),
           ),
         ],
@@ -988,11 +1011,13 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   Future<void> _editNode([int? at]) async {
     final spec = await showDialog<Map<String, dynamic>>(
         context: context,
-        builder: (c) =>
-            NodeDialog(initial: at == null ? null : _nodes[at], taken: {
-              for (var i = 0; i < _nodes.length; i++)
-                if (i != at) '${_nodes[i]['name']}'
-            }));
+        builder: (c) => NodeDialog(
+                initial: at == null ? null : _nodes[at],
+                cut: _f['look_cut'],
+                taken: {
+                  for (var i = 0; i < _nodes.length; i++)
+                    if (i != at) '${_nodes[i]['name']}'
+                }));
     if (spec == null || !mounted) return;
     setState(() {
       if (at == null) {
@@ -1504,6 +1529,12 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                     'through the tunnel, its IPv6 address follows after a '
                     'comma: 10.9.0.2/24,fd09::2/64.'),
                 hint: '10.9.0.2/24'),
+            _switch(
+                'let_in',
+                tr('Let connections in'),
+                tr('From the other clients of a server that lets its clients '
+                    'reach each other. Off, nothing at the server\'s side can '
+                    'open a connection to this machine.')),
             _text('tun', tr('Name'), null, hint: 'yamabiko0'),
             _number(
                 'tun_mtu',
@@ -1546,9 +1577,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               _switch(
                   'streams_udp',
                   tr('UDP as datagrams on streams'),
-                  tr('For games and calls: on a path that loses, more of them '
-                      'arrive, and sooner. Needs an exit newer than 310.34; '
-                      'leave it off with an older one.')),
+                  tr('For an exit that cannot forward UDP itself. As fast as '
+                      'without, but games and calls rarely connect straight '
+                      'to the other side. Needs an exit newer than 312.25.')),
               _switch(
                   'streams_http3',
                   tr('Let HTTP/3 through'),
@@ -1613,8 +1644,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             }),
           if (disguise == 'look')
             _text('look_name', tr('Site'),
-                tr('A real one with HTTP/3 that opens without the tunnel.'),
-                hint: 'www.example.org'),
+                siteHelp(_f['look_name'], _f['look_cut']),
+                hint: tr('Automatic')),
         ]),
       Group(title: tr('Paths and sessions'), children: [
         _number(
@@ -2116,7 +2147,8 @@ class NodeDialog extends StatefulWidget {
 
   /// The names the other servers have.
   final Set<String> taken;
-  const NodeDialog({super.key, this.initial, this.taken = const {}});
+  final Object? cut;
+  const NodeDialog({super.key, this.initial, this.taken = const {}, this.cut});
 
   @override
   State<NodeDialog> createState() => _NodeDialogState();
@@ -2251,9 +2283,8 @@ class _NodeDialogState extends State<NodeDialog> {
                 ),
                 if (_disguise == 'look')
                   _field('sni', tr('Site'),
-                      hint: 'www.example.org',
-                      helper: tr(
-                          'A real one with HTTP/3 that opens without the tunnel.')),
+                      hint: tr('Automatic'),
+                      helper: siteHelp(_n['sni'], widget.cut)),
                 if (_problem != null)
                   Text(_problem!,
                       key: const ValueKey('node-problem'),

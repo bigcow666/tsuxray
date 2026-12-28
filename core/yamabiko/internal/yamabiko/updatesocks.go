@@ -27,11 +27,22 @@ import (
 // streams (the exit opens the connection).
 type updateSocks struct {
 	dialer socks.Dialer
+	// runCtx is the Android TUN run's context (3855): the
+	// listener's life is tied to the run, not to
+	// context.Background() at control registration, so a run
+	// ending closes it even if a reference leaked.
+	runCtx context.Context
 
 	mu     sync.Mutex
 	ln     net.Listener
 	cancel context.CancelFunc
 	refs   int
+	// leases: client nonces holding a reference. A start whose
+	// success response is lost can be released by nonce
+	// (stop?lease=) without touching other holders, and a
+	// retried start with the same nonce does not double-count
+	// (3855 reference-leak fix).
+	leases map[string]bool
 }
 
 // errNoStreamDialer is the fallback when the session carries no streams
@@ -43,7 +54,7 @@ func (d errDialer) DialContext(context.Context, string, string) (net.Conn, error
 	return nil, d.err
 }
 
-func newUpdateSocks(client any) *updateSocks {
+func newUpdateSocks(client any, runCtx context.Context) *updateSocks {
 	d := streamDialer{fallback: errDialer{
 		errors.New("yamabiko: update socks needs tunnel streams (TCP transport carries none)")}}
 	if so, ok := client.(streamOpener); ok {
@@ -52,28 +63,73 @@ func newUpdateSocks(client any) *updateSocks {
 	if do, ok := client.(datagramOpener); ok {
 		d.udp = do
 	}
-	return &updateSocks{dialer: d}
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	return &updateSocks{dialer: d, runCtx: runCtx, leases: make(map[string]bool)}
 }
 
 // start opens the listener on first use and returns its port.
 func (u *updateSocks) start(ctx context.Context) (int, error) {
+	return u.startLease("")
+}
+
+// startLease is start under a client nonce: the same nonce
+// starting twice holds one reference, and stopLease(nonce)
+// releases exactly that one. Empty nonce: a plain reference.
+func (u *updateSocks) startLease(lease string) (int, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.leases == nil {
+		u.leases = make(map[string]bool)
+	}
+	if lease != "" && u.leases[lease] && u.ln != nil {
+		return u.ln.Addr().(*net.TCPAddr).Port, nil
+	}
 	if u.ln != nil {
 		u.refs++
+		if lease != "" {
+			u.leases[lease] = true
+		}
 		return u.ln.Addr().(*net.TCPAddr).Port, nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	parent := u.runCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(parent)
 	u.ln, u.cancel, u.refs = ln, cancel, 1
+	if lease != "" {
+		u.leases[lease] = true
+	}
 	srv := socks.NewServer(ln, u.dialer)
 	go func() { _ = srv.Run(runCtx) }()
 	port := ln.Addr().(*net.TCPAddr).Port
 	log.Printf("yamabiko: update socks temporary inbound on 127.0.0.1:%d (app updates via tunnel)", port)
 	return port, nil
+}
+
+// stopLease releases the reference lease holds, if any; an
+// unknown lease releases nothing (a start that never landed
+// must not close another holder's listener).
+func (u *updateSocks) stopLease(lease string) {
+	if lease == "" {
+		u.stop()
+		return
+	}
+	u.mu.Lock()
+	held := u.leases[lease]
+	if held {
+		delete(u.leases, lease)
+	}
+	u.mu.Unlock()
+	if held {
+		u.stop()
+	}
 }
 
 // stop drops one reference; the last one closes the listener.
@@ -88,6 +144,7 @@ func (u *updateSocks) stop() {
 		_ = u.ln.Close()
 		log.Printf("yamabiko: update socks temporary inbound closed")
 		u.ln, u.cancel = nil, nil
+		u.leases = make(map[string]bool)
 	}
 }
 
@@ -99,6 +156,7 @@ func (u *updateSocks) closeAll() {
 		u.cancel()
 		_ = u.ln.Close()
 		u.ln, u.cancel, u.refs = nil, nil, 0
+		u.leases = make(map[string]bool)
 	}
 }
 
@@ -107,7 +165,7 @@ func (u *updateSocks) closeAll() {
 // have their own SOCKS inbound or the TUN carries the app).
 var updateSocksHook *updateSocks
 
-func registerUpdateSocks(mux *http.ServeMux, ctx context.Context) {
+func registerUpdateSocks(mux *http.ServeMux) {
 	u := updateSocksHook
 	if u == nil {
 		return
@@ -117,7 +175,7 @@ func registerUpdateSocks(mux *http.ServeMux, ctx context.Context) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		port, err := u.start(ctx)
+		port, err := u.startLease(r.URL.Query().Get("lease"))
 		if err != nil {
 			http.Error(w, fmt.Sprintf("update socks: %v", err), http.StatusInternalServerError)
 			return
@@ -130,7 +188,7 @@ func registerUpdateSocks(mux *http.ServeMux, ctx context.Context) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		u.stop()
+		u.stopLease(r.URL.Query().Get("lease"))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})

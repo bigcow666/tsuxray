@@ -16,6 +16,19 @@ mixin Editing<T extends StatefulWidget> on State<T> {
   bool get edited;
 }
 
+/// What is under it is there to be looked at while [on], and not to be changed.
+class ReadOnly extends StatelessWidget {
+  final bool on;
+  final Widget child;
+  const ReadOnly({super.key, required this.on, required this.child});
+
+  @override
+  Widget build(BuildContext context) => ExcludeFocus(
+      excluding: on,
+      child: AbsorbPointer(
+          absorbing: on, child: Opacity(opacity: on ? 0.6 : 1, child: child)));
+}
+
 /// The configuration as it is [now], with what differs between how a form was
 /// [read] and what it says since ([edited]) put into it.
 Map<String, dynamic> withChanges(Map<String, dynamic> now,

@@ -25,6 +25,8 @@ import android.content.res.ColorStateList;
 import android.view.Window;
 import android.view.WindowManager;
 import android.net.ConnectivityManager;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
@@ -249,8 +251,7 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_YAMABIKO = "yamabiko (313.05)";
-    private static final String VER_TSUBASA = "tsubasa (313.05)";
+    private static final String VER_TSUBASA = "tsubasa (313.33)";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -317,13 +318,8 @@ public class MainActivity extends Activity {
     private TextView xrayCoreStatus, yamaCoreStatus;
     private EditText xrayCustomUrl, yamaCustomUrl, gojniCustomUrl;
     private final List<String[]> xrayReleases = new ArrayList<>(); // tag, assetUrl, digest
-    private final List<String[]> yamaReleases = new ArrayList<>(); // tag, assetUrl, digest
     // TUN 集成核心 (.so) 与 SOCKS 核心分开存: 同一 release 两个资产独立选版。
-    private final List<String[]> gojniReleases = new ArrayList<>(); // tag, assetUrl, digest
-    private boolean yamaReleasesFetched = false;
     // 核心列表拉取防重入/防旧结果覆盖: 代次递增, 迟到线程结果作废。
-    private volatile int yamaFetchGen = 0;
-    private volatile boolean yamaFetching = false;
     private Switch tunSwitch;
     private Switch smartDnsSwitch;
     private Switch bootSwitch;
@@ -390,6 +386,7 @@ public class MainActivity extends Activity {
     private volatile String cachedSpeed = "↑--\n↓--";
     private volatile long cachedSpeedAt = 0;
     private volatile boolean speedWarmupScheduled = false;
+    private volatile long speedWarmupLastAt = 0;
     // 隧道延迟只靠 control stats (tsubasa 恒集成 TUN 无 SOCKS
     // 监听, 不做 SOCKS 探针兜底)。
     private volatile boolean controlRttValid = false;
@@ -444,13 +441,10 @@ public class MainActivity extends Activity {
     }
     // 每轨上/下文字 (3847): 活跃轨有值钳 0..100 真数;
     // 未用/已死轨显 -- 不挂陈旧值, 无样本显 -- 不假 0。
-    static String pathLossText(boolean active, double up, double down) {
-        if (!active) return "上-- 下--";
-        String u = Double.isNaN(up) ? "--"
-                : pctText(Math.max(0, Math.min(100, up * 100)));
-        String d = Double.isNaN(down) ? "--"
-                : pctText(Math.max(0, Math.min(100, down * 100)));
-        return "上" + u + " 下" + d;
+    // 实现在 LossFormulas (纯类可单测): 只入站轨下行照显。
+    static String pathLossText(boolean active, boolean activeIn,
+            double up, double down) {
+        return LossFormulas.pathLossText(active, activeIn, up, down);
     }
     private static final class LossSample {
         long t, delivered, recovered, sentTotal;
@@ -583,7 +577,7 @@ public class MainActivity extends Activity {
         // 才能进 rebuildLogView。
         LogBus.init(this);
         LogBus.add("[版本] TsuXray 0.2.0.2 (" + Diagnostics.INTERNAL_BUILD
-                + " 本地包 · 核心 313.05)");
+                + " 本地包 · 核心 313.33)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -795,7 +789,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("核心 313.05，服务端需用户自行同步升级到 313.05（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
+        TextView coreNote = text("核心 313.33，服务端需用户自行同步升级到 313.33（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -1080,22 +1074,6 @@ public class MainActivity extends Activity {
         return v;
     }
 
-    private Button bigActionButton(String s) {
-        Button b = new Button(this);
-        b.setText(s);
-        b.setTextSize(16 * uiScale);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(Color.WHITE);
-        b.setBackground(rounded(BTNBG, dp(12)));
-        b.setMinHeight(dp(54));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.leftMargin = dp(4);
-        lp.rightMargin = dp(4);
-        lp.bottomMargin = dp(8);
-        b.setLayoutParams(lp);
-        return b;
-    }
 
     private View buildNodesPage() {
         LinearLayout page = new LinearLayout(this);
@@ -2723,7 +2701,7 @@ public class MainActivity extends Activity {
                 summary = summary.substring(typeLabel.length() + 3);
             if ("tsubasa".equals(nodeType(n))) {
                 summary += "\nFEC " + (nodeFec(n) ? "开" : "关")
-                        + " · 握手伪装 " + DISGUISE_LABELS[nodeDisguise(n)]
+                        + " · 握手伪装 " + disguiseDisplay(n)
                         + " · Copa " + (nodeCc(n) ? "开" : "关")
                         + " · " + nodeTransport(n)
                         + advSummaryBits(n);
@@ -3377,7 +3355,7 @@ public class MainActivity extends Activity {
         styleEditSpinner(nodeDisguiseSpinner);
         editRow(tunnelForm, "握手伪装", nodeDisguiseSpinner);
         EditText nodeLookNameEdit = input(old == null ? ""
-                : nodeLookName(old), "必填，自己填域名");
+                : nodeLookName(old), "可空，空=核心自动选站（313.33 服务端）");
         styleEditInput(nodeLookNameEdit);
         LinearLayout disguiseNameBox = editRow(tunnelForm,
                 "伪装域名", nodeLookNameEdit);
@@ -3672,7 +3650,7 @@ public class MainActivity extends Activity {
                                             : dNow == 3
                                                     ? "look = \"tls\"\n" : "")
                                     + (dNow == 1 || dNow == 3
-                                            ? "# look-name = \"\"  # 伪装域名必填，自己填\n"
+                                            ? "# look-name = \"\"  # 伪装域名可空，空=核心自动选站\n"
                                             : "")
                                     + "\n[fec]\nenabled = true\n\n[obfs]\n"
                                     + "enabled = " + (dNow == 2)
@@ -4170,9 +4148,9 @@ public class MainActivity extends Activity {
                                     advTomlText, "look-name");
                             if (lookName.isEmpty()) lookName =
                                     adv.optString("look-name", "").trim();
-                            if (lookName.isEmpty())
-                                throw new Exception(
-                                        "look 开时必须填 look-name");
+                            // 313.33: look-name 可空, 空=核心从16个
+                            // 站点自动选, 被拦自动换名+端口
+                            // (服务端须 Linux+313.33); 填了照旧。
                             if (!"quic".equals(look)
                                     && !"tls".equals(look))
                                 throw new Exception("look 只支持 "
@@ -4414,7 +4392,9 @@ public class MainActivity extends Activity {
             JSONObject pa = arr.optJSONObject(i);
             if (pa == null) continue;
             boolean dead = pa.optBoolean("dead", false);
-            boolean active = pa.optBoolean("active", false) && !dead;
+            boolean activeOut = pa.optBoolean("active", false) && !dead;
+            boolean activeIn = pa.optBoolean("active_in", false) && !dead;
+            boolean active = activeOut || activeIn;
             if (active) activeCount++;
             int id = pa.optInt("id", i);
             if (reuse) {
@@ -4447,7 +4427,7 @@ public class MainActivity extends Activity {
                 // 每轨上 (loss) / 下 (recv_loss) 线路丢包,
                 // 未用/无样本 -- (3847)。
                 setTextIfChanged((TextView) row.getChildAt(4),
-                        pathLossText(active, upLossOf(pa), downLossOf(pa)));
+                        pathLossText(activeOut, activeIn, upLossOf(pa), downLossOf(pa)));
                 continue;
             }
             LinearLayout row = new LinearLayout(this);
@@ -4496,7 +4476,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(rtt);
             // 每轨上/下线路丢包, 未用/无样本 -- (3847)。
-            TextView loss = text(pathLossText(active, upLossOf(pa), downLossOf(pa)),
+            TextView loss = text(pathLossText(activeOut, activeIn, upLossOf(pa), downLossOf(pa)),
                     11, SUB, false);
             loss.setTypeface(Typeface.MONOSPACE);
             loss.setGravity(Gravity.END);
@@ -4831,8 +4811,27 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleSpeedWarmup(boolean forceControl) {
-        // 不再单独补查速度: dl 未出数时 700ms 快查的下一份统一
-        // 取数即算出速度差分, 出数后稳态 5 秒一份。
+        // 3855 修忙循环: 原 post 立即执行, pollStatus 在
+        // lastTunUp<0 时又 schedule, 标志在 runnable 开头清掉,
+        // 于是 UI 线程自旋补查 (已证第一浪费)。现只排一次、
+        // 按 700ms 快查节奏 postDelayed、快查窗 15 秒封顶
+        // (HomePollPolicy.warmupDelayMs); 首个差分 dt>=700ms
+        // 不尖峰。封顶后靠稳态 tick, 不空转。
+        if (speedWarmupScheduled) return;
+        if (curTab != 0 || !activityResumed) return;
+        long now = System.currentTimeMillis();
+        if (fastEpisodeStartAt <= 0) fastEpisodeStartAt = now;
+        long delay = HomePollPolicy.warmupDelayMs(
+                fastEpisodeStartAt, now, speedWarmupLastAt);
+        if (delay < 0) return;
+        speedWarmupScheduled = true;
+        statusHandler.postDelayed(() -> {
+            speedWarmupScheduled = false;
+            speedWarmupLastAt = System.currentTimeMillis();
+            if (curTab != 0 || !activityResumed) return;
+            if (forceControl) lastControlPollAt = 0;
+            pollStatus();
+        }, delay);
     }
 
     // 主页数字同步回填缓存: 回前台/回主页/门控等待/control
@@ -4846,10 +4845,13 @@ public class MainActivity extends Activity {
         // 显最近真实窗口数, 保留到切节点/停止清零, 不按
         // 10 秒过期抹掉; 开始没有最近数才显 0%。不是
         // 累计率, 不冻早期高占比。
+        // cachedLossAt==0 是开始/已清, 不是永鲜 (3855):
+        // 无真数时刻的缓存按过期处理显 0%, 与 dlShownOrRecent
+        // 的 MAX_VALUE 年龄口径一致。
         boolean lossFresh = cachedLoss != null
                 && !"--".equals(cachedLoss)
-                && (cachedLossAt == 0
-                    || now - cachedLossAt <= LossFormulas.RECENT_TTL_MS);
+                && cachedLossAt > 0
+                && now - cachedLossAt <= LossFormulas.RECENT_TTL_MS;
         setTextIfChanged(lossView,
                 lossFresh ? statText(cachedLoss) : "0%");
         setTextIfChanged(recoveredView,
@@ -4891,14 +4893,24 @@ public class MainActivity extends Activity {
             long tx = TrafficStats.getUidTxBytes(uid);
             String up = "--", down = "--";
             boolean hadBase = lastRx >= 0;
-            if (hadBase && rx >= lastRx && tx >= lastTx && now > lastTime) {
-                long dtMs = now - lastTime;
+            long dtMs = now - lastTime;
+            if (hadBase && rx >= lastRx && tx >= lastTx
+                    && HomePollPolicy.speedDtOk(dtMs)) {
                 down = formatSpeedMBps(rx - lastRx, dtMs);
                 up = formatSpeedMBps(tx - lastTx, dtMs);
             }
-            lastRx = rx; lastTx = tx; lastTime = now;
-            speed = "↑" + up + "\n↓" + down;
-            cachedSpeed = speed; cachedSpeedAt = now;
+            // dt 太小不算速度也不换基线 (3855): 差分攒到
+            // >=250ms 再算, 首速不尖峰。倒退/首样本才换基线。
+            if (!hadBase || rx < lastRx || tx < lastTx
+                    || dtMs >= HomePollPolicy.SPEED_MIN_DT_MS) {
+                lastRx = rx; lastTx = tx; lastTime = now;
+            } else if (now - cachedSpeedAt <= 10000) {
+                speed = cachedSpeed;
+            }
+            if (speed == null) {
+                speed = "↑" + up + "\n↓" + down;
+                cachedSpeed = speed; cachedSpeedAt = now;
+            }
             if (!hadBase) scheduleSpeedWarmup(false);
         } else {
             lastRx = -1; lastTx = -1;
@@ -4983,6 +4995,7 @@ public class MainActivity extends Activity {
             boolean dlShownNow = false; // 本轮 dl 三数是否真出数
             boolean dlFreshNow = false; // 本轮真新数 (非最近保留)
             boolean lossSampleFresh = false; // 本轮 stats 真样本才给丢包缓存续命
+            boolean statsFresh = false; // 本轮 stats 在场 (不要求 dl_expected)
             long diagDelivered = 0, diagRecovered = 0;
             JSONArray pathsArr = null;
             String pathsSig = "";
@@ -5039,6 +5052,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 JSONObject stats = root.optJSONObject("stats");
+                statsFresh = stats != null;
                 if (stats == null && statusDiagDue("stats-missing")) {
                     statusDiag("stats-missing",
                             "延迟诊断: control /status 无 stats, 原始响应="
@@ -5080,7 +5094,8 @@ public class MainActivity extends Activity {
                         if (hadTunBase && !rollback
                                 && (bu > lastTunUp || bd > lastTunDown))
                             homeTrafficAt = tNow;
-                        if (hadTunBase && !rollback && dt > 0 && dt <= 15000
+                        if (hadTunBase && !rollback
+                                && HomePollPolicy.speedDtOk(dt)
                                 && epoch == statsEpoch) {
                             final String sp = "↑" + formatSpeedMBps(bu - lastTunUp, dt)
                                     + "\n↓" + formatSpeedMBps(bd - lastTunDown, dt);
@@ -5093,7 +5108,13 @@ public class MainActivity extends Activity {
                             hadTunBase = false;
                             runOnUiThread(() -> { if (curTab == 0) setSpeedText(cachedSpeed); });
                         }
-                        lastTunUp = bu; lastTunDown = bd; lastTunTime = tNow;
+                        // dt<250ms 保留旧基线攒差分 (3855 首速
+                        // 不尖峰); 倒退/过长/首样本才换基线。
+                        if (!hadTunBase || rollback || dt > 15000
+                                || dt >= HomePollPolicy.SPEED_MIN_DT_MS) {
+                            lastTunUp = bu; lastTunDown = bd;
+                            lastTunTime = tNow;
+                        }
                         // 首样本只有基线: 下一份取数 (dl 未出数
                         // 时 700ms 快查) 算速度差分。
                         if (!hadTunBase && epoch == statsEpoch) {
@@ -5170,7 +5191,8 @@ public class MainActivity extends Activity {
                         loss = shown[0];
                         recoveredText = shown[1];
                         residualText = shown[2];
-                        dlShownNow = true;
+                        // dlShownNow 只认本轮真新数: 显最近值不算出数,
+                        // 否则快查提前结束等满窗 (3854)。
                     }
                     // 每轨上/下丢包为核心衰减值原样渲染/缓存 (3844)。
                     if (paths != null) { pathsArr = paths; pathsSig = pathsSignature(paths); }
@@ -5223,7 +5245,8 @@ public class MainActivity extends Activity {
                     loss = shown[0];
                     recoveredText = shown[1];
                     residualText = shown[2];
-                    dlShownNow = true;
+                    // dlShownNow 只认本轮真新数: 显最近值不算出数,
+                        // 否则快查提前结束等满窗 (3854)。
                     uplinkText = null;
                 }
                 if (statusDiagDue("control-error:" + e.getClass().getSimpleName()))
@@ -5254,11 +5277,20 @@ public class MainActivity extends Activity {
                 loss = shown[0];
                 recoveredText = shown[1];
                 residualText = shown[2];
-                dlShownNow = true;
+                // dlShownNow 只认本轮真新数: 显最近值不算出数,
+                        // 否则快查提前结束等满窗 (3854)。
                 uplinkText = null;
             }
             homeDlShown = dlShownNow;
-            if (!"--".equals(rtt) || !"--".equals(loss))
+            // 过期时刻只由本轮真样本续命: 报错时 rtt/paths 是
+            // 缓存回填, 照它续命会让 stale 永不过期。
+            // 过期续命认本轮真 stats, 不要求 dl_expected
+            // (3855): 无 dl 字段的旧核心 rtt/paths/bytes 照样
+            // 新鲜, 只认 dl 会让缓存 10 秒后被误清。丢包最近数
+            // 的续命仍只认 dlFreshNow (下面), 不混。
+            if (statsFresh
+                    && (!"--".equals(rtt) || !"--".equals(loss)
+                        || pathsArr != null))
                 cachedStatsAt = System.currentTimeMillis();
             final String lossF = loss;
             final String recoveredF = recoveredText;
@@ -5347,6 +5379,7 @@ public class MainActivity extends Activity {
         cachedRtt = "--"; cachedStatsAt = 0; cachedLossAt = 0;
         lastTunUp = -1; lastTunDown = -1; lastTunTime = 0;
         lastRx = -1; lastTx = -1;
+        speedWarmupLastAt = 0;
         cachedSpeed = "↑--\n↓--"; cachedSpeedAt = 0;
         setSpeedText(cachedSpeed);
         lastControlPollAt = 0;
@@ -6258,7 +6291,11 @@ public class MainActivity extends Activity {
             LogBus.add("FEC target=" + effFec[0] + " (" + effFec[1]
                     + ", 残余丢包预算)"
                     + (!logLook.isEmpty() && !"none".equals(logLook)
-                            ? ", look=" + logLook + " 伪装 (obfs 关, 不共用)"
+                            ? ", look=" + logLook + " 伪装"
+                                    + (nodeLookName(n).trim().isEmpty()
+                                            ? "·自动选站 (空名, 核心挑站)"
+                                            : "·指定域名")
+                                    + " (obfs 关, 不共用)"
                             : nodeObfs(n)
                                     ? ", obfs 开 (313 默认伪装, 不写 prefix)"
                                     : ", obfs 关")
@@ -7240,6 +7277,17 @@ i.putExtra("integrated", tsu);
         return nodeObfs(n) ? 2 : 0;
     }
 
+    // 节点列表伪装标识: look 开时区分自动选站 (空名) 与指定
+    // 域名, 不显示空白/未知, 更不误标 obfs。
+    private static String disguiseDisplay(JSONObject n) {
+        int d = nodeDisguise(n);
+        String label = DISGUISE_LABELS[d];
+        if (d == 1 || d == 3)
+            label += nodeLookName(n).trim().isEmpty()
+                    ? "·自动选站" : "·指定域名";
+        return label;
+    }
+
     // Copa 拥塞控制 (cc): 官方实验功能默认关, 要服务端同步 -cc 两端都开。
     private static boolean nodeCc(JSONObject n) {
         Boolean b = advTomlBool(n, "cc.enabled");
@@ -7351,29 +7399,32 @@ i.putExtra("integrated", tsu);
             case "server":
             case "tun-addr":
             case "tun":
-            case "failover": // 已删死参数: 旧配置迁移忽略不写出
-            case "diag":
-            case "tcp-sni": // 312 TCP 通道已删, 核心读而不不用
-            case "tcp-insecure":
-            case "sni": // 旧链接/TOML 残留, 迁移忽略不拒
             case "mode": // knownKeys 有, 但 adapter/proxy 由 App 定
                 return true;
             default:
-                return false;
+                // 死键 (transport 除外: 粘贴 transport 是真键)
+                // 整份粘贴时去掉, 迁移忽略不拒。
+                return DEAD_ADV_KEYS.contains(key)
+                        && !"transport".equals(key);
         }
     }
 
-    // 旧 adv 死键 (导入/存量迁移忽略不拒, 不写出): 核心
-    // knownKeys 里 tcp-sni/tcp-insecure/cc.compete 是读而不
-    // 用 (yamabiko main.go 实锤), failover/diag 已删, sni 是
-    // 旧 TCP 通道残留, transport 由节点表单单写不存 adv。
+    // 死键唯一名单 (3854 去重: isDeadAdvKey/身份键/校验提醒
+    // 共用这一份, 不再各写一份漂移)。旧 adv 死键 (导入/存量
+    // 迁移忽略不拒, 不写出): 核心 knownKeys 里
+    // tcp-sni/tcp-insecure/cc.compete 是读而不用 (yamabiko
+    // main.go 实锤), failover/diag 已删, sni 是旧 TCP 通道
+    // 残留, transport 由节点表单单写不存 adv (但粘贴里的
+    // transport 是真键, 不是身份键, 见 isAdvIdentityKey)。
     // streams.http3 不是死键: 粘贴优先决定拒绝 QUIC 开关
     // 有效值; adv 存量值不写出 (advLines 跳过, 防重复键)。
+    private static final java.util.Set<String> DEAD_ADV_KEYS =
+            new HashSet<>(java.util.Arrays.asList(
+                    "tcp-sni", "tcp-insecure", "cc.compete",
+                    "failover", "diag", "sni", "transport"));
+
     private static boolean isDeadAdvKey(String k) {
-        return "tcp-sni".equals(k) || "tcp-insecure".equals(k)
-                || "cc.compete".equals(k) || "failover".equals(k)
-                || "diag".equals(k) || "sni".equals(k)
-                || "transport".equals(k);
+        return DEAD_ADV_KEYS.contains(k);
     }
 
     // 桌面参数 (3848 审计): 官方键, 桌面 yamabiko 生效, 安卓
@@ -7494,7 +7545,7 @@ i.putExtra("integrated", tsu);
             String full = section.isEmpty() ? key : section + "." + key;
             if ("cc.compete".equals(full)) continue; // 死参数不写出
             // streams.http3 粘贴保留: 粘贴优先于拒绝 QUIC 开关。
-            // 粘贴的 obfs.prefix=tls 同样删 (313.05 迁移)。
+            // 粘贴的 obfs.prefix=tls 同样删 (313.33 迁移)。
             if ("obfs.prefix".equals(full)) {
                 String dv = ViaGuard.decodeValue(
                         line.substring(eq + 1));
@@ -7694,7 +7745,7 @@ i.putExtra("integrated", tsu);
             // streams.http3 只由拒绝 QUIC 开关/粘贴写, adv 存量
             // 值不写出防同段重复键与双参数冲突。
             if ("streams.http3".equals(key)) continue;
-            // 存量 obfs.prefix=tls 不写出 (313.05 官方要求删:
+            // 存量 obfs.prefix=tls 不写出 (313.33 官方要求删:
             // 每 UDP 包可识别); prefix=none 是用户显式选择保留。
             if ("obfs.prefix".equals(key)
                     && "tls".equalsIgnoreCase(advVal(node, key).trim()))
@@ -7767,7 +7818,7 @@ i.putExtra("integrated", tsu);
             "route.domestic", "route.direct", "route.rules",
             "route.refresh", "route.ipv6", "route.split", "dns",
             "apps.enabled", "apps.smart-dns", "apps.direct",
-            "apps.smart", "apps.proxy", "transport",
+            "apps.smart", "apps.proxy", "transport", "let-in",
             "socks-listen", "reorder", "reorder-hold",
             "reorder-depth", "paths",
             "subscription.url", "subscription.updated",
@@ -7837,6 +7888,24 @@ i.putExtra("integrated", tsu);
             }
         }
         String section = "";
+        // 核心口径 (domesticOf): china-direct 只要出现 (含
+        // false) 且 domestic 非空才拒; domestic="" 出现不拒。
+        // 原 adv 两边都按非空判 + TOML 两边都按出现判, 会把
+        // china-direct + domestic="" 误拒 (3855)。
+        // 粘贴同键覆盖 adv (advLines 跳过被粘贴写的键): adv
+        // 值被粘贴 domestic="" 覆盖时不算数, 否则误拒。
+        JSONObject tomlNode = new JSONObject();
+        tomlNode.put("advToml", toml);
+        tomlNode.put("advMode", "both");
+        boolean seenChinaDirect = adv != null
+                && adv.has("route.china-direct")
+                && !adv.optString("route.china-direct", "")
+                        .trim().isEmpty()
+                && !advTomlHasKey(tomlNode, "route.china-direct");
+        boolean seenDomestic = adv != null
+                && !adv.optString("route.domestic", "")
+                        .trim().isEmpty()
+                && !advTomlHasKey(tomlNode, "route.domestic");
         for (String raw : normalizeAdvToml(toml, false).split("\n")) {
             String line = raw.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
@@ -7870,6 +7939,10 @@ i.putExtra("integrated", tsu);
                         ? "高级 TOML 没有 hello 键 (核心只认链接 "
                                 + "hello=browser): 请开节点表单"
                                 + "「浏览器握手 hello」开关"
+                        : full.startsWith("mesh.")
+                        ? "高级 TOML " + full + " 是组网 (mesh) 参数: "
+                                + "核心认识, 但 App 未启用组网, "
+                                + "已拒绝保存 (填了也不会生效)"
                         : "高级 TOML 未知键: " + full
                                 + " (核心不认, 已拒绝保存)");
             if (v.startsWith("'"))
@@ -7900,6 +7973,17 @@ i.putExtra("integrated", tsu);
                             + v + " (只支持 udp/faketcp/faketcp-auto, "
                             + "旧 tcp/auto 自动迁移 udp)");
             }
+            if (full.equals("route.china-direct")) seenChinaDirect = true;
+            if (full.equals("route.domestic")) {
+                String dv0 = ViaGuard.decodeValue(v);
+                if (dv0 != null && !dv0.trim().isEmpty())
+                    seenDomestic = true;
+            }
+            if (seenChinaDirect && seenDomestic)
+                throw new Exception("高级 TOML route.china-direct 与 "
+                        + "route.domestic 不能同时填 (核心只认一个: "
+                        + "china-direct 是 domestic 的旧写法), "
+                        + "请只留一个");
             if (isDesktopAdvKey(full))
                 warn.add(full + " 是桌面参数, 安卓不生效");
             if (full.equals("cc.compete"))
@@ -7923,13 +8007,19 @@ i.putExtra("integrated", tsu);
     // 高级 TOML 单键坏值校验 (3848): 与核心 configvalidate
     // 同口径的能判的都判, 保存时就拒, 不等启动才失败。
     // 桌面参数也判 (粘贴整份官方配置时坏值照样指出)。
+    // 核心 internal/countries 国家表 (3855 同步, 239 码):
+    // route.domestic 只认表内码或 none, 与核心 domesticOf 一致。
+    private static final java.util.Set<String> DOMESTIC_COUNTRIES =
+            new HashSet<>(java.util.Arrays.asList(
+                    "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bw by bz ca cd cf cg ch ci ck cl cm cn co cr cu cv cw cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gt gu gw gy hk hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pr ps pt pw py qa re ro rs ru rw sa sb sc sd se sg si sk sl sm sn so sr ss st sv sx sy sz tc td tg th tj tk tl tm tn to tr tt tv tw tz ua ug us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw".split(" ")));
+
     private static void validateAdvValue(String full, String v)
             throws Exception {
         String dv = ViaGuard.decodeValue(v);
         String val = dv == null ? v : dv.trim();
         switch (full) {
             case "calibrate": case "pmtu": case "verbose":
-            case "reorder": case "route.china-direct":
+            case "reorder": case "route.china-direct": case "let-in":
             case "apps.enabled": case "names.enabled":
             case "names.auto": case "names.remember":
             case "gateway.enabled": case "fec.harq":
@@ -7985,6 +8075,18 @@ i.putExtra("integrated", tsu);
                     throw new Exception("高级 TOML route.ipv6 "
                             + "只支持 block/direct/tunnel, 当前 "
                             + val);
+                return;
+            case "route.domestic":
+                // 核心按国家表判 (countries.Has): 表外两字母
+                // (如 zz) 保存就拒, 不等核心启动才失败 (3855)。
+                // 表与核心 internal/countries 同步 (239 码)。
+                if (!val.isEmpty()
+                        && !val.equalsIgnoreCase("none")
+                        && !DOMESTIC_COUNTRIES.contains(
+                                val.toLowerCase(Locale.ROOT)))
+                    throw new Exception("高级 TOML route.domestic "
+                            + "须国家码如 cn/jp 或 none (核心国家表"
+                            + "无此码), 当前 " + val);
                 return;
             case "route.split":
                 if (!val.isEmpty() && !val.equals("system")
@@ -8256,16 +8358,14 @@ i.putExtra("integrated", tsu);
 
     // via/look 统一校验: 保存/导入/启动前/导出共用一处
     // (备份恢复走 sanitize 修正)。查 also、look 联动、
-    // look-name 必填、链密码一致。
+    // look-name 可空自动选站、链密码一致。
     private static void validateViaTransport(JSONObject n)
             throws Exception {
         if (n != null && "tsubasa".equals(nodeType(n))) {
             String look = nodeLook(n);
             validateLookTransport(look, effectiveTransport(n));
             String l = look.trim().toLowerCase(Locale.ROOT);
-            if (!l.isEmpty() && !"none".equals(l)
-                    && nodeLookName(n).trim().isEmpty())
-                throw new Exception("look 开时必须填 look-name");
+            // 313.33: look-name 可空自动选站, 不再必填。
             // look-name 黑名单只提醒不拦截 (li 定): 保存时
             // toast、启动时日志提醒, 此统一校验不拦。
         }
@@ -9111,8 +9211,16 @@ i.putExtra("integrated", tsu);
                         "tcp-insecure", "cc.compete", "failover",
                         "diag"}) p.remove(dead);
                 String tunAddr = p.optString("x-tun-addr", "").trim();
+                // 官方链接隧道地址是 ip= (tun-addr 写法可带 /24);
+                // x-tun-addr 是旧扩展名, 导入兼容, 导出改官方 ip=。
+                if (tunAddr.isEmpty()) {
+                    tunAddr = p.optString("ip", "").trim();
+                    int slash = tunAddr.indexOf('/');
+                    if (slash > 0) tunAddr = tunAddr.substring(0, slash);
+                }
                 if (!tunAddr.isEmpty()) parseTunAddr(tunAddr);
                 p.remove("x-tun-addr");
+                p.remove("ip");
                 // 节点 FEC target 覆盖: 官方链接无此参, x-fec-target
                 // 扩展 (官方忽略未知参); fec-target 别名兼容导入。
                 String linkFecTarget = p.optString("x-fec-target", "")
@@ -9249,20 +9357,15 @@ i.putExtra("integrated", tsu);
                     advFormToToml(advObj);
                 }
                 // 粘贴优先: look/look-name 先认 adv_toml, 其次 adv;
-                // look 缺 look-name 当场报 (含只有粘贴带 look 的链接)。
+                // look-name 可空=自动选站 (含只有粘贴带 look 的链接)。
                 String lk = advTomlTopValue(advToml, "look")
                         .toLowerCase(Locale.ROOT);
                 if (lk.isEmpty() && advEffective)
                     lk = advObj.optString("look", "").trim()
                             .toLowerCase(Locale.ROOT);
-                if (!lk.isEmpty() && !"none".equals(lk)) {
-                    String ln = advTomlTopValue(advToml, "look-name");
-                    if (ln.isEmpty() && advEffective)
-                        ln = advObj.optString("look-name", "").trim();
-                    if (ln.isEmpty())
-                        throw new Exception("链接 look 开但缺 "
-                                + "look-name/sni, 已拒绝导入");
-                }
+                // 313.33: look 开但无 look-name/sni = 自动选站
+                // (核心从16个站点挑, 被拦换名+端口), 合法导入,
+                // 不拒、不降 obfs; 节点列表标自动选站。
                 if (advObj.length() > 0) n.put("adv", advObj);
                 // look 与 obfs 不共用: look 开则 obfs 关。
                 if (!lk.isEmpty() && !"none".equals(lk))
@@ -9274,7 +9377,10 @@ i.putExtra("integrated", tsu);
                     // 重复不报错 (粘贴优先), 同键最后一遍为准。
                     advToml = normalizeAdvToml(advToml,
                             !lk.isEmpty() && !"none".equals(lk));
-                    String advWarn = validateAdvToml(advToml, advObj);
+                    // 旧 toml-only 链接 adv 不生效: 不拿过期 adv
+                    // 参与 china/domestic 冲突校验误拒导入 (3855)。
+                    String advWarn = validateAdvToml(advToml,
+                            advEffective ? advObj : null);
                     if (!advWarn.isEmpty())
                         LogBus.add("导入高级 TOML: " + advWarn);
                     // adv_toml via-password 迁移生效进 params.via,
@@ -9733,7 +9839,7 @@ i.putExtra("integrated", tsu);
                 String outTunAddr = n.optString("tunAddr", "").trim();
                 if (!outTunAddr.isEmpty()
                         && !"10.9.0.2".equals(outTunAddr))
-                    sb.append("&x-tun-addr=")
+                    sb.append("&ip=")
                             .append(urlEncode(outTunAddr));
                 // 生效链密码保真只带一份。
                 if (!effectiveVia(n).isEmpty())
@@ -9893,7 +9999,7 @@ i.putExtra("integrated", tsu);
         if (!via.isEmpty()) q.add("via=" + urlEncode(via));
         if (!nodeAlso(n).isEmpty())
             q.add("also=" + urlEncode(nodeAlso(n)));
-        if (nodeHello(n)) q.add("hello=browser");
+        if (lookOn && nodeHello(n)) q.add("hello=browser");
         // 以下扩展参官方忽略, 咱们导入恢复。
         if (!nodeFec(n)) q.add("fec=0");
         if (nodeCc(n)) q.add("cc=1");
@@ -9903,7 +10009,7 @@ i.putExtra("integrated", tsu);
         q.add("reject_quic=" + (nodeRejectQuic(n) ? "1" : "0"));
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
-            q.add("x-tun-addr=" + urlEncode(tunAddr));
+            q.add("ip=" + urlEncode(tunAddr));
         if (!nodeFecTarget(n).isEmpty())
             q.add("x-fec-target=" + urlEncode(nodeFecTarget(n)));
         advOut.remove("look");
@@ -10064,9 +10170,6 @@ i.putExtra("integrated", tsu);
         return "builtin";
     }
 
-    // 某已下载 gojni 核心是否具备新能力 (列表标注用)。
-    private boolean gojniCapable(String name) { return false; }
-
     private static String coreKindLabel(String kind) {
         if ("xray".equals(kind)) return "Xray";
         if ("gojni".equals(kind)) return "TUN 集成";
@@ -10154,10 +10257,91 @@ i.putExtra("integrated", tsu);
     private static class UpdateSession implements AutoCloseable {
         int port = -1;
         boolean temp = false;
+        String lease = "";
         MainActivity owner;
         @Override public void close() {
-            if (temp && owner != null) owner.releaseUpdateSocks();
+            if (temp && owner != null) owner.releaseUpdateSocks(lease);
             temp = false;
+        }
+    }
+
+
+    // 313.33 control-plane authorization: at a TCP address/port only
+    // lookable GETs answer (/status polling unaffected); driving POSTs
+    // such as /update-socks/* answer only on the unix socket file
+    // beside the configuration. TunService tells the core the real
+    // config path in the files dir (Mobile.setConfigPath), so the
+    // socket is config.sock / config-next.sock there, matching
+    // runtimeConfigFile. With a control token set there is no TCP
+    // fallback for POSTs (shared loopback; the core refuses them
+    // there anyway); without one (older core) TCP remains.
+    private String controlPost(String path) throws Exception {
+        String token = prefs.getString("runtimeControlToken", "");
+        try {
+            LocalSocket sock = new LocalSocket();
+            try {
+                String cfgName = prefs.getString(
+                        "runtimeConfigFile", "config.toml");
+                String sockName = (cfgName != null
+                        && cfgName.endsWith(".toml")
+                        ? cfgName.substring(0, cfgName.length() - 5)
+                        : "config") + ".sock";
+                sock.connect(new LocalSocketAddress(
+                        new java.io.File(getFilesDir(), sockName)
+                                .getAbsolutePath(),
+                        LocalSocketAddress.Namespace.FILESYSTEM));
+                sock.setSoTimeout(3000);
+                StringBuilder req = new StringBuilder();
+                req.append("POST ").append(path)
+                        .append(" HTTP/1.1\r\nHost: localhost\r\n")
+                        .append("Content-Length: 0\r\n")
+                        .append("Connection: close\r\n");
+                if (token != null && token.matches("[0-9a-f]{32}"))
+                    req.append("Authorization: Bearer ")
+                            .append(token).append("\r\n");
+                req.append("\r\n");
+                sock.getOutputStream().write(
+                        req.toString().getBytes(StandardCharsets.UTF_8));
+                sock.getOutputStream().flush();
+                java.io.ByteArrayOutputStream buf =
+                        new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[4096];
+                int n;
+                while ((n = sock.getInputStream().read(chunk)) > 0)
+                    buf.write(chunk, 0, n);
+                String resp = buf.toString("UTF-8");
+                int sp = resp.indexOf(' ');
+                int code = sp > 0 ? Integer.parseInt(
+                        resp.substring(sp + 1, sp + 4)) : -1;
+                if (code < 200 || code >= 300)
+                    throw new Exception("HTTP " + code + " (unix control)");
+                int body = resp.indexOf("\r\n\r\n");
+                return body >= 0 ? resp.substring(body + 4) : "";
+            } finally {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        } catch (Exception unixErr) {
+            if (token != null && token.matches("[0-9a-f]{32}"))
+                throw new Exception("unix control failed, no TCP "
+                        + "fallback with token: " + errText(unixErr));
+            int controlPort = prefs.getInt("runtimeControlPort", -1);
+            HttpURLConnection c = controlConn(controlPort, path);
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
+            c.setUseCaches(false);
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300)
+                throw new Exception("HTTP " + code
+                        + " (unix: " + errText(unixErr) + ")");
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
         }
     }
 
@@ -10169,49 +10353,29 @@ i.putExtra("integrated", tsu);
             sess.port = socksPort();
             return sess;
         }
+        // lease nonce (3855): start 成功但响应丢失时凭 nonce
+        // stop 只释放自己那一份引用, 不漏引用也不误关别人。
+        sess.lease = java.util.UUID.randomUUID().toString();
         try {
-            int controlPort = prefs.getInt("runtimeControlPort", -1);
-            HttpURLConnection c = controlConn(controlPort,
-                    "/update-socks/start");
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(3000);
-            c.setReadTimeout(3000);
-            c.setUseCaches(false);
-            int code = c.getResponseCode();
-            if (code < 200 || code >= 300) {
-                throw new Exception("HTTP " + code
-                        + " (下载版旧核心无临时 SOCKS 接口)");
-            }
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(c.getInputStream(),
-                            StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line);
-            }
-            sess.port = new JSONObject(sb.toString()).optInt("port", -1);
+            String body = controlPost(
+                    "/update-socks/start?lease=" + sess.lease);
+            sess.port = new JSONObject(body).optInt("port", -1);
             if (sess.port <= 0) throw new Exception("核心未返回端口");
             sess.temp = true;
             LogBus.add("更新临时 SOCKS 已开 127.0.0.1:" + sess.port
                     + " (走隧道, 用完关)");
         } catch (Exception e) {
             sess.port = -1;
+            releaseUpdateSocks(sess.lease); // 响应丢失不漏引用
             LogBus.add("更新临时 SOCKS 开失败, 回退镜像/直连: "
                     + errText(e));
         }
         return sess;
     }
 
-    private void releaseUpdateSocks() {
+    private void releaseUpdateSocks(String lease) {
         try {
-            int controlPort = prefs.getInt("runtimeControlPort", -1);
-            HttpURLConnection c = controlConn(controlPort,
-                    "/update-socks/stop");
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(3000);
-            c.setReadTimeout(3000);
-            c.setUseCaches(false);
-            c.getResponseCode();
+            controlPost("/update-socks/stop?lease=" + lease);
             LogBus.add("更新临时 SOCKS 已关");
         } catch (Exception ignored) {
         }
@@ -10525,8 +10689,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 本版核心 313.05 须同步升级服务端到 "
-                                + "313.05 (服务器跑 s.sh 一键更新), "
+                        ? "\n\n⚠️ 本版核心 313.33 须同步升级服务端到 "
+                                + "313.33 (服务器跑 s.sh 一键更新), "
                                 + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
@@ -10687,11 +10851,6 @@ i.putExtra("integrated", tsu);
         return names;
     }
 
-    private void coreSectionHeader(LinearLayout list, String title) {
-        TextView h = text(title, 14, ACCENT, true);
-        h.setPadding(dp(2), dp(10), 0, dp(8));
-        list.addView(h);
-    }
 
     private void rebuildXrayCoreList() {
         if (xrayCoreList == null) return;

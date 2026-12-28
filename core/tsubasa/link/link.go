@@ -327,6 +327,7 @@ type Link struct {
 
 	symbolsIn atomic.Uint64 // the peer's sources and repairs that have arrived (SymbolsArrived)
 	hsRTT     atomic.Int64  // the handshake's round trip, at the end that made it (SetHandshakeRTT)
+	left      atomic.Bool   // this end has another session in its place (Leave)
 	rest      atomic.Bool   // the peer has asked this end to rest: to repair only where it costs little (frame.FecCfgRest)
 	wide      atomic.Bool   // the peer lets this end widen its generations (frame.FecCfgWide, or the rest)
 	egressPPM atomic.Int64  // the loss the peer last reported on our egress
@@ -984,6 +985,9 @@ func (l *Link) Has(c crypto.Caps) bool { return l.sess.Has(c) }
 
 // PeerAnnounced reports whether the peer announced any capability in c.
 func (l *Link) PeerAnnounced(c crypto.Caps) bool { return l.sess.PeerAnnounced(c) }
+
+// Spare is the ports that the server has to spare, as far as it said in its answer to the hello.
+func (l *Link) Spare() []uint16 { return l.sess.Spare() }
 
 // Rebuilt counts the peer's packets that never arrived and were rebuilt from
 // repairs. It only grows.
@@ -1859,6 +1863,9 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 	var f frame.Frame
 	if perr == nil {
 		f, perr = frame.Parse(pl)
+	}
+	if perr == frame.ErrType {
+		f, perr = frame.Frame{}, nil // one of a later release: nothing to this end, but for what is behind it
 	}
 	if perr == nil {
 		perr = l.expand(&f)

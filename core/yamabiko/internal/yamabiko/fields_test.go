@@ -311,6 +311,7 @@ password = "pw"
 exits = ["a=198.51.100.1:443"]
 active = "a"
 tun-addr = "10.9.0.2/24"
+let-in = true
 tun = "yb0"
 tun-mtu = 1380
 mtu = 1452
@@ -457,7 +458,7 @@ func TestFieldsNodesAsFieldsAndThePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"n1"}, cfgPath, nil, nil, nil, nil, "")
+	stop, _, err := atAddress(addr, &fakeControlTransport{}, []string{"n1"}, cfgPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

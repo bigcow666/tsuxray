@@ -139,6 +139,26 @@ final class LossFormulas {
                 ? "0%" : recentUplink;
     }
 
+    /** Per-path up/down text: active=we send on it,
+     *  activeIn=the peer sends on it (active_in). An
+     *  inbound-only path shows its real downlink and
+     *  up --, instead of the whole row --. No sample
+     *  is --, never a fake 0. */
+    static String pathLossText(boolean active, boolean activeIn,
+            double up, double down) {
+        String u = !active || Double.isNaN(up) ? "--"
+                : pctText(Math.max(0, Math.min(100, up * 100)));
+        String d = !(active || activeIn) || Double.isNaN(down) ? "--"
+                : pctText(Math.max(0, Math.min(100, down * 100)));
+        return "上" + u + " 下" + d;
+    }
+
+    static String pctText(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return "--";
+        if (v > 0 && v < 0.5) return "<1%";
+        return Math.round(Math.max(0, v)) + "%";
+    }
+
     static double uplinkRate(long fatedDelta, long lostDelta) {
         if (fatedDelta < MIN_EXPECTED_DELTA) return Double.NaN;
         if (lostDelta < 0 || lostDelta > fatedDelta) return Double.NaN;

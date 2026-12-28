@@ -87,3 +87,23 @@ func TestConnLoggerLimitsAndAggregates(t *testing.T) {
 		t.Fatalf("dial failure line missing:\n%s", out)
 	}
 }
+
+// 3856 Part A: the quota is checked before formatting -- a held
+// line never runs its format func (no Sprintf/dstLabel/trim).
+func TestConnLoggerQuotaBeforeFormat(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	l := &connLogger{name: "direct"}
+	formatted := 0
+	for i := 0; i < 10; i++ {
+		l.emit(false, func() string { formatted++; return "line" })
+	}
+	if formatted != connNormalPerSecond {
+		t.Fatalf("formatted %d lines, want %d (quota first)", formatted, connNormalPerSecond)
+	}
+	if n := strings.Count(buf.String(), "line"); n != connNormalPerSecond {
+		t.Fatalf("emitted %d lines, want %d", n, connNormalPerSecond)
+	}
+}

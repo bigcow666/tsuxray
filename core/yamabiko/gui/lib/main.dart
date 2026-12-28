@@ -18,6 +18,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -50,12 +51,16 @@ export 'settingspage.dart' show SettingsView;
 
 const String _controlGiven = String.fromEnvironment('YAMABIKO_CONTROL');
 
-/// Where the panel asks yamabiko: as YAMABIKO_CONTROL says, or as the
-/// configuration it runs with does ([launcher]; without one, that beside the
-/// panel).
-String controlAddress([CoreLauncher? launcher]) => _controlGiven.isNotEmpty
-    ? _controlGiven
-    : (launcher ?? CoreLauncher.beside()).control() ?? 'http://127.0.0.1:9301';
+/// yamabiko, asked where YAMABIKO_CONTROL says, or where the configuration it
+/// runs with does ([launcher]; without one, that beside the panel).
+Api _asked(CoreLauncher? launcher) {
+  if (_controlGiven.isNotEmpty) {
+    return Api.at(_controlGiven, launcher: launcher);
+  }
+  final l = launcher ?? CoreLauncher.beside();
+  return Api.at(l.control() ?? 'http://127.0.0.1:9301',
+      beside: l.socket, launcher: launcher);
+}
 
 bool get _desktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 bool _desktopReady = false;
@@ -189,21 +194,39 @@ class Api {
   /// Another machine's: what its yamabiko reads when it starts it begins again
   /// with at once, and goes back from if it cannot be reached then.
   final bool afar;
+
+  /// What reads the configuration while no yamabiko runs that would say it.
+  final CoreLauncher? launcher;
   final http.Client _client;
-  Api(this.base, {http.Client? client, String? address, this.afar = false})
+  Api(this.base,
+      {http.Client? client, String? address, this.afar = false, this.launcher})
       : _client = client ?? http.Client(),
         address = address ?? base.replaceFirst(RegExp(r'^https?://'), '');
 
   /// The core at [address]: `unix:PATH`, a socket file, or `http://ADDRESS`.
-  factory Api.at(String address) {
-    if (!address.startsWith('unix:')) return Api(address);
-    final socket =
-        InternetAddress(address.substring(5), type: InternetAddressType.unix);
-    return Api('http://localhost',
-        address: address,
+  /// There anybody on this machine can ask, and it only tells: what the panel
+  /// does goes by the socket file [beside] the configuration, which one up to
+  /// 313.05 does not have.
+  factory Api.at(String address, {String? beside, CoreLauncher? launcher}) {
+    final only = address.startsWith('unix:');
+    final path = only ? address.substring(5) : beside;
+    if (path == null) return Api(address, launcher: launcher);
+    Future<Socket> connect(Uri uri) async {
+      try {
+        return await Socket.connect(
+            InternetAddress(path, type: InternetAddressType.unix), 0);
+      } catch (_) {
+        if (only) rethrow;
+        return Socket.connect(uri.host, uri.port);
+      }
+    }
+
+    return Api(only ? 'http://localhost' : address,
+        address: only ? address : null,
+        launcher: launcher,
         client: IOClient(HttpClient()
-          ..connectionFactory =
-              (uri, proxyHost, proxyPort) => Socket.startConnect(socket, 0)));
+          ..connectionFactory = (uri, proxyHost, proxyPort) async =>
+              ConnectionTask.fromSocket(connect(uri), () {})));
   }
 
   void close() => _client.close();
@@ -304,9 +327,15 @@ class Api {
   }
 
   Future<Map<String, dynamic>> getFields() async {
-    final r = await _client
-        .get(Uri.parse('$base/config/fields'))
-        .within(const Duration(seconds: 5));
+    final http.Response r;
+    try {
+      r = await _client
+          .get(Uri.parse('$base/config/fields'))
+          .within(const Duration(seconds: 5));
+    } on NoContact {
+      if (launcher == null) rethrow;
+      return launcher!.fields();
+    }
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}';
     return jsonDecode(r.body) as Map<String, dynamic>;
   }
@@ -323,7 +352,7 @@ class Api {
     final r = await _client
         .post(Uri.parse('$base/config/fields'),
             headers: {'Content-Type': 'application/json'}, body: jsonEncode(f))
-        .within(const Duration(seconds: 8));
+        .within(const Duration(seconds: 60)); // it is in effect by then
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -331,9 +360,15 @@ class Api {
   }
 
   Future<String> getRaw() async {
-    final r = await _client
-        .get(Uri.parse('$base/config'))
-        .within(const Duration(seconds: 5));
+    final http.Response r;
+    try {
+      r = await _client
+          .get(Uri.parse('$base/config'))
+          .within(const Duration(seconds: 5));
+    } on NoContact {
+      if (launcher == null) rethrow;
+      return launcher!.text();
+    }
     if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
     return r.body;
   }
@@ -342,7 +377,7 @@ class Api {
     final r = await _client
         .post(Uri.parse('$base/config'),
             headers: {'Content-Type': 'text/plain'}, body: toml)
-        .within(const Duration(seconds: 8));
+        .within(const Duration(seconds: 60));
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -544,6 +579,11 @@ class Status {
   /// Whether yamabiko starts with the system, where it is a service of it.
   final bool? withSystem;
 
+  /// What has been saved and is not in effect: the settings that wait for
+  /// yamabiko to start again, and why others could not be had. Null of one
+  /// that takes all of them when it starts, up to 313.05.
+  final ({List<String> restart, String problem})? settings;
+
   /// The mark of this answer: a question with it is answered with the next.
   final String? since;
 
@@ -564,7 +604,8 @@ class Status {
       this.waiting,
       this.withSystem,
       int? score,
-      this.since])
+      this.since,
+      this.settings])
       : servers = servers ??
             [
               if (tracks.isNotEmpty)
@@ -628,8 +669,24 @@ class Status {
       switch (j['service']) { {'auto': final bool auto} => auto, _ => null },
       (j['score'] as num?)?.toInt(),
       j['since'] as String?,
+      switch (j['settings']) {
+        {'restart': final List restart} && final Map m => (
+            restart: [for (final k in restart) '$k'],
+            problem: '${m['problem'] ?? ''}'
+          ),
+        _ => null,
+      },
     );
   }
+}
+
+/// What came of a save, from what the core says of it.
+String saidOfSave(String note) {
+  if (note.isEmpty) return tr('saved');
+  if (!note.contains(': in effect')) return note;
+  return note.contains(': in effect, but') || note.contains('; not as saved')
+      ? tr('Saved.') // a notice says the rest (Status.settings)
+      : tr('Saved and in effect.');
 }
 
 /// A time the core wrote (RFC 3339) as this machine's date and time of day, or
@@ -685,7 +742,7 @@ enum _Tab { service, machines, apps, names, flows, logs, devices, settings }
 
 class _HomeShellState extends State<HomeShell>
     with TrayListener, WindowListener, Follow {
-  late Api _api = widget.api ?? Api.at(controlAddress(_launcher));
+  late Api _api = widget.api ?? _asked(_launcher);
   _Tab _at = _Tab.service;
   String? _line; // of an invitation, pasted at the first start
 
@@ -728,9 +785,15 @@ class _HomeShellState extends State<HomeShell>
   bool _stopping = false;
   // yamabiko was stopped from here: the board says that, not that it failed.
   bool _stoppedHere = false;
-  // Settings were saved that yamabiko reads only when it starts.
+  // Settings were saved that yamabiko reads only when it starts, and it does not
+  // say so itself (Status.settings).
   bool _restartDue = false;
+  // What it says, once it was put off: no notice of that until it is another.
+  List<String> _later = const [];
+  String _heard = '';
   bool _anew = false; // it begins anew, as another release
+  // The servers of the configuration, while there is no yamabiko that runs.
+  List<(String name, bool first)>? _atRest;
 
   /// Stops yamabiko and waits for it to be gone. True when it is.
   Future<bool> _stopCore() async {
@@ -771,9 +834,10 @@ class _HomeShellState extends State<HomeShell>
     return gone;
   }
 
-  /// Stops yamabiko and starts it again, which is how it takes new settings.
+  /// Has yamabiko begin again, which is how it takes the settings that it is
+  /// made with. One that can does it by itself, and keeps the rights it has.
   Future<void> _restartCore() async {
-    if (widget.afar != null) {
+    if (widget.afar != null || _status?.settings != null) {
       setState(() => _starting = true);
       try {
         await _api.beginAgain();
@@ -855,8 +919,9 @@ class _HomeShellState extends State<HomeShell>
       _withSystem = false;
       if (widget.api == null) {
         _api.close();
-        _api = Api.at(controlAddress(launcher));
+        _api = _asked(launcher);
       }
+      _atRest = null;
     });
     _askVersion();
   }
@@ -1026,9 +1091,20 @@ class _HomeShellState extends State<HomeShell>
           // the board are no longer anyone's: take them down.
           if (++_misses >= 3 && _status != null && !_anew) _forget();
         });
+        if (_status == null && _atRest == null) _lookAtRest();
       }
       return null;
     }
+  }
+
+  Future<void> _lookAtRest() async {
+    final l = _launcher;
+    if (l == null || l.first) return;
+    _atRest = const [];
+    try {
+      final servers = serversOf(await l.fields());
+      if (mounted) setState(() => _atRest = servers);
+    } catch (_) {/* the board does without */}
   }
 
   /// What it said last it would say now: nothing has gone either way since.
@@ -1087,6 +1163,7 @@ class _HomeShellState extends State<HomeShell>
     }
     _polledAt = now;
     _status = s;
+    _atRest = null;
   }
 
   Future<void> _switchTo(String name) async {
@@ -1309,6 +1386,7 @@ class _HomeShellState extends State<HomeShell>
             }),
         _Tab.service => DashboardView(
             status: _status,
+            atRest: _atRest ?? const [],
             error: _error,
             address: _api.address,
             switching: _switching,
@@ -1355,9 +1433,14 @@ class _HomeShellState extends State<HomeShell>
                 findLauncher: false,
                 afar: m,
                 onBack: back)),
-        _Tab.apps => AppsView(key: _editing[i], api: _api, onSaved: _saved),
+        _Tab.apps => AppsView(
+            key: _editing[i],
+            api: _api,
+            readOnly: _status == null,
+            onSaved: _saved),
         _Tab.names => NamesView(
             key: _editing[i],
+            readOnly: _status == null,
             report: _api.names,
             tryName: _api.tryName,
             getFields: _api.getFields,
@@ -1379,6 +1462,7 @@ class _HomeShellState extends State<HomeShell>
         _Tab.settings => SettingsView(
             key: _editing[i],
             api: _api,
+            readOnly: _status == null,
             service: _status?.withSystem != null,
             onSaved: _saved),
       };
@@ -1412,6 +1496,10 @@ class _HomeShellState extends State<HomeShell>
           _at = t;
           _machinesToo |= t == _Tab.machines;
         });
+    final settings = _status?.settings;
+    final waits = settings == null || listEquals(settings.restart, _later)
+        ? const <String>[]
+        : settings.restart;
     final pages = [
       if (widget.afar == null)
         UpdateNotice(
@@ -1422,14 +1510,43 @@ class _HomeShellState extends State<HomeShell>
             onAnew: (yes) => _anew = yes,
             unsaved: () =>
                 _editing.values.any((p) => p.currentState?.edited ?? false)),
-      if (_restartDue && connected)
+      if (_status == null &&
+          _launcher != null &&
+          !first &&
+          _editing.containsKey(_at))
         RestartNotice(
+            says:
+                tr('yamabiko is not running. Its configuration is read-only.'),
+            does: tr('Start service'),
+            onRestart: _starting ? null : _startCore,
+            busy: _starting),
+      if (connected && (_restartDue || waits.isNotEmpty))
+        RestartNotice(
+          says: _restartDue
+              ? null
+              : tr(
+                  'Saved. Some of it takes effect when yamabiko starts again.'),
           onRestart:
-              _launcher == null && widget.afar == null || _stopping || _starting
+              _launcher == null && widget.afar == null && settings == null ||
+                      _stopping ||
+                      _starting
                   ? null
                   : _restartCore,
-          onDismiss: () => setState(() => _restartDue = false),
+          onDismiss: () => setState(() {
+            _restartDue = false;
+            _later = settings?.restart ?? const [];
+          }),
         ),
+      if (connected &&
+          settings != null &&
+          settings.problem.isNotEmpty &&
+          settings.problem != _heard)
+        RestartNotice(
+            says: tr(
+                'The new settings are not in effect yet, and yamabiko goes on by those before: {why}',
+                {'why': settings.problem}),
+            onRestart: null,
+            onDismiss: () => setState(() => _heard = settings.problem)),
       if (connected &&
           _beside.isNotEmpty &&
           _status!.withSystem != null &&
@@ -1593,7 +1710,12 @@ class _HomeShellState extends State<HomeShell>
   }
 
   void _saved() {
-    if (mounted) setState(() => _restartDue = true);
+    if (!mounted) return;
+    setState(() {
+      _restartDue = _status?.settings == null;
+      _later = const [];
+      _heard = '';
+    });
   }
 
   /// Puts the yamabiko beside the panel in the service's place.
@@ -1601,6 +1723,23 @@ class _HomeShellState extends State<HomeShell>
     await _install();
     await _poll();
   }
+}
+
+/// The servers that a configuration has ([Api.getFields]), and whether each is
+/// the one that yamabiko starts on.
+List<(String name, bool first)> serversOf(Map<String, dynamic> fields) {
+  final nodes = (fields['node_specs'] as List?) ?? const [];
+  final names = [
+    if (nodes.isEmpty)
+      for (final e in (fields['exits'] as List?) ?? const [])
+        exitParts('$e').$1,
+    for (final n in nodes) '${(n as Map)['name']}'
+  ];
+  final active = '${fields['active'] ?? ''}';
+  return [
+    for (final (i, name) in names.indexed)
+      (name, active.isEmpty ? i == 0 : name == active)
+  ];
 }
 
 /// What a check of one exit found.
@@ -1721,6 +1860,10 @@ class DashboardView extends StatelessWidget {
   /// yamabiko is not answering because it was stopped from this panel.
   final bool stoppedHere;
 
+  /// The servers there are while yamabiko does not run, and the one that it
+  /// starts on.
+  final List<(String name, bool first)> atRest;
+
   /// Starts yamabiko, when the panel knows where it is; null when it does not.
   final Future<void> Function()? onStart;
   final bool starting;
@@ -1753,6 +1896,7 @@ class DashboardView extends StatelessWidget {
     this.rateDown,
     this.history = const [],
     this.carried = const {},
+    this.atRest = const [],
     this.onStart,
     this.starting = false,
     this.withSystem = false,
@@ -1764,7 +1908,7 @@ class DashboardView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (status == null) {
-      return Center(
+      final stopped = Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           const ServiceMark(Service.suspended, size: 56),
           const SizedBox(height: 14),
@@ -1817,6 +1961,25 @@ class DashboardView extends StatelessWidget {
             WithSystem(withSystem, onChanged: starting ? null : onWithSystem),
         ]),
       );
+      if (atRest.isEmpty) return stopped;
+      return ListView(
+          padding: const EdgeInsets.fromLTRB(28, 44, 28, 32),
+          children: [
+            stopped,
+            const SizedBox(height: 14),
+            BarHeading(tr('Servers'),
+                trailing: Text('${atRest.length}',
+                    style: TextStyle(fontSize: 12, color: context.inkSoft))),
+            Wrap(spacing: 10, runSpacing: 10, children: [
+              for (final (name, first) in atRest)
+                ServiceTile(
+                    key: ValueKey('rest:$name'),
+                    name: name,
+                    service: Service.unknown,
+                    detail: tr('not checked'),
+                    inUse: first),
+            ]),
+          ]);
     }
     final s = status!;
     final st = s.stats;
@@ -2089,7 +2252,9 @@ class AppsView extends StatefulWidget {
 
   /// Called when the board was written to the configuration.
   final VoidCallback? onSaved;
-  const AppsView({super.key, required this.api, this.onSaved});
+  final bool readOnly;
+  const AppsView(
+      {super.key, required this.api, this.readOnly = false, this.onSaved});
   @override
   State<AppsView> createState() => _AppsViewState();
 }
@@ -2115,6 +2280,12 @@ class _AppsViewState extends State<AppsView> with Editing {
   void dispose() {
     _dns.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(AppsView old) {
+    super.didUpdateWidget(old);
+    if (old.readOnly && !widget.readOnly && !edited) _load();
   }
 
   List<String> _strs(dynamic v) =>
@@ -2213,7 +2384,7 @@ class _AppsViewState extends State<AppsView> with Editing {
       if (!widget.api.afar) widget.onSaved?.call();
       if (!mounted) return;
       setState(() {
-        _note = note.isEmpty ? tr('saved') : note;
+        _note = saidOfSave(note);
         _noteOk = true;
       });
     } catch (e) {
@@ -2230,8 +2401,9 @@ class _AppsViewState extends State<AppsView> with Editing {
   @override
   Widget build(BuildContext context) {
     if (_loading) return const Center(child: CircularProgressIndicator());
+    final save = _saving || widget.readOnly ? null : _save;
     return Keys(
-      save: _saving ? null : _save,
+      save: save,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(28, 18, 28, 16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2248,12 +2420,12 @@ class _AppsViewState extends State<AppsView> with Editing {
                 label: Text(tr('Reload'))),
             const SizedBox(width: 8),
             OutlinedButton.icon(
-                onPressed: _addDialog,
+                onPressed: widget.readOnly ? null : _addDialog,
                 icon: const Icon(Icons.add, size: 18),
                 label: Text(tr('Add app'))),
             const SizedBox(width: 8),
             FilledButton.icon(
-              onPressed: _saving ? null : _save,
+              onPressed: save,
               icon: _saving
                   ? const SizedBox(
                       width: 16,
@@ -2272,7 +2444,9 @@ class _AppsViewState extends State<AppsView> with Editing {
           Row(children: [
             Switch(
                 value: _enabled,
-                onChanged: (v) => setState(() => _enabled = v)),
+                onChanged: widget.readOnly
+                    ? null
+                    : (v) => setState(() => _enabled = v)),
             const SizedBox(width: 4),
             Text(
                 _enabled ? tr('Per-app routing ON') : tr('Per-app routing OFF'),
@@ -2285,6 +2459,7 @@ class _AppsViewState extends State<AppsView> with Editing {
               width: 150,
               child: TextField(
                 controller: _dns,
+                readOnly: widget.readOnly,
                 decoration:
                     const InputDecoration(isDense: true, hintText: '1.1.1.1'),
               ),
@@ -2387,17 +2562,19 @@ class _AppsViewState extends State<AppsView> with Editing {
     );
   }
 
-  Widget _chip(String app) => Draggable<String>(
-        data: app,
-        feedback:
-            Material(color: Colors.transparent, child: Chip(label: Text(app))),
-        childWhenDragging: Opacity(opacity: 0.3, child: _staticChip(app)),
-        child: _staticChip(app),
-      );
+  Widget _chip(String app) => widget.readOnly
+      ? _staticChip(app)
+      : Draggable<String>(
+          data: app,
+          feedback: Material(
+              color: Colors.transparent, child: Chip(label: Text(app))),
+          childWhenDragging: Opacity(opacity: 0.3, child: _staticChip(app)),
+          child: _staticChip(app),
+        );
 
   Widget _staticChip(String app) => Chip(
         label: Text(app),
-        onDeleted: () => _removeApp(app),
+        onDeleted: widget.readOnly ? null : () => _removeApp(app),
         visualDensity: VisualDensity.compact,
       );
 }

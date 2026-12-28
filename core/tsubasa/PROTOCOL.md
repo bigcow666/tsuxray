@@ -116,6 +116,7 @@ say by the padding. A field of a type an end does not know is skipped.
 | 3 | path | in an init under a look alone: `session u32 \| path u8`. The handshake opens that path of that session, and no session comes of it (8.6). With one byte more, 1, the flow is one come back (8.7). |
 | 4 | here | in the response to an init for a flow come back: 1 if the responder has the session, 0 if not (8.7). |
 | 5 | piece | `n u8 \| which u8 \| piece`: of the initiator's post-quantum key in an init, of the ciphertext in a response (3.7) |
+| 6 | spare | in the response to an init under a look that announces bit 22: `n × port u16`, ports that the responder has to spare (8.8). Left out where there is no room for it |
 
 The responder chooses the highest version both speak. A capability is in use
 on a session when both ends announced it.
@@ -140,6 +141,7 @@ Version 2 defines these capabilities:
 | 19 | datagrams of streams as packets | the end reads a stream's datagram as 5.13 has it. Only with bit 4 |
 | 20 | answers cut anyhow | the initiator reads the answer to a look's hello under TCP headers however it is cut into segments, and whatever is joined of them (9) |
 | 21 | what has come of probes | the end says in its report on a PROBE which packets have come (5.3): its peer can ask how long a datagram may be (5.4) |
+| 22 | elsewhere | under a look: a responder says which ports it has to spare, and stands for the site that each flow of a session asks for; an initiator reads the one, and may use the other (8.8) |
 
 ### 3.4 No common version
 
@@ -364,7 +366,7 @@ what error correction repairs (5.5): a frame that is rebuilt has none.
 | 0x10 | repairs | `version u16 \| repairs u16 \| loss u16 \| flags u8` (5.5) |
 | 0x11 | sizes | `version u16 \| low u16 \| high u16 \| largest u16` (5.4) |
 | 0x12 | carry | `version u16 \| paths u8` (5.9): the top two bits are not of the count. A client's |
-| 0x13 | ports | `version u16 \| n × port u16`, n from 1 to 64 (5.9). A server's |
+| 0x13 | ports | `version u16 \| n × port u16`, n from 1 to 64 (5.9, and 8.8). A server's |
 | 0x14 | addresses | `version u16 \| n × (address[4] \| bits u8)` (5.10). A client's |
 | 0x15 | addresses, IPv6 | `version u16 \| n × (address[16] \| bits u8)` (5.10). A client's |
 | 0x16 | in place of | `version u16 \| packet` (5.8). A client's |
@@ -416,7 +418,9 @@ packets arrive on a path, it is to be sent a report of that path that often
 (an interval of zero: not at all). One that sends STREAM frames measures it,
 and until its declaration has arrived is taken to want one every 250 ms.
 The end that receives does the timing: it owes a report for a path when a
-packet has arrived there and the interval has passed since its last report.
+packet has arrived there and the interval has passed since its last report. But
+where less than 3200 bytes have come since, it owes none before 250 ms have
+passed, for a report takes some hundred on the wire; the sender counts on that.
 What it owes it sends at once, on the path the packet came by, behind a packet
 or by itself; or, where that packet was a KEEPALIVE, within 20 ms, for a packet
 to go behind. The sender takes a report for late only past another interval
@@ -726,8 +730,9 @@ bytes, the last padded with zeroes — 14 for the key, 13 for the ciphertext —
 and sent as KEM frames, each padded so that the packet is from 128 to 280
 bytes, the length drawn for each frame as for a handshake datagram (3).
 The pieces are the sources of one generation exactly as in 5.5 (so a repair's
-symbol is 91 bytes) and travel with repairs, so that any 14, or 13, frames
-that arrive rebuild the whole.
+symbol is 91 bytes) and travel with repairs: any 14, or 13, frames whose
+coefficients are independent rebuild the whole. Of a choice with two repairs or
+more they are not in about one case in two hundred, and one frame more does.
 
 | kind | sent by | meaning |
 |---|---|---|
@@ -1051,6 +1056,23 @@ responder has to.
 
 The first handshake of an initiator that has been to the server before may offer
 such a ticket too, with a random packet of the above form behind it.
+
+### 8.8 A name that is cut off
+
+There are networks that read the name in a ClientHello, and behind one that they do
+not let through drop what the initiator sends to that address and port for some
+minutes, and nothing that the responder sends. With capability bit 22 at both ends a session
+gets past that.
+
+The responder's answer to a hello that makes a session says which ports it has to spare (the
+field `spare`, 3.3), ports that lead to it as the one does that the hello came to. It may speak
+of more later in its `ports` (5.9): behind a port of 0 come those to spare. An initiator puts no
+path on these, as a browser goes to one port of a site's. Where nothing that it sends arrives any
+more it asks for another session (5.8), at one of these and at the port it is at, each hello in
+the name of another site; the first that is answered takes the place of the old one.
+
+And the hello for each further path (8.6) may ask for a site of its own: the responder carries
+strangers that ask for one of them to that one (8.5).
 
 ## 9. Under TCP headers
 

@@ -67,6 +67,22 @@ func signalEvents() {
 // event evicts the oldest log batch rather than being dropped.
 func emitEvent(kind, detail string) {
 	events.Lock()
+	// Coalesce in enqueue (3855 P8): a state kind already queued
+	// is updated in place, not queued again -- a burst of the
+	// same state (transport/zombie/smart-dns repeats) is one
+	// delivery with the newest detail, and cannot evict other
+	// state from a full queue. Log batches never coalesce here
+	// (their lines are the payload).
+	if kind != "logbatch" {
+		for i := range events.queue {
+			if events.queue[i].kind == kind {
+				events.queue[i].detail = detail
+				events.Unlock()
+				signalEvents()
+				return
+			}
+		}
+	}
 	if len(events.queue) >= eventQueueCap {
 		if kind == "logbatch" {
 			events.dropped++

@@ -60,21 +60,21 @@ func (s *Server) tend(ctx context.Context, ss *serverSession) {
 // tend looks after the client's session, and after the one that takes its
 // place when it has one.
 func (c *Client) tend(ctx context.Context) {
-	a := asker{cfg: c.cfg, who: "client"}
+	a := asker{who: "client"}
 	var stand pathLog
 	var on *link.Link
 	for {
 		idleCounters.TendWakes.Add(1)
 		changed := c.changed.Next()
 		c.mu.Lock()
-		l, tun, server := c.link, c.tun, c.sessionOf
+		l, tun, server, s := c.link, c.tun, c.sessionOf, c.cfg()
 		c.mu.Unlock()
 		var due <-chan time.Time
 		var paths <-chan struct{}
 		if l != nil {
 			now := time.Now()
 			if l != on { // the session is told first what is asked of it
-				on = l
+				on, a.cfg = l, s.Config
 				tellTo(tun, a.begin(l, server, &a))
 			}
 			for _, w := range l.Round(now) {
@@ -83,15 +83,15 @@ func (c *Client) tend(ctx context.Context) {
 			tellTo(tun, a.round(l, now))
 			if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
 				if longest > 0 {
-					c.cfg.logf("nothing longer than %d bytes arrives at the server", longest)
+					c.cfg().logf("nothing longer than %d bytes arrives at the server", longest)
 				} else {
-					c.cfg.logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
+					c.cfg().logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
 				}
-				if c.cal != nil {
-					c.cal.Look()
+				if cal := c.cal.Load(); cal != nil {
+					cal.Look()
 				}
 			}
-			if l.Silent() {
+			if c.silent(l) {
 				c.tell()
 				select {
 				case c.silence <- l:
@@ -99,7 +99,7 @@ func (c *Client) tend(ctx context.Context) {
 				}
 			}
 			if line := stand.news(l, now); line != "" {
-				c.cfg.logf("paths (* carries traffic): %s", line)
+				c.cfg().logf("paths (* carries traffic): %s", line)
 			}
 			due, paths = l.Alarm(), l.PathNews()
 		}

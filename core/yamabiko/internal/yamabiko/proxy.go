@@ -39,7 +39,16 @@ func RunProxy(ctx context.Context, config []byte, ready func(listening net.Addr)
 	if err != nil {
 		return err
 	}
-	return runSocksMode(ctx, doc, pre.cfg, pre.addrs, pre.exitNames, listen, "", ready)
+	// Thread the phone's control credential and config path
+	// (3855 P6): the token the app wrote into the text, and the
+	// sandbox path it named for the control socket. cfgPath
+	// stays "" for the handler (no file to watch/rewrite); the
+	// socket path rides separately, as RunAndroidTun does.
+	sockCfgPath := ""
+	if p := androidConfigPath.Load(); p != nil {
+		sockCfgPath = *p
+	}
+	return runSocksMode(ctx, doc, pre.cfg, pre.addrs, pre.exitNames, listen, "", sockCfgPath, strings.TrimSpace(doc.Str("control-token", "")), ready)
 }
 
 // proxyListen is where yamabiko listens as a proxy, and empty when it is a

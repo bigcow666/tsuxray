@@ -181,7 +181,7 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   but for AES-256-GCM on processors with wide AES instructions, where it is
   this project's own, checked byte for byte against the standard library's.
 - **Can leave no fixed bytes** in any packet (`-obfs`), or **open as Chrome
-  does** (`-look quic`): over UDP as an HTTP/3 connection to a site you name,
+  does** (`-look quic`): over UDP as an HTTP/3 connection to a site, its choice or yours,
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
   site, by UDP and by TCP. All of it is set at the client: the server answers
@@ -258,11 +258,17 @@ adapter and no privilege. What runs over it -- WireGuard, another tunnel or
 proxy -- goes on doing its own retransmitting on top, as TCP inside a VPN
 does. Another tunnel stacked on the pair was not measured.
 
+**On Linux let a UDP socket hold 4 to 8 MB** where the program does not run as
+root, or runs in a container: `sudo sysctl -w net.core.rmem_max=8388608`, on the
+host, before it starts. Most systems give it 208 kB, and what does not fit is
+lost ([more](docs/setups.md#when-it-is-slow)).
+
 **What it looks like on the wire** is set at the client. `-obfs` needs nothing
 chosen. To open as a browser's HTTP/3 connection to a site instead, give
-`-look quic -look-name NAME` in its place, and have the server listen on port
-443 (`-listen :443`), where such connections go.
-[The explanation](docs/how-it-works.md#the-quic-look) says which sites will do.
+`-look quic` in its place, and have the server listen on port
+443 (`-listen :443`), where such connections go. The client chooses the site, and
+another where a network cuts one off; `-look-name NAME` is for one of your own
+([which will do](docs/how-it-works.md#the-quic-look)).
 
 ## Which server to take
 

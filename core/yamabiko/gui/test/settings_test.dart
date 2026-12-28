@@ -223,8 +223,14 @@ void main() {
           reason: server);
     }
     expect(nodeProblem(node({'server': '[2001:db8::1]:443'})), isNull);
-    expect(nodeProblem(node({'look': 'quic'})), 'Name the site to visit.');
+    expect(nodeProblem(node({'look': 'quic'})), isNull); // chosen then
     expect(nodeProblem(node({'look': 'quic', 'sni': 'a.example'})), isNull);
+    expect(nodeSummary(node({'look': 'quic'})),
+        '198.51.100.1:443 · udp · as a visit to a site');
+    // And of the site what the network does with it.
+    expect(siteHelp('', null), startsWith('Empty: chosen'));
+    expect(siteHelp('a.example', ['b.example']), startsWith('Empty: chosen'));
+    expect(siteHelp(' a.example ', ['a.example']), startsWith('The network'));
   });
 
   testWidgets('raw config cannot be saved before loading succeeds',
@@ -336,6 +342,7 @@ void main() {
       'streams_tcp',
       'streams_udp',
       'streams_http3',
+      'let_in',
       'gateway_enabled',
       'gateway_lan',
       'socks_allow',
@@ -379,7 +386,7 @@ void main() {
     expect(find.text('Another server has that name.'), findsOneWidget);
     await tester.enterText(find.byKey(const ValueKey('node-name')), 'omiya');
     await tester.enterText(find.byKey(const ValueKey('node-password')), 'pw3');
-    // Dressed as a visit to a site, which over fake-TCP is TLS, it needs one.
+    // Dressed as a visit to a site, which over fake-TCP is TLS, it can be told which.
     // On Windows it is said, once it is chosen, that fake-TCP goes by a driver.
     fakeTcpByDriver = true;
     addTearDown(() => fakeTcpByDriver = Platform.isWindows);
@@ -393,9 +400,9 @@ void main() {
             w.key is ValueKey<String> &&
             (w.key as ValueKey<String>).value.startsWith('node-disguise')),
         'As a visit to a site');
-    await tester.tap(find.byKey(const ValueKey('node-done')));
-    await tester.pumpAndSettle();
-    expect(find.text('Name the site to visit.'), findsOneWidget);
+    expect(
+        find.text('Empty: chosen, and changed where the network cuts it off.'),
+        findsOneWidget);
     await tester.enterText(
         find.byKey(const ValueKey('node-sni')), 'www.example.com');
     await tester.tap(find.byKey(const ValueKey('node-done')));

@@ -165,6 +165,10 @@ void main() {
     ));
     expect(its.control(),
         'unix:/Library/Application Support/yamabiko/yamabiko.sock');
+    expect(its.socket, '/Library/Application Support/yamabiko/yamabiko.sock');
+    expect(const CoreLauncher('y', r'C:\my.apps\at work.toml').socket,
+        r'C:\my.apps\at work.sock');
+    expect(const CoreLauncher('y', '/my.apps/work').socket, '/my.apps/work.sock');
     expect(at((p) => p != '/Library/PrivilegedHelperTools/yamabiko').service,
         isFalse,
         reason: 'a configuration left by a service that was taken away');

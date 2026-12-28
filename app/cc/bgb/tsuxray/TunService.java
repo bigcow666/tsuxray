@@ -318,27 +318,6 @@ public class TunService extends VpnService {
         return sb.length() == 0 ? "空 (无可见网络)" : sb.toString();
     }
 
-    private boolean hasUnvalidatedWifi(ConnectivityManager cm) {
-        if (cm == null) return false;
-        try {
-            for (Network net : cm.getAllNetworks()) {
-                NetworkCapabilities caps =
-                        cm.getNetworkCapabilities(net);
-                if (caps != null
-                        && caps.hasTransport(
-                                NetworkCapabilities.TRANSPORT_WIFI)
-                        && caps.hasCapability(
-                                NetworkCapabilities
-                                        .NET_CAPABILITY_INTERNET)
-                        && !caps.hasCapability(
-                                NetworkCapabilities
-                                        .NET_CAPABILITY_VALIDATED)) {
-                    return true;
-                }
-            }
-        } catch (Exception ignored) {}
-        return false;
-    }
 
     private boolean isCellular(ConnectivityManager cm, Network net) {
         if (cm == null || net == null) return false;
@@ -652,6 +631,11 @@ public class TunService extends VpnService {
     // 子进程 /proc, 用 /proc 判活会恒误判死亡、循环重建 TUN。
     private static volatile boolean heartbeatRunning = false;
     private static volatile long heartbeatMs = 10000;
+    // 心跳代次: 新会话 startHeartbeat 必须换新 token 的线程,
+    // 旧线程捕获旧 token 继续发会被主进程 token 守卫丢弃,
+    // 心跳过期误判子进程死亡。代次变旧线程下一轮自退。
+    private static volatile long heartbeatGen = 0;
+    private static volatile long heartbeatToken = 0;
 
     // :tun 自己升前台服务挂通知保活 (豁免 cached freezer)。
     // 设置常驻 WakeLock 开关 (默认关): 开才在 :tun 持
@@ -720,10 +704,13 @@ public class TunService extends VpnService {
     }
 
     private void startHeartbeat(long sessionToken) {
-        if (heartbeatRunning) return;
+        if (heartbeatRunning && heartbeatToken == sessionToken) return;
         heartbeatRunning = true;
+        heartbeatToken = sessionToken;
+        final long gen = ++heartbeatGen;
         Thread t = new Thread(() -> {
-            while (heartbeatRunning) {
+            while (heartbeatRunning && gen == heartbeatGen
+                    && sessionToken == token) {
                 event("heartbeat", "", sessionToken);
                 // 低频补查兜底: 事件通道万一漏推, 心跳周期内
                 // 捞残留日志并查核心存活。判死上限约 2 个心跳
@@ -914,13 +901,9 @@ public class TunService extends VpnService {
             log("网络清单(scan): " + networkInventory(cm)
                     + ", 本进程 uid=" + Process.myUid(), sessionToken);
             dualBindMode = scanOtherVpn(cm);
-            if (!dualBindMode && cm != null) {
-                // 3300-dual starter 竞态: 对方正在 establish
-                // 还没进 VPN 列表时首扫为空。短等复扫一次,
-                // 仍空才按先启动/单开只读。只等 150ms。
-                try { Thread.sleep(150); } catch (Exception ignored) {}
-                dualBindMode = scanOtherVpn(cm);
-            }
+            // 不再睡 150ms 复扫等对方 establish 进列表:
+            // establish 后立即复扫 + 1.5 秒后重建判定 (见下)
+            // 已覆盖同时启动竞态, 这 150ms 只拖每次单开启动。
             boundNetwork = null;
             boundToken = 0;
             wifiYielding = false;
@@ -1229,14 +1212,6 @@ public class TunService extends VpnService {
         return true;
     }
 
-    private String hashNote(String sel) {
-        if ("builtin".equals(sel)) return "";
-        String recorded = intentGojniHash != null ? intentGojniHash
-                : getSharedPreferences("cfg", MODE_PRIVATE)
-                        .getString("gojniHash-" + sel, "");
-        return recorded == null || recorded.isEmpty() ? ""
-                : " sha256=" + hashPrefix(recorded);
-    }
 
     private static String hashPrefix(String hash) {
         return hash == null || hash.isEmpty() ? "(无)"
@@ -1383,6 +1358,13 @@ public class TunService extends VpnService {
                 // protect 绕本 VPN 走系统默认网, 失败计数打日志。
                 registerNetworkObserver(sessionToken);
                 observePhysicalNetwork(sessionToken, true);
+                // control socket 落沙盒: 告诉核心配置真实路径,
+                // socket 绑同目录 config.sock (config-next.sock),
+                // 不再是工作目录下写不进的 .sock。旧下载核心无
+                // 此符号: catch 后照旧 (TCP+token), 不拦启动。
+                try {
+                    Mobile.setConfigPath(cfgFile.getAbsolutePath());
+                } catch (Throwable ignored) {}
                 Mobile.startTun(config, tunFd.getFd(), new Protector() {
                     @Override
                     public boolean protect(long fd) {
@@ -1435,30 +1417,41 @@ public class TunService extends VpnService {
         t.start();
     }
 
-    // 核心日志逐行广播到主进程: 连续重复行 (如空闲时
+    // 核心日志整批广播到主进程 (3853): 连续重复行 (如空闲时
     // "path N: closed while quiet" 一秒几十行) 折叠成一行
-    // 带 ×N, 不让日志广播风暴和首包唤醒抢 :tun/主进程 CPU。
-    // 非重复行原样逐行, CoreService contains 解析不受影响。
+    // 带 ×N; 折叠后的行以 \n 连接, 一批只发一次广播, 不再
+    // 逐行广播和首包唤醒抢 :tun/主进程 CPU。CoreService
+    // 收到后逐行拆回 LogBus 并逐行解析, 内容/顺序与逐行
+    // 广播一致。单批超 ~48K 字符才切分多发, 防 Binder
+    // 事务上限把整批日志丢掉 (held 上限 500 行的正常批
+    // 远在此之下, 仍是一批一广播)。
     private void emitCoreLines(java.util.List<String> lines,
                                long sessionToken) {
+        StringBuilder batch = new StringBuilder();
         String prev = null;
         int repeat = 0;
         for (String line : lines) {
             if (line == null || line.trim().isEmpty()) continue;
             if (line.equals(prev)) { repeat++; continue; }
             if (prev != null) {
-                log("[gojni] " + prev
-                        + (repeat > 0 ? " ×" + (repeat + 1) : ""),
-                        sessionToken);
+                appendCoreLine(batch, prev, repeat);
+                if (batch.length() >= 49152) {
+                    log(batch.toString(), sessionToken);
+                    batch.setLength(0);
+                }
             }
             prev = line;
             repeat = 0;
         }
-        if (prev != null) {
-            log("[gojni] " + prev
-                    + (repeat > 0 ? " ×" + (repeat + 1) : ""),
-                    sessionToken);
-        }
+        if (prev != null) appendCoreLine(batch, prev, repeat);
+        if (batch.length() > 0) log(batch.toString(), sessionToken);
+    }
+
+    private static void appendCoreLine(StringBuilder batch,
+                                       String line, int repeat) {
+        if (batch.length() > 0) batch.append('\n');
+        batch.append("[gojni] ").append(line);
+        if (repeat > 0) batch.append(" ×").append(repeat + 1);
     }
 
     private boolean drainMobileLogs(long sessionToken) {
@@ -1482,7 +1475,7 @@ public class TunService extends VpnService {
     // 推, 不常驻轮询日志。回调只入队立刻返回; 工作线程处理:
     // 状态事件即时广播主进程, 普通日志攒批广播 (熄屏攒批、
     // 亮屏刷出, 上限 500 行丢旧保新)。队列满丢普通日志保状态。
-    // 日志行仍逐行广播, CoreService 日志解析保留作兜底:
+    // 日志整批一广播 (3853), CoreService 拆行解析保留作兜底:
     // 结构化事件漏推/文案改了, 日志通道仍能判定。
     // 判死: core-ended 事件即时; 事件漏推靠心跳补查
     // checkCoreAlive (上限约 2 个心跳周期), 亮屏立刻补查。
@@ -1491,6 +1484,8 @@ public class TunService extends VpnService {
     private final java.util.ArrayDeque<String> heldLogLines =
             new java.util.ArrayDeque<>();
     private BroadcastReceiver screenReceiver;
+    private volatile long coreEventGen = -1;
+    private volatile Thread coreEventThread;
 
     private boolean screenOn() {
         try {
@@ -1500,15 +1495,33 @@ public class TunService extends VpnService {
     }
 
     private void startCoreEvents(long gen, long sessionToken) {
-        if (coreEventRunning) return;
+        if (coreEventRunning && coreEventGen == gen) return;
+        // 新代次: 旧工作线程捕获旧 gen/token, 还在 poll 里
+        // 抢队列事件又按 gen 不符丢弃; 旧 screenReceiver 也
+        // 还注册着。先注销旧 receiver、打断旧线程 (它醒来
+        // 见代次变自退, 已取走的事件放回队列), 再按新
+        // gen/token 起新线程与 receiver。
+        if (screenReceiver != null) {
+            try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
+            screenReceiver = null;
+        }
+        Thread oldThread = coreEventThread;
+        if (oldThread != null) oldThread.interrupt();
+        // 新会话清队列 (3855): 旧会话未处理事件/熄屏攒日志
+        // 不许串进新会话; 事件带 gen 标签, 旧线程抢走再放回
+        // 的也按 gen 丢弃 (见工作线程), 清队列才真干净。
+        coreEventQueue.clear();
+        synchronized (heldLogLines) { heldLogLines.clear(); }
         coreEventRunning = true;
+        coreEventGen = gen;
         coreDeadChecks = 0;
         try {
             Mobile.setEventHandler(new EventHandler() {
                 @Override
                 public void onEvent(String kind, String detail) {
                     // 只入队立刻返回, 不堵核心 dispatch 线程。
-                    String[] e = {kind, detail == null ? "" : detail};
+                    String[] e = {kind, detail == null ? "" : detail,
+                            String.valueOf(gen)};
                     if (coreEventQueue.offer(e)) return;
                     if ("logbatch".equals(kind)) return; // 满丢普通日志
                     // 状态事件: 挤掉最旧普通日志再入队。
@@ -1533,9 +1546,17 @@ public class TunService extends VpnService {
                             java.util.concurrent.TimeUnit.SECONDS);
                 } catch (Exception ex) { continue; }
                 if (e == null) continue;
+                if (gen != integratedGen) break; // 旧线程自退
+                // 事件 gen 标签须与本会话一致: 旧会话事件
+                // (含清队列前被旧线程抢走的) 直接丢弃, 不放回
+                // 串进新会话 (3855)。
+                if (e.length < 3
+                        || !String.valueOf(gen).equals(e[2]))
+                    continue;
                 handleCoreEvent(e[0], e[1], gen, sessionToken);
             }
         }, "integrated-core-events");
+        coreEventThread = t;
         t.setDaemon(true);
         t.start();
         // 亮屏立刻补查: 熄屏攒的日志刷出 + 核心存活复查,
@@ -1544,8 +1565,23 @@ public class TunService extends VpnService {
             screenReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent i) {
-                    flushHeldLogs(sessionToken);
-                    checkCoreAlive(sessionToken);
+                    // 3853: 解锁刷 held 日志 (上限 500 行) 不在
+                    // :tun 主线程 receiver 里做, 与解锁首包抢
+                    // 主线程; 入核心事件队列由工作线程整批刷
+                    // 出+补查, 与 logbatch/状态事件同序处理。
+                    // 非 logbatch 类, 队列满时挤掉最旧普通日志
+                    // 保它 (见 onEvent)。
+                    String[] e = {"flush-held", "",
+                            String.valueOf(gen)};
+                    if (!coreEventQueue.offer(e)) {
+                        for (String[] q : coreEventQueue) {
+                            if ("logbatch".equals(q[0])) {
+                                coreEventQueue.remove(q);
+                                break;
+                            }
+                        }
+                        coreEventQueue.offer(e);
+                    }
                 }
             };
             registerReceiver(screenReceiver,
@@ -1555,7 +1591,9 @@ public class TunService extends VpnService {
 
     private void handleCoreEvent(String kind, String detail,
             long gen, long sessionToken) {
-        if (gen != integratedGen) return;
+        // 代次+token 双查 (3855): 处理途中会话已换, 旧事件
+        // 不许再广播/判死新会话。
+        if (gen != integratedGen || sessionToken != token) return;
         if ("logbatch".equals(kind)) {
             if (!screenOn() && integratedStarted) {
                 synchronized (heldLogLines) {
@@ -1571,7 +1609,11 @@ public class TunService extends VpnService {
         }
         // 状态事件即时: 先刷熄屏攒的日志保顺序, 再广播状态。
         flushHeldLogs(sessionToken);
-        if ("tunnel-up".equals(kind)) {
+        if ("flush-held".equals(kind)) {
+            // 解锁: held 已在上面整批刷出, 再补查存活 (原
+            // receiver 主线程的 flush+check, 现工作线程同序)。
+            checkCoreAlive(sessionToken);
+        } else if ("tunnel-up".equals(kind)) {
             drainMobileLogs(sessionToken);
             log("核心事件: tunnel-up", sessionToken);
         } else if ("core-ended".equals(kind)) {
@@ -1606,7 +1648,11 @@ public class TunService extends VpnService {
     // 连续两次 false 判死。普通 Xray 节点不走集成核心, 无此
     // 回调, 旧路径 (hev 心跳 + CoreService 进程监视) 不变。
     private void checkCoreAlive(long sessionToken) {
-        if (!integratedMode || !integratedStarted || integratedStopping) {
+        // 心跳在途 token 查 (3855): 旧心跳线程睡醒/补查时
+        // 会话已换, 不许拿旧 token 判死/捞日志串新会话。
+        if (sessionToken != token
+                || !integratedMode || !integratedStarted
+                || integratedStopping) {
             return;
         }
         // 后台降耗: 熄屏心跳补查不捞日志逐行广播唤醒主进程
@@ -1628,6 +1674,7 @@ public class TunService extends VpnService {
     }
 
     private void onCoreDead(long sessionToken, String why) {
+        if (sessionToken != token) return; // 旧会话判死不打新会话
         drainMobileLogs(sessionToken);
         flushHeldLogs(sessionToken);
         try {

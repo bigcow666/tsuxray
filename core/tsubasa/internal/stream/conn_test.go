@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
@@ -945,6 +946,44 @@ func TestWhatComesAfterTheCloseIsGivenBack(t *testing.T) {
 	if c.queueWindowUpdates(time.Now()); c.connRecvd != 1200 || c.connConsumed != 1200 {
 		t.Errorf("1200 bytes came after the close: %d counted, %d given back", c.connRecvd, c.connConsumed)
 	}
+}
+
+// A stream that is over and read goes at the next turn. It is known for a minute, in the order it
+// went, and for longer among the last 1024; what comes late for it is given back once.
+func TestAStreamThatIsOverGoesAndIsRemembered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newConn(Config{MaxStreams: 3})
+		_, unread, _ := c.peerStream(1), c.peerStream(3), c.peerStream(5)
+		if c.peerStream(7) != nil {
+			t.Fatal("a stream beyond the limit is taken")
+		}
+		turn := func(after time.Duration, open, known int, read uint64) {
+			t.Helper()
+			time.Sleep(after)
+			c.queueWindowUpdates(time.Now())
+			if c.Streams() != open || c.theirs != open || len(c.forgotten) != known || len(c.goneOrder) != known || c.connConsumed != read {
+				t.Fatalf("%d streams, %d the peer's, %d known that are over, %d in their order, %d bytes read; want %d, %d and %d",
+					c.Streams(), c.theirs, len(c.forgotten), len(c.goneOrder), c.connConsumed, open, known, read)
+			}
+		}
+		c.onStreamData(unread, 0, []byte("abc"), true)
+		unread.writeClosed, unread.finSent, unread.finAcked = true, true, true
+		c.onFrames([]frame{{typ: fReset, id: 5}}, time.Now())
+		turn(time.Second, 2, 2, 0) // the refused one and the reset one are over
+		_, _ = unread.Read(make([]byte, 3))
+		turn(0, 1, 3, 3)
+		c.lateData(3, 5)
+		c.lateData(3, 4)
+		for i := range 1023 {
+			c.givenUp(uint64(1001 + 2*i))
+		}
+		turn(time.Minute-time.Second, 1, 1026, 5)
+		turn(time.Nanosecond, 1, 1025, 5) // without the refused one, which went first
+		turn(time.Second, 1, 1024, 5)     // nor the reset one
+		if _, ok := c.forgotten[3]; !ok {
+			t.Fatal("one of the last 1024 is not known any more")
+		}
+	})
 }
 
 // Pieces of a stream that overlap, repeat and arrive in any order come out as

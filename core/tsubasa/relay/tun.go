@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/tun"
 )
 
@@ -136,7 +135,7 @@ func NewTunClientVia(dev *tun.Device, relays []*net.UDPAddr, hop, cfg Config, ke
 // calibration, FEC, CC, multi-route failover and the scorecard are all identical
 // to NewClient -- only the application side differs.
 func NewTunClient(dev *tun.Device, servers []*net.UDPAddr, cfg Config, keepalive time.Duration) *Client {
-	return &Client{app: TunPacketIO(dev, cfg), servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf(), silence: make(chan *link.Link, 1)}
+	return newClient(TunPacketIO(dev, cfg), cloneServers(servers), cfg, keepalive)
 }
 
 // tunUpstream is the VPN-mode server upstream (an upConn): decoded client IP

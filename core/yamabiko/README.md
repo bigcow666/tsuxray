@@ -128,7 +128,10 @@ on your ordinary connection (`route.domestic`), and names found to be
 served domestically (see *How names are sorted*). Without administrator rights,
 set `socks-listen = "127.0.0.1:1080"` and point applications at that proxy,
 which sends everything it is given through the tunnel. `mode = "adapter"`
-makes it the adapter again with that line left where it is.
+makes it the adapter again with that line left where it is. On Linux, let a UDP
+socket hold 4 to 8 MB for such a run, or one in a container, and downloads go
+faster: `sudo sysctl -w net.core.rmem_max=8388608` on the host, before it starts
+([why](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)).
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
@@ -222,16 +225,18 @@ Mac needs to be told before it opens `Yamabiko.app`.
   looks for the routes that lose least, each way, by itself: nothing to set
   here.
 - **A choice of how the tunnel looks.** `[obfs]` leaves no fixed bytes in any
-  packet. `look = "quic"` with `look-name = "a.site.example"`, in its place
+  packet. `look = "quic"`, in its place
   and over UDP, opens each session as Chrome opens an HTTP/3 connection to
-  that site, its first flight Chrome 158's as captured, and gives every
+  a site, its first flight Chrome 158's as captured, and gives every
   packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
-  the flow with Chrome's TLS ClientHello. To anyone who probes the server it
-  is that site; nothing is set there (one older than 312.25 needs `-look quic
-  -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
+  the flow with Chrome's TLS ClientHello. yamabiko chooses the site; where a network
+  cuts one off by its name it goes on in another's, at another port of the server, and does not ask
+  for that one again for a day. `look-name = "a.site.example"` is for a site of your own. To anyone
+  who probes the server it is that site; nothing is set there (one older than 312.25 needs
+  `-look quic -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
   answers only a hello that no browser would send, so yamabiko sends it that one, and
   to a newer server the first time it meets it. In a `tsubasa://` link:
-  `look=quic&sni=a.site.example`, and `hello=browser` for a newer server, which then
+  `look=quic`, `sni=a.site.example` with a site of your own, and `hello=browser` for a newer server, which then
   never gets that one; `tsubasa-tun -link` writes both.
   tsubasa's *How it works* says what the look does and does not imitate.
 - **TCP as streams.** Where the server runs with `-streams`, a TCP connection
@@ -242,25 +247,38 @@ Mac needs to be told before it opens `Yamabiko.app`.
   adapter, browsers are told that a site has no HTTP/3 and use TCP, by which a
   page is there about a fifth sooner; `streams.http3 = true` lets it through.
   Other UDP stays in packets, where error correction protects it, unless
-  `streams.udp = true` has the server open the way to the site for it too. It is
-  as fast and as well protected so, with a server newer than 312.25; with an
-  older one HTTP/3 crawls.
+  `streams.udp = true` has the server open the way to the site for it too, and
+  ask for names itself. It is as fast and as well protected so, with a server
+  newer than 312.25; with an older one HTTP/3 crawls. It is for a server that
+  cannot forward UDP: the server has a port for each destination then, and two
+  players or callers rarely connect straight.
   `max-rate = "30M"` gives the line's upload speed, which streams then never go
   above; the server's `-max-rate` does the same for downloads. `conn-window`
   (32M) is how far downloads may run ahead of what applications have read, all
   together; one has up to half of it. Told a memory limit, as on a phone,
   yamabiko takes a quarter of the limit instead.
-- **A local control address.** `control` serves `/status`, `/switch`,
+- **A local control address.** `control = "unix:yamabiko.sock"` is a socket file
+  beside the config, and there yamabiko is driven, over HTTP: `/status`, `/switch`,
   `/config`, `/names`, `/flows`, `/connections`, `/nodes`, `/subscription`,
-  `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit` over
-  HTTP, to programs on this machine only.
-  `control = "unix:yamabiko.sock"` is a socket file beside the config, which
-  takes no port and which only the config file's owner may use (on Windows:
-  whoever may write in its folder); ask it as `curl --unix-socket yamabiko.sock
-  http://localhost/status`. `control = "127.0.0.1:9301"` is an address and
-  port, as before, where a request from another address, with another `Host`,
-  or from a web page's script is refused. The panel reads `control` from the
-  config beside it. `metrics` serves JSON and Prometheus figures.
+  `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit`, as in
+  `curl --unix-socket yamabiko.sock http://localhost/status`.
+  The system opens it to who may write the config, its owner and its group where
+  that may, and to nobody else (on Windows: to whoever may write in its folder, and
+  to who started yamabiko).
+  `control = "127.0.0.1:9301"` is an address and port, where anybody on this machine
+  can ask. So yamabiko only tells there how it does, by `/status`, `/names`,
+  `/flows`, `/connections` and `/metrics`, and has a socket file as well, called as
+  the config is, by which the panel goes; up to 313.05 it was driven there too. It
+  refuses a request from another machine, one with another `Host`, and a web page's.
+  `metrics` serves JSON and Prometheus figures.
+- **Settings in effect as they are saved**, in the panel or by `POST /config`: which servers there
+  are and how they are spoken with, the disguise, `dns`, the networks that go direct, the gateway,
+  what is let in. What is open stays open. Where the server does not answer to what was saved,
+  everything goes on as before and yamabiko keeps trying, so the two ends can be changed one after
+  the other. What the adapter and the program are made with waits for yamabiko to start again: the
+  mode, `tun`, `tun-addr`, `tun-mtu`, `route.ipv6`, `conn-window`, `control`, `names.enabled` and
+  `names.remember`. `/status` says under `settings` what waits, and what could not be had and why. A
+  file that is edited by hand is read at the next start.
 - **A desktop panel.** The panel in `gui/` shows which exit is in use and how
   each is doing, the paths to every server in use with the round trip and the
   last two minutes' traffic of each, what every program is connected to and by
@@ -471,6 +489,14 @@ on that lane left by the new one.
   reached from there. Windows and macOS go the same way through the adapter
   and have not been run; nor has a phone, where the adapter is given the
   address the config names.
+- **What listens on this computer is not reached from the server's side.** What
+  comes out of the tunnel answers something that went out: a connection that
+  begins there is turned away, whoever has it begin, and the log says so once;
+  a UDP port is open to all once a program has sent by it, as games between
+  players need. For a server with `-client-to-client`, whose other clients are
+  to reach this one, `let-in = true` lets in what begins (in the panel:
+  Settings, The adapter); this machine's firewall is then all there is before
+  it. Your own machines on the *Machines* page need nothing.
 - **DNS.** yamabiko gives its adapter resolvers (`dns`; by default `1.1.1.1`
   and `8.8.8.8`) so that names are resolved by resolvers of your choosing,
   through the tunnel, rather than by whichever the local network hands out.

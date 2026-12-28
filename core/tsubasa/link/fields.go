@@ -557,6 +557,11 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 		RecvAt: time.Duration(a.RecvAt) * time.Microsecond,
 		Hold:   time.Duration(a.Hold) * time.Microsecond,
 	}, now)
+	if told.RTT > 0 {
+		if at := now.Add(-told.RTT - time.Duration(a.Hold)*time.Microsecond).UnixNano(); at > l.ps.arrived.Load() {
+			l.ps.arrived.Store(at)
+		}
+	}
 	if l.along != nil {
 		p.fates.told(crypto.ParseCounter(a.Ctr).Number, a.Came, told.Queue, now)
 	}

@@ -123,13 +123,7 @@ It needs macOS with Xcode, XcodeGen, Go, and membership of the Apple
 Developer Program: the Network Extensions capability is not given to a free
 Apple ID, so a build signed with one does not install.
 
-    # the Go core, at the root of the repository
-    go install golang.org/x/mobile/cmd/gomobile@latest
-    go install golang.org/x/mobile/cmd/gobind@latest
-    go get golang.org/x/mobile/bind@latest
-    gomobile init
-    gomobile bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
-    git checkout -- go.mod go.sum
+    sh mobile/bind.sh     # the Go core, Yamabiko.xcframework at the root of the repository
 
     mkdir -p mobile/vpn/Frameworks
     cp -R Yamabiko.xcframework mobile/vpn/Frameworks/

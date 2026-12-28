@@ -5,9 +5,12 @@ package yamabiko
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
 type synthRouteOpener struct {
@@ -158,5 +161,123 @@ func TestStreamRouterSynthWaitsForSession(t *testing.T) {
 	}
 	if opener.dialCount() != 1 {
 		t.Fatalf("dialed %d times, want 1", opener.dialCount())
+	}
+}
+
+// A dialSynth waiting with no opener yet wakes when setOpener
+// lands, not at the next 20ms poll: the opener is set well
+// inside a poll interval and the dial must return promptly
+// after it (generous bound for loaded CI, still far under
+// the 6s deadline a missed wake would burn).
+func TestDialSynthWakesOnSetOpener(t *testing.T) {
+	r := newStreamRouter(&recordingInjector{}, true, false)
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := r.dialSynth("203.0.113.7:443")
+		done <- result{c, err}
+	}()
+	// Let the waiter park on the wake channel/poll first.
+	time.Sleep(55 * time.Millisecond)
+	setAt := time.Now()
+	r.setOpener(&synthRouteOpener{})
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("dialSynth after setOpener: %v", res.err)
+		}
+		if res.conn != nil {
+			res.conn.Close()
+		}
+		if waited := time.Since(setAt); waited > 500*time.Millisecond {
+			t.Fatalf("dialSynth took %v after setOpener, wake missed", waited)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dialSynth did not return after setOpener")
+	}
+}
+
+type synthFlipOpener struct {
+	synthRouteOpener
+	avail bool
+}
+
+func (o *synthFlipOpener) StreamsAvailable() bool { return o.avail }
+
+// Failure latch, in the state the latch actually leaves
+// (everStreams cleared, suppression set): a synth-eligible SYN
+// is not held on the synthesizer and places in the packet
+// tunnel at once (3854 placement; 3855's drop-for-
+// retransmission reverted in 3856). available() seeing streams
+// re-arms at once. Tombstones keep the 5s default, not the
+// router's 60s placement.
+func TestStreamRouterSynthFailureLatch(t *testing.T) {
+	engine := &recordingInjector{}
+	r := newStreamRouter(engine, true, false)
+	opener := &synthFlipOpener{}
+	r.setOpener(opener)
+	r.enableSynth(func([]byte) error { return nil })
+	t.Cleanup(r.closeSynth)
+	if r.synth.cfg.timeWait != 5*time.Second || r.synth.cfg.rstTombstone != 5*time.Second {
+		t.Fatalf("tombstones %v/%v, want 5s defaults", r.synth.cfg.timeWait, r.synth.cfg.rstTombstone)
+	}
+	r.latchNoStreams() // real state: everStreams=false, suppressed
+	if r.everStreams.Load() {
+		t.Fatal("latch left everStreams set")
+	}
+	syn := buildSynthAppPkt(12348, synthAppISN, 0, tcpSYN, 65535, nil, synthSYNOpts(synthTestMSS, 7))
+	if !r.RouteOutbound(syn) {
+		t.Fatal("suppressed SYN held on synthesizer, want packet tunnel")
+	}
+	if opener.dialCount() != 0 {
+		t.Fatalf("suppressed SYN dialed %d times", opener.dialCount())
+	}
+	// Streams flip on: available re-arms and clears suppression.
+	opener.avail = true
+	if !r.available(false, netip.MustParseAddr("93.184.216.34")) {
+		t.Fatal("available false with streams on")
+	}
+	if r.synthSuppressUntil.Load() != 0 || !r.everStreams.Load() {
+		t.Fatal("available did not re-arm latch")
+	}
+}
+
+type synthNoStreamsOpener struct{ synthRouteOpener }
+
+func (o *synthNoStreamsOpener) OpenStream(string) (net.Conn, error) {
+	return nil, relay.ErrNoStreams
+}
+
+// OpenStream ErrNoStreams latches suppression too (3855 P3),
+// not only the dialSynth wait timeout.
+func TestDialSynthErrNoStreamsLatches(t *testing.T) {
+	r := newStreamRouter(&recordingInjector{}, true, false)
+	r.setOpener(&synthNoStreamsOpener{})
+	r.everStreams.Store(true)
+	if _, err := r.dialSynth("93.184.216.34:443"); err == nil {
+		t.Fatal("dialSynth succeeded against ErrNoStreams opener")
+	}
+	if r.everStreams.Load() || r.synthSuppressUntil.Load() <= time.Now().UnixNano() {
+		t.Fatal("ErrNoStreams did not latch suppression")
+	}
+}
+
+// Wake is unconditional when streams are available (3855 P1):
+// everStreams already true must not skip waking a parked waiter.
+func TestAvailableWakesEvenWhenEverStreams(t *testing.T) {
+	r := newStreamRouter(&recordingInjector{}, true, false)
+	r.setOpener(&synthRouteOpener{})
+	r.everStreams.Store(true)
+	wake := r.wakeChan()
+	if !r.available(false, netip.MustParseAddr("93.184.216.34")) {
+		t.Fatal("available false with streams on")
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("available did not wake waiters when everStreams already true")
 	}
 }

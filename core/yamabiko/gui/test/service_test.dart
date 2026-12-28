@@ -276,6 +276,97 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a restart is asked for by what waits for one, and by no save',
+      (tester) async {
+    bigWindow(tester);
+    final asked = <String>[];
+    var began = 1;
+    var left = {'restart': <String>[], 'problem': ''};
+    var saves = 'saved 900 bytes to yamabiko.toml: in effect';
+    final api = Api('http://127.0.0.1:9301', client: MockClient((r) async {
+      asked.add('${r.method} ${r.url.path}');
+      switch (r.url.path) {
+        case '/status':
+          return http.Response(
+              jsonEncode(statusJson()..['settings'] = left), 200);
+        case '/config/fields':
+          return http.Response(r.method == 'POST' ? saves : '{}', 200);
+        case '/v1/about':
+          return http.Response(
+              jsonEncode({
+                'program': 'yamabiko',
+                'began': '2026-01-0${began}T00:00:00Z'
+              }),
+              200);
+        case '/v1/restart':
+          began++;
+          left = {'restart': <String>[], 'problem': ''};
+          return http.Response('{}', 200);
+      }
+      return http.Response('[]', 200);
+    }));
+    addTearDown(api.close);
+    final launcher = FakeLauncher();
+    await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(const Look(0, false)),
+        home: HomeShell(api: api, launcher: launcher, findLauncher: false)));
+    Future<void> polled() async {
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    Future<void> save() async {
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await polled();
+    }
+
+    await polled();
+    await tester.ensureVisible(find.widgetWithText(TopTab, 'Settings'));
+    await tester.tap(find.widgetWithText(TopTab, 'Settings'));
+    await polled();
+    await save();
+    expect(find.text('Saved and in effect.'), findsOneWidget);
+    expect(find.byType(RestartNotice), findsNothing);
+
+    // The adapter's address is one for the next start.
+    left = {
+      'restart': ['tun_addr'],
+      'problem': ''
+    };
+    saves = 'saved 900 bytes to yamabiko.toml: in effect, but once yamabiko '
+        'starts again for tun_addr';
+    await save();
+    expect(find.text('Saved.'), findsOneWidget);
+    const some = 'Saved. Some of it takes effect when yamabiko starts again.';
+    expect(find.text(some), findsOneWidget);
+    await tester.tap(find.byTooltip('Later'));
+    await polled();
+    expect(find.text(some), findsNothing, reason: 'it was put off');
+    await save();
+    expect(find.text(some), findsOneWidget, reason: 'saved again');
+    await tester.tap(find.descendant(
+        of: find.byType(RestartNotice),
+        matching: find.text('Restart service')));
+    await polled();
+    await polled();
+    expect(asked, contains('POST /v1/restart'));
+    expect(asked, isNot(contains('POST /quit')),
+        reason: 'it begins again by itself, with the rights it has');
+    expect(launcher.started, 0);
+    expect(find.byType(RestartNotice), findsNothing);
+
+    // The server does not answer to what was saved, and then it does.
+    left = {'restart': <String>[], 'problem': 'no answer in 20s'};
+    await polled();
+    expect(find.textContaining('no answer in 20s'), findsOneWidget);
+    expect(find.text('Restart service'), findsNothing);
+    left = {'restart': <String>[], 'problem': ''};
+    await polled();
+    expect(find.byType(RestartNotice), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   group('nodes', () {
     // yamabiko running on n1 of three nodes: its status lists n1 alone, its
     // check all three.
