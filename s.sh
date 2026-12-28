@@ -67,7 +67,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=313.33
-SCRIPT_VERSION=9.7.37
+SCRIPT_VERSION=9.7.38
 LATEST_PROFILE=313.33
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
@@ -152,6 +152,9 @@ valid_host_port() {
     case "${1:-}" in *:*) ;; *) return 1;; esac
     local host="${1%:*}" port="${1##*:}"
     [ -n "$host" ] || return 1
+    # auto 是菜单关键词 (清空自动选站), 不是真站点: auto:443 绝不接受,
+    # 否则链接会出 sni=auto、单元会带 -look-site auto:443, 客户端连不上。
+    case "$(printf '%s' "$host" | tr 'A-Z' 'a-z')" in auto) return 1;; esac
     case "$host" in *[!A-Za-z0-9._-]*|.*|*..*) return 1;; esac
     is_num "$port" || return 1
     [ "${#port}" -le 5 ] || return 1
@@ -218,6 +221,8 @@ load_conf() {
         # 永不裸连: 手改/旧配置 LOOK 空且 OBFS=0 时归一开 obfs
         # (312.25 服务端自动识别伪装, 裸连会静默成功)。
         if [ -z "$LOOK" ] && [ "$OBFS" != "1" ]; then OBFS=1; fi
+        # 存量误填 LOOKSITE=auto:443 归一为空 (自动选站), 不带进单元/链接
+        case "$(printf '%s' "${LOOKSITE%:*}" | tr 'A-Z' 'a-z')" in auto) LOOKSITE="";; esac
         FAKETCP=0
         case "$PROFILE" in 301.01|312.25|313.05|313.33) ;; 310.29|310.30|310.34) PROFILE=312.25;; *) PROFILE=301.01;; esac
         if [ ! -f "$CONF_310" ]; then
@@ -544,10 +549,16 @@ show_link() {
     # fake-TCP 安卓要 root 已去掉, 服务端恒 -tcp-listen。
     local q="" link
     add_q() { [ -n "$q" ] && q="$q&"; q="$q$1"; }
-    if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
+    if [ -n "$LOOK" ]; then
         echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
-                add_q "look=quic"
-        add_q "sni=$(urlencode "${LOOKSITE%:*}")"
+        # look 开恒出 look=quic (官方 subscribe.go 格式), 站点留空=自动选站
+        # 只省略 sni, 绝不写 sni=auto; 老客户端靠 look=quic 识别伪装,
+        # 缺了会误导入成 obfs 与服务端对不上。存量误填 auto:443 同样省略。
+        add_q "look=quic"
+        case "$(printf '%s' "${LOOKSITE%:*}" | tr 'A-Z' 'a-z')" in
+            ''|auto) ;;
+            *) add_q "sni=$(urlencode "${LOOKSITE%:*}")" ;;
+        esac
     else
         echo "导入链接（官方格式，复制到 TsuXray 节点页粘贴导入）:"
                 if [ "$OBFS" = "1" ]; then
@@ -1178,6 +1189,7 @@ do_update_latest() {
         echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须。"
         [ "${CARRY_ON:-}" = "1" ] && echo "警告: 链入口开着, 更新到 313.33 后链入口代次为 310, 上一级中转须同为 310 代, 异代连不上"
         relay_has_middle && echo "警告: 本机中转程序版本保持 $(middle_profile_detected) 不被更新覆盖, 须与下一跳同代"
+        [ -n "$LOOK" ] && echo "一键更新会把 look 伪装站改成 auto (清空自动选站, 被拦自动换名换端口; 旧档快照保留原站点, 菜单 [12] 切回即恢复)"
         ask "确认更新到 313.33? (与 310/312 客户端互通, 新优化须客户端同升) (y/N)" "N"
         case "$REPLY" in y|Y) ;; *) echo "已取消更新, 保持当前版本"; return;; esac
     fi
@@ -1198,7 +1210,17 @@ do_update_latest() {
         cp "$snap313" "$CONF" && chmod 600 "$CONF" || { tx_rollback; return; }
         load_conf
     fi
-    PROFILE=313.33; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
+    PROFILE=313.33
+    # 一键更新到 313.33: look 开着就把伪装站改 auto (清空自动选站, 被拦自动换名换端口)。
+    # 只此入口改; 菜单 [12] 手动切档/[1] 安装选择保留已填站点, 填 auto 才清。
+    # 旧档快照已在上面 save_conf 存好原站点, 切回旧档即恢复; obfs/look 关不动。
+    if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
+        echo "一键更新: look 伪装站 $LOOKSITE 改为 auto (清空自动选站; 旧档快照保留原站点, 菜单 [12] 切回即恢复, 菜单 [4] 选 3 可再填固定站点)"
+        LOOKSITE=""
+    elif [ -n "$LOOK" ]; then
+        echo "一键更新: look 伪装站已是 auto (自动选站)"
+    fi
+    SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     echo "一键更新到最新版 313.33，沿用该档端口 $PORT 和密码 (312.25/301.01 配置单独保留, 菜单 [12] 可切回; 中转/链入口独立保留, 中转程序版本不覆盖)"
     relay_conflict_check || { echo "没更新: 端口重叠, 先改端口 (菜单13/7)"; tx_rollback; return; }
     install_deps || { die "依赖安装失败"; tx_rollback; return; }
@@ -1538,7 +1560,7 @@ do_settings_menu() {
         echo "----- 功能设置 (服务端) -----"
         echo " 1. 多端口范围 (当前 $PORT-$(seg_end "$PORT" "$PORTS"), 可改任意范围, 例如 30000-30007 或单个 30000, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, off=不限/清空)"
-        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK ${LOOKSITE:-自动选站}" || echo "关"), 已填站点固定不变不随机换, 菜单3填auto清空才启用313.33自动选/被拦换名换端口, 新装默认留空自动选, off关, 与 obfs 不共用, 须 App 同开 look)"
+        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK ${LOOKSITE:-自动选站}" || echo "关"), 已填站点固定不变不随机换, 菜单3填auto清空或一键更新到313.33改auto才启用自动选/被拦换名换端口, 新装默认留空自动选, off关, 与 obfs 不共用, 须 App 同开 look)"
         echo " 4. 端口跳跃时间 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
         echo " 6. FEC (当前 $(onoff "$FEC"))"
@@ -2958,7 +2980,7 @@ menu() {
         if relay_only; then
             echo " 2. 一键更新中转程序 ($(middle_profile_eff); 本机是中转机, 只更新中转并重写单元, 不装服务端)"
         else
-            echo " 2. 一键更新到最新版 ($LATEST_PROFILE; 服务端+中转一起更新, 只装中转时只更新中转)"
+            echo " 2. 一键更新到最新版 ($LATEST_PROFILE; 服务端+中转一起更新, look开着时伪装站改auto自动选, 只装中转时只更新中转)"
         fi
         echo " 3. 查看状态与导入链接"
         echo " 4. 功能设置 (多端口/max-rate/look/端口跳跃时间 等)"
