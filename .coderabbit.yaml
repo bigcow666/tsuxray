@@ -1,0 +1,121 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Prepared locally 2026-12-28. NOT pushed. Push only on li's explicit nod.
+# Purpose: catch missing / misaligned / random errors, not only code bugs.
+language: zh-CN
+tone_instructions: >
+  Direct and specific. Cite file and line. Separate proven defect,
+  inconsistency, and speculation. Never claim device verification.
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  auto_review:
+    enabled: true
+    drafts: false
+  # Do NOT exclude markdown: outline/README/docs misalignment is in scope.
+  path_filters:
+    - "!**/*.apk"
+    - "!**/*.aar"
+    - "!**/*.so"
+    - "!**/*.dat"
+    - "!**/*.png"
+    - "!**/*.webp"
+  path_instructions:
+    - path: "**/*.md"
+      instructions: |
+        Documentation / outline consistency review (highest priority here):
+        - Every version, core version, script version, package name,
+          versionCode, hash, size, default value, and feature claim in
+          docs must match the code/config in this PR and the rest of
+          the repo. Flag stale numbers left from older versions.
+        - Flag missing items: a code change with no matching README /
+          changelog / outline entry, and a doc claim with no code.
+        - Flag misalignment: docs describing behavior the code does not
+          implement, defaults that differ from code defaults, menu or
+          UI text that differs from strings in code.
+        - Flag contradictions inside the same document and across
+          documents (README vs outline vs changelog vs comments).
+        - Flag deprecated/superseded versions presented as current,
+          and current stable version not identified consistently.
+        - Flag invented or unverifiable claims: performance, battery,
+          speed, "fixed", "verified", "official-equivalent" without
+          evidence stated in the PR. Build/test/review is not device
+          verification; flag any wording that conflates them.
+        - Flag missing pros/cons where a user-facing toggle is
+          documented (e.g. Reject QUIC on/off), and missing warnings
+          for behavior changes, data loss, or incompatibility.
+    - path: "core/**"
+      instructions: |
+        Core is official upstream (tsubasa/yamabiko) plus a small,
+        explicit graft set. Flag ANY change to official core logic
+        that is not clearly an approved graft: paths cap, QUIC refusal,
+        loss accounting (RecvLoss/dl/PeerSent/tombstone), Android
+        graft, control socket, update-socks, connlog, token guard,
+        via chain. Flag silent deletion of official or grafted
+        functions, dead/compat keys removed, defaults changed,
+        wire-format changes, and performance-path changes (counting,
+        aggregation, timers, polling, allocation in hot paths) made
+        without stated measurement. A desktop-only upstream fix must
+        not change Android data-plane behavior; flag if it does.
+    - path: "app/**"
+      instructions: |
+        App adapts to the core; the core does not adapt to the App.
+        Flag: features silently dropped or renamed, defaults changed
+        (paths, Reject QUIC, hello, look/obfs never naked), display
+        numbers that are invented/capped/hard-converted instead of
+        real counters, internal build numbers in app name/home UI
+        (log/monitor only), package-identity misalignment between
+        formal (cc.bgb.tsuxray) and coexist
+        (cc.bgb.tsuxray.coexist) builds, settings that save but do
+        not take effect, import/export link fields that do not
+        round-trip or deviate from official link format, and any
+        change whose scope exceeds the PR description.
+    - path: "s.sh"
+      instructions: |
+        Flag: menu text naming a stale version/profile, defaults that
+        differ from the pinned profile, stored user settings silently
+        upgraded or overwritten (port/password/look site), look/obfs
+        states that can end up naked, one-click update changing
+        anything not stated in its confirmation text, snapshot/
+        rollback paths that can lose the previous config, and link
+        generation that omits look/hello fields or emits sni=auto.
+    - path: "**/*"
+      instructions: |
+        Whole-PR completeness check:
+        - List anything in the PR description not present in the diff,
+          and anything in the diff not mentioned in the description.
+        - Flag files that look stale, duplicated, or left over from a
+          superseded version; flag generated/build artifacts committed
+          by accident; flag secrets, signing material, node addresses,
+          domains, passwords, tokens, or app lists in any file.
+        - Flag scope creep: unrelated refactors, renames, formatting
+          churn, or parameter changes bundled with a fix.
+        - Flag missing tests for changed behavior and tests that assert
+          the old behavior after a change.
+  pre_merge_checks:
+    custom_checks:
+      - name: "Docs match code"
+        mode: warning
+        instructions: |
+          Fail-warn if any documented version, default, feature, or
+          behavior in this PR does not match the code in this PR, or
+          if a user-visible change has no documentation update.
+      - name: "No silent scope change"
+        mode: warning
+        instructions: |
+          Fail-warn if the diff changes defaults, deletes functions,
+          changes core/official logic, or touches data-plane timing,
+          counting, aggregation, or polling without the PR description
+          explicitly stating it and why.
+      - name: "No unverified claims"
+        mode: warning
+        instructions: |
+          Fail-warn if PR text or docs claim speed, battery, stability,
+          or "fixed/verified" results without stated evidence, or
+          present build/test/review as device verification.
+knowledge_base:
+  opt_out: false
+chat:
+  auto_reply: true
