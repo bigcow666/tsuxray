@@ -38,6 +38,16 @@ public final class HelloTest {
                 "nodes also");
         eq(true, ViaGuard.nodesFormNeeded("1.2.3.4", true, "quic"),
                 "nodes also+hello");
+        // 新建/导入默认: 没写 hello 只 look=quic 开;
+        // tls/无 look/obfs(none) 关; 显式写了按链接。
+        eq(true, ViaGuard.helloDefault(null, "quic"), "def quic");
+        eq(true, ViaGuard.helloDefault("", " QUIC "), "def quic case");
+        eq(false, ViaGuard.helloDefault(null, "tls"), "def tls");
+        eq(false, ViaGuard.helloDefault(null, ""), "def no-look");
+        eq(false, ViaGuard.helloDefault(null, "none"), "def obfs");
+        eq(false, ViaGuard.helloDefault(null, null), "def null-look");
+        eq(true, ViaGuard.helloDefault("browser", "tls"), "def explicit on");
+        eq(false, ViaGuard.helloDefault("none", "quic"), "def explicit off");
         System.out.println("ALL PASS");
     }
 }

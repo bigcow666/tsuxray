@@ -353,6 +353,18 @@ static boolean parseHello(String raw) {
             && "browser".equals(raw.trim().toLowerCase(Locale.ROOT));
 }
 
+// 新建/导入节点 hello 默认 (3850): 链接显式写了 hello
+// 就按链接 (browser 开、其余关); 没写时只 look=quic
+// 默认开 (安全档, 旧服务端照旧探测), TLS look 默认关
+// (旧服务端 TLS 伪装握手可能直接失败), 无 look/obfs
+// 默认关。存量已保存节点不走这里, 原值不动。
+static boolean helloDefault(String raw, String look) {
+    if (raw != null && !raw.trim().isEmpty())
+        return parseHello(raw);
+    return look != null
+            && "quic".equals(look.trim().toLowerCase(Locale.ROOT));
+}
+
 // hello 只在 look 开时才有握手可改: look 关/obfs 时开着
 // 只是存着不生效 (同 look-name 保留口径, 切回 QUIC/TLS
 // 自动生效), 不拦截保存/导入, 表单与日志明说。

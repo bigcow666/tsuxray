@@ -559,6 +559,8 @@ public class MainActivity extends Activity {
                 .putBoolean("memLimitNo64Migrated", true)
                 .putBoolean("memLimitDefaultFreeMigrated", true)
                 .putInt("memLimitMode", 0).apply();
+        LogBus.add("核心内存上限已重置为不限制 "
+                + "(旧默认残留清理, 设置里可重新选)");
     }
 
     // FEC target 不自动迁移: 存量值 (含用户手动设的 0.0005)
@@ -580,7 +582,7 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.3 (" + Diagnostics.INTERNAL_BUILD
+        LogBus.add("[版本] TsuXray 0.2.0.2 (" + Diagnostics.INTERNAL_BUILD
                 + " 本地包 · 核心 313.05)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
@@ -3387,15 +3389,26 @@ public class MainActivity extends Activity {
         editDivider(tunnelForm);
         // 浏览器握手 hello=browser (313 官方链接参数): 开=
         // 服务端按浏览器原样收 look 握手 (双钥匙), 省一遍
-        // 探测握手。默认关, 存量节点无字段=关; 只对 313
-        // 服务端有意义, 旧服务端开了也不认、照旧探测。
-        // 只配 QUIC/TLS 伪装生效, 关/obfs 时存着不生效。
+        // 探测握手。新建节点 look=QUIC 默认开 (旧服务端
+        // 照旧探测), TLS/关/obfs 默认关 (TLS 旧服务端握手
+        // 可能失败); 存量节点按已存值, 不动。只配
+        // QUIC/TLS 伪装生效, 关/obfs 时存着不生效。
+        final boolean[] helloTouched = {false};
+        final boolean[] helloSyncing = {false};
         Switch nodeHelloSwitch = switchRow(tunnelForm,
-                "浏览器握手 hello", old != null && nodeHello(old));
+                "浏览器握手 hello", old != null ? nodeHello(old)
+                        : nodeDisguiseSpinner
+                                .getSelectedItemPosition() == 1);
         styleEditSwitch(nodeHelloSwitch);
+        if (old == null) {
+            nodeHelloSwitch.setOnCheckedChangeListener((v, on) -> {
+                if (!helloSyncing[0]) helloTouched[0] = true;
+            });
+        }
         editDivider(tunnelForm);
-        editNote(tunnelForm, "默认关; 只对 313 服务端, "
-                + "须配 QUIC/TLS 伪装才生效 (hello=browser)。");
+        editNote(tunnelForm, "新建 QUIC 伪装默认开, TLS/关/obfs "
+                + "默认关; 只对 313 服务端, 须配 QUIC/TLS "
+                + "伪装才生效 (hello=browser)。");
         Runnable syncDisguiseName = () -> {
             int d = nodeDisguiseSpinner.getSelectedItemPosition();
             disguiseNameBox.setVisibility(d == 1 || d == 3
@@ -3485,9 +3498,15 @@ public class MainActivity extends Activity {
                     @Override public void onItemSelected(
                             AdapterView<?> parent, View view, int pos,
                             long id) {
-                        // pos: 0 关闭 1 QUIC 2 obfs。只同步域名
-                        // 显隐, 不弹联动 toast、不改其它控件。
+                        // pos: 0 关闭 1 QUIC 2 obfs 3 TLS。同步域名
+                        // 显隐; 新建节点且用户没手动拨过 hello 时,
+                        // hello 跟随伪装 (QUIC 开, 其余关)。
                         syncDisguiseName.run();
+                        if (old == null && !helloTouched[0]) {
+                            helloSyncing[0] = true;
+                            nodeHelloSwitch.setChecked(pos == 1);
+                            helloSyncing[0] = false;
+                        }
                     }
                     @Override public void onNothingSelected(
                             AdapterView<?> parent) {}
@@ -4083,8 +4102,8 @@ public class MainActivity extends Activity {
                                 !adv.optString("look", "").trim().isEmpty()
                                         && !"none".equals(adv.optString(
                                                 "look", "").trim()));
-                        if (!advTomlText.isEmpty())
-                            validateAdvToml(advTomlText, adv);
+                        String advWarn = advTomlText.isEmpty() ? ""
+                                : validateAdvToml(advTomlText, adv);
                         // TOML via-password 迁移生效: 整份官方
                         // 配置粘贴的链密码进 params.via (编辑框
                         // 为空时采用, 不静默不开), TOML 里剥掉
@@ -4181,7 +4200,9 @@ public class MainActivity extends Activity {
                         if (affectsCurrent) scheduleAutoRestart(
                                 idx >= 0 ? "编辑当前节点" : "新增并选中节点");
                         dlg.dismiss();
-                        if (lookWarn != null) toast(lookWarn);
+                        if (!advWarn.isEmpty())
+                            toast("高级 TOML: " + advWarn);
+                        else if (lookWarn != null) toast(lookWarn);
                         else if (n.optBoolean("hello", false)
                                 && !ViaGuard.helloEffective(true, look))
                             toast("浏览器握手 hello 已保存, "
@@ -5723,6 +5744,27 @@ public class MainActivity extends Activity {
     }
 
     private void saveSettings() {
+        // 坏值保存时就拦 (3848): 以前 fecTarget 非法静默回退
+        // 0.001、SOCKS 端口非法静默回退 1080, 用户以为改了。
+        if (fecTargetInput != null) {
+            String fv = fecTargetInput.getText().toString().trim();
+            if (!fv.isEmpty() && !validFecTarget(fv)) {
+                toast("FEC 残余丢包目标须 0 到 0.1 之间 (不含 0), "
+                        + "当前 " + fv + ", 未保存");
+                fecTargetInput.setText(fecTargetText());
+                return;
+            }
+        }
+        if (portInput != null) {
+            String pv = portInput.getText().toString().trim();
+            int pn = -1;
+            try { pn = Integer.parseInt(pv); } catch (Exception e) {}
+            if (pn < 1 || pn > 65535) {
+                toast("SOCKS 端口须 1-65535, 当前 " + pv + ", 未保存");
+                portInput.setText(String.valueOf(socksPortPref()));
+                return;
+            }
+        }
         if (dnsDirectInput == null) return;
         // spinner 在 relayout 时也会回调 onItemSelected, 无变化
         // 直接返回: 不整表写 prefs、不刷控件、不触发重启,
@@ -7334,6 +7376,25 @@ i.putExtra("integrated", tsu);
                 || "transport".equals(k);
     }
 
+    // 桌面参数 (3848 审计): 官方键, 桌面 yamabiko 生效, 安卓
+    // TUN 不跑 (核心 androidtun 明说忽略 route.rules/apps/
+    // names/gateway)。存量/粘贴保留不删用户数据, 但生成配置
+    // 不再写出, 保存时明说不生效, 不让用户以为改了有用。
+    // route.domestic/route.direct/route.china-direct 安卓分流
+    // 真生效, 不在此列。
+    private static boolean isDesktopAdvKey(String k) {
+        // dns/names.probe/apps.smart-dns 安卓真生效 (3849 更正):
+        // 喂核心 throughResolvers, 决定解析器地址绕开国内直连
+        // 段, 不剥离不警告。其余桌面键照旧。
+        if ("dns".equals(k) || "names.probe".equals(k)
+                || "apps.smart-dns".equals(k)) return false;
+        return "route.rules".equals(k) || "route.split".equals(k)
+                || "route.refresh".equals(k)
+                || k.startsWith("apps.") || k.startsWith("names.")
+                || "socks.allow".equals(k) || "socks.no-key".equals(k)
+                || k.startsWith("gateway.");
+    }
+
     private static boolean isAdvAppSection(String section) {
         return section.equals("android")
                 || section.equals("subscription")
@@ -7629,6 +7690,7 @@ i.putExtra("integrated", tsu);
             String sec = dot < 0 ? "" : key.substring(0, dot);
             if (!sec.equals(section)) continue;
             if (isDeadAdvKey(key)) continue;
+            if (isDesktopAdvKey(key)) continue; // 安卓不生效不写出
             // streams.http3 只由拒绝 QUIC 开关/粘贴写, adv 存量
             // 值不写出防同段重复键与双参数冲突。
             if ("streams.http3".equals(key)) continue;
@@ -7686,8 +7748,8 @@ i.putExtra("integrated", tsu);
     // 这里只拦格式坏行与明显坏值 (开关键非 true/false、transport
     // 非官方值), 保存/导入时就报, 不等核心启动才失败。
     // adv 参数保留兼容旧调用, 不再参与冲突判断。
-    private static void validateAdvToml(String toml) throws Exception {
-        validateAdvToml(toml, null);
+    private static String validateAdvToml(String toml) throws Exception {
+        return validateAdvToml(toml, null);
     }
 
     // 核心 knownKeys 镜像 (yamabiko main.go): 未知键保存时就拦,
@@ -7717,8 +7779,11 @@ i.putExtra("integrated", tsu);
             "android.rules", "android.smart-domains",
             "android.direct-domains"));
 
-    private static void validateAdvToml(String toml, JSONObject adv)
+    // 返回给用户看的提醒 (被剥离/不生效/迁移), 空串=无提醒;
+    // 坏值抛错拒绝保存。提醒同时进日志。
+    private static String validateAdvToml(String toml, JSONObject adv)
             throws Exception {
+        java.util.Set<String> warn = new java.util.TreeSet<>();
         // 被剥离段落/身份键给提示 (不报错, 整份官方配置可粘):
         // 扫原文, normalize 后已看不见。
         {
@@ -7740,9 +7805,36 @@ i.putExtra("integrated", tsu);
                         line.substring(0, eq0).trim()))
                     stripped.add(line.substring(0, eq0).trim() + " 键");
             }
-            if (!stripped.isEmpty())
+            if (!stripped.isEmpty()) {
                 LogBus.add("高级 TOML 已自动去掉 (以节点/App 为准): "
                         + String.join(", ", stripped));
+                warn.add("已去掉 " + String.join(", ", stripped)
+                        + " (以节点/App 为准)");
+            }
+            // 旧 transport tcp/auto 静默迁移 udp 不再静默:
+            // 原文扫到就提醒 (normalize 已改写, 这里看原文)。
+            String sec1 = "";
+            for (String raw : toml.split("\n")) {
+                String line = raw.trim();
+                String sn = tomlSectionName(line);
+                if (sn != null) { sec1 = sn; continue; }
+                int eq1 = line.indexOf('=');
+                if (eq1 <= 0 || !sec1.isEmpty()) continue;
+                String k1 = line.substring(0, eq1).trim();
+                String dv1 = ViaGuard.decodeValue(
+                        line.substring(eq1 + 1));
+                if ("transport".equals(k1) && dv1 != null
+                        && ("tcp".equalsIgnoreCase(dv1.trim())
+                                || "auto".equalsIgnoreCase(
+                                        dv1.trim())))
+                    warn.add("transport=" + dv1.trim()
+                            + " 是旧值, 已迁移为 udp");
+                if ("tun-mtu".equals(k1))
+                    warn.add("tun-mtu 由 App 按 TUN 接口统一写, "
+                            + "高级 TOML 里填的不生效");
+                if (isDeadAdvKey(k1))
+                    warn.add(k1 + " 是已删死参数, 不生效");
+            }
         }
         String section = "";
         for (String raw : normalizeAdvToml(toml, false).split("\n")) {
@@ -7808,6 +7900,11 @@ i.putExtra("integrated", tsu);
                             + v + " (只支持 udp/faketcp/faketcp-auto, "
                             + "旧 tcp/auto 自动迁移 udp)");
             }
+            if (isDesktopAdvKey(full))
+                warn.add(full + " 是桌面参数, 安卓不生效");
+            if (full.equals("cc.compete"))
+                warn.add("cc.compete 是已删死参数, 不生效");
+            validateAdvValue(full, v);
             if (full.equals("mtu") || full.equals("tun-mtu")) {
                 String dv = ViaGuard.decodeValue(v);
                 try {
@@ -7819,6 +7916,125 @@ i.putExtra("integrated", tsu);
                             + " 须正整数: " + v);
                 }
             }
+        }
+        return String.join("; ", warn);
+    }
+
+    // 高级 TOML 单键坏值校验 (3848): 与核心 configvalidate
+    // 同口径的能判的都判, 保存时就拒, 不等启动才失败。
+    // 桌面参数也判 (粘贴整份官方配置时坏值照样指出)。
+    private static void validateAdvValue(String full, String v)
+            throws Exception {
+        String dv = ViaGuard.decodeValue(v);
+        String val = dv == null ? v : dv.trim();
+        switch (full) {
+            case "calibrate": case "pmtu": case "verbose":
+            case "reorder": case "route.china-direct":
+            case "apps.enabled": case "names.enabled":
+            case "names.auto": case "names.remember":
+            case "gateway.enabled": case "fec.harq":
+                if (!val.equals("true") && !val.equals("false"))
+                    throw new Exception("高级 TOML " + full
+                            + " 须填 true/false: " + v);
+                return;
+            case "paths": case "fec.gen": case "fec.min":
+            case "reorder-depth": {
+                long n;
+                try { n = Long.parseLong(val); }
+                catch (Exception e) {
+                    throw new Exception("高级 TOML " + full
+                            + " 须整数: " + v);
+                }
+                if ("paths".equals(full) && (n < 1 || n > 8))
+                    throw new Exception("高级 TOML paths 须 1-8"
+                            + " (App 上限), 当前 " + n);
+                if (!"paths".equals(full) && n < 0)
+                    throw new Exception("高级 TOML " + full
+                            + " 不能为负: " + n);
+                if ("fec.gen".equals(full) && n == 0)
+                    throw new Exception("高级 TOML fec.gen"
+                            + " 须大于 0");
+                return;
+            }
+            case "fec.target":
+                if (!validFecTarget(val))
+                    throw new Exception("高级 TOML fec.target 须 "
+                            + "0 到 0.1 之间 (不含 0), 当前 " + v);
+                return;
+            case "window":
+                if (!val.matches("auto|\\d+[KMGkmg]?"))
+                    throw new Exception("高级 TOML window 不合法: "
+                            + v + " (auto 或如 32M)");
+                return;
+            case "policy":
+                if (!val.equals("auto") && !val.equals("padup")
+                        && !val.equals("split"))
+                    throw new Exception("高级 TOML policy 只支持 "
+                            + "auto/padup/split, 当前 " + val);
+                return;
+            case "look":
+                if (!val.isEmpty() && !val.equals("quic")
+                        && !val.equals("tls") && !val.equals("none"))
+                    throw new Exception("高级 TOML look 只支持 "
+                            + "quic/tls/none, 当前 " + val);
+                return;
+            case "route.ipv6":
+                if (!val.isEmpty() && !val.equals("block")
+                        && !val.equals("direct")
+                        && !val.equals("tunnel"))
+                    throw new Exception("高级 TOML route.ipv6 "
+                            + "只支持 block/direct/tunnel, 当前 "
+                            + val);
+                return;
+            case "route.split":
+                if (!val.isEmpty() && !val.equals("system")
+                        && !val.equals("client"))
+                    throw new Exception("高级 TOML route.split "
+                            + "只支持 system/client, 当前 " + val);
+                return;
+            case "obfs.prefix":
+                if (!val.isEmpty() && !val.equalsIgnoreCase("tls")
+                        && !val.equalsIgnoreCase("none"))
+                    throw new Exception("高级 TOML obfs.prefix "
+                            + "只支持 tls/none, 当前 " + val);
+                return;
+            case "keepalive": case "report": case "hop":
+            case "autotune": case "reorder-hold":
+            case "route.refresh": case "names.serve-stale":
+                if (!val.isEmpty() && !val.matches(
+                        "\\d+(\\.\\d+)?(ms|s|m|h)"))
+                    throw new Exception("高级 TOML " + full
+                            + " 须时长如 15s/10m/40ms, 当前 " + val);
+                return;
+            case "max-rate": case "conn-window":
+                if (!val.isEmpty()
+                        && !val.matches("\\d+(\\.\\d+)?[KMGkmg]?"))
+                    throw new Exception("高级 TOML " + full
+                            + " 须如 30M/32M, 当前 " + val);
+                return;
+            case "metrics":
+                if (!val.isEmpty() && !val.matches(
+                        ".+:\\d{1,5}"))
+                    throw new Exception("高级 TOML metrics 须 "
+                            + "host:port, 当前 " + val);
+                return;
+            case "route.direct": case "gateway.lan": {
+                // 列表值: 逐项须 IPv4 CIDR (同核心校验)。
+                String body = v.trim();
+                if (body.startsWith("[") && body.endsWith("]"))
+                    body = body.substring(1, body.length() - 1);
+                for (String it : body.split(",")) {
+                    String c = it.trim().replace("\"", "");
+                    if (c.isEmpty()) continue;
+                    if (!c.matches(
+                            "\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}"))
+                        throw new Exception("高级 TOML " + full
+                                + " 含非法 CIDR: " + c);
+                }
+                return;
+            }
+            default:
+                return;
         }
     }
 
@@ -7837,10 +8053,31 @@ i.putExtra("integrated", tsu);
         StringBuilder top = new StringBuilder(), sec = new StringBuilder();
         boolean inSec = false;
         int depth = 0;
+        String curSec = "";
+        int dropDepth = -1; // >=0: 正在丢弃桌面参数的多行值
         for (String line : toml.split("\n", -1)) {
             String t = line.trim();
-            if (!inSec && depth <= 0 && tomlSectionName(t) != null)
+            if (dropDepth >= 0) {
+                dropDepth += tomlBracketDelta(t);
+                if (dropDepth <= 0) dropDepth = -1;
+                continue;
+            }
+            if (depth <= 0 && tomlSectionName(t) != null) {
+                curSec = tomlSectionName(t);
                 inSec = true;
+            }
+            if (depth <= 0 && t.contains("=")
+                    && !t.startsWith("#")) {
+                String kk = t.substring(0, t.indexOf('=')).trim();
+                String fullK = curSec.isEmpty() ? kk
+                        : curSec + "." + kk;
+                if (isDesktopAdvKey(fullK)) {
+                    int d = tomlBracketDelta(
+                            t.substring(t.indexOf('=') + 1));
+                    if (d > 0) dropDepth = d;
+                    continue;
+                }
+            }
             if (!t.startsWith("#") && (depth > 0 || t.contains("=")))
                 depth = Math.max(0, depth + tomlBracketDelta(
                         t.contains("=")
@@ -8864,10 +9101,11 @@ i.putExtra("integrated", tsu);
                 }
                 String linkAlso = p.optString("also", "").trim();
                 p.remove("also");
-                // hello=browser (313 官方): 存节点布尔字段;
-                // 非 browser/无此参同官方静默当关, 不拒绝导入。
-                boolean linkHello = ViaGuard.parseHello(
-                        p.optString("hello", ""));
+                // hello=browser (313 官方): 存节点布尔字段。
+                // 显式写了按链接; 没写时等 look 定了再默认
+                // (quic 开, tls/无 look/obfs 关, 见下方 lk)。
+                String rawHello = p.has("hello")
+                        ? p.optString("hello", "") : null;
                 p.remove("hello");
                 for (String dead : new String[]{"tcp-sni",
                         "tcp-insecure", "cc.compete", "failover",
@@ -8917,7 +9155,7 @@ i.putExtra("integrated", tsu);
                 validateAlso(linkAlso, "udp",
                         !p.optString("via", "").isEmpty());
                 n.put("also", linkAlso);
-                n.put("hello", linkHello);
+                n.put("hello", false); // lk 定了再按默认覆盖
                 n.put("tunAddr", tunAddr);
                 n.put("fecTarget", linkFecTarget);
                 JSONObject advObj = new JSONObject();
@@ -9029,12 +9267,16 @@ i.putExtra("integrated", tsu);
                 // look 与 obfs 不共用: look 开则 obfs 关。
                 if (!lk.isEmpty() && !"none".equals(lk))
                     n.put("obfs", false);
+                // hello 默认: 链接显式优先; 没写只 look=quic 开。
+                n.put("hello", ViaGuard.helloDefault(rawHello, lk));
                 if (!advToml.isEmpty()) {
                     // 整份官方配置也可: 身份键自动去掉, 与常用/开关
                     // 重复不报错 (粘贴优先), 同键最后一遍为准。
                     advToml = normalizeAdvToml(advToml,
                             !lk.isEmpty() && !"none".equals(lk));
-                    validateAdvToml(advToml, advObj);
+                    String advWarn = validateAdvToml(advToml, advObj);
+                    if (!advWarn.isEmpty())
+                        LogBus.add("导入高级 TOML: " + advWarn);
                     // adv_toml via-password 迁移生效进 params.via,
                     // TOML 剥掉只留一份; 与链接 via 不一致明说拒。
                     String tomlVia = advTomlTopValueRaw(advToml,
@@ -9486,6 +9728,13 @@ i.putExtra("integrated", tsu);
                 if (!nodeFecTarget(n).isEmpty())
                     sb.append("&x-fec-target=")
                             .append(urlEncode(nodeFecTarget(n)));
+                // 自定义隧道地址导出带回 (3848: 分享链接以前
+                // 丢 tunAddr, 再导入回默认 10.9.0.2)。
+                String outTunAddr = n.optString("tunAddr", "").trim();
+                if (!outTunAddr.isEmpty()
+                        && !"10.9.0.2".equals(outTunAddr))
+                    sb.append("&x-tun-addr=")
+                            .append(urlEncode(outTunAddr));
                 // 生效链密码保真只带一份。
                 if (!effectiveVia(n).isEmpty())
                     sb.append("&via=")
@@ -9526,7 +9775,7 @@ i.putExtra("integrated", tsu);
                 String extra = queryText(p, "password", "fec", "obfs",
                         "cc", "streams", "streams_udp", "reject_quic",
                         "transport",
-                        "x-fec-target", "fec-target", "via", "also",
+                        "x-fec-target", "fec-target", "x-tun-addr", "via", "also",
                         "hello", "via-password",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
@@ -11472,8 +11721,11 @@ i.putExtra("integrated", tsu);
             String advToml = n.optString("advToml", "");
             if (!advToml.trim().isEmpty()) {
                 try {
-                    validateAdvToml(normalizeAdvToml(advToml, false),
-                            null);
+                    String advWarn = validateAdvToml(
+                            normalizeAdvToml(advToml, false), null);
+                    if (!advWarn.isEmpty())
+                        LogBus.add("节点 (" + name + ") 高级 TOML: "
+                                + advWarn);
                 } catch (Exception e) {
                     throw new Exception("节点 (" + name + ") 高级 "
                             + "TOML 不合法: " + e.getMessage());
