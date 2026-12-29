@@ -1314,3 +1314,33 @@ func TestAndroidSweepRunsInBackground(t *testing.T) {
 	}
 	t.Fatal("background sweep did not expire the idle flow")
 }
+
+// 3860: official VN answers a >=1200-byte QUIC Initial and nothing
+// else (the sole rejection when streams.http3=false).
+func TestNoHTTP3VersionNegotiation(t *testing.T) {
+	payload := make([]byte, 1200)
+	payload[0] = 0xc0
+	binary.BigEndian.PutUint32(payload[1:], 1) // QUIC v1
+	payload[5] = 8                            // DCID len
+	for i := 0; i < 8; i++ {
+		payload[6+i] = byte(i + 1)
+	}
+	payload[14] = 8 // SCID len
+	for i := 0; i < 8; i++ {
+		payload[15+i] = byte(0xa0 + i)
+	}
+	pkt := udpPacket(tunSrc, "198.51.100.9", 40001, 443, payload)
+	vn := noHTTP3(pkt)
+	if vn == nil {
+		t.Fatal("QUIC Initial: no VN answer")
+	}
+	if srcOf(vn) != "198.51.100.9" || dstOf(vn) != tunSrc {
+		t.Fatalf("VN addresses %s -> %s", srcOf(vn), dstOf(vn))
+	}
+	if noHTTP3(udpPacket(tunSrc, "198.51.100.9", 40001, 443, []byte("x"))) != nil {
+		t.Fatal("short packet: VN answered, want nil")
+	}
+	if noHTTP3(udpPacket(tunSrc, "198.51.100.9", 40001, 8443, payload)) != nil {
+		t.Fatal("non-443: VN answered, want nil")
+	}
+}
