@@ -3430,16 +3430,16 @@ public class MainActivity extends Activity {
         }
         editNote(tunnelForm, "默认关; 开后 UDP 只发一次不进 FEC。");
         // 拒绝 QUIC 单开关: 只映射官方 streams.http3 一个键, 不加
-        // 第二参数。开=http3 false, 核心 ICMP 拒绝隧道 UDP/443
-        // 逼 TCP (比官方 VN 强: VN 只回 >=1200B Initial); 关=http3
-        // true, QUIC 走隧道 (无 VN 无 ICMP)。默认开 (新建/存量无
-        // rejectQuic 字段都拒绝)。与 datagram 不冲突: 开时 QUIC
-        // 在路由层被拒、不进 datagram, 其它 UDP 照常; 关时
+        // 第二参数。开=http3 false, 官方 VN 只回 >=1200B Initial
+        // 逼 TCP (3860 删 ICMP 嫁接软化); 关=http3 true, QUIC 走
+        // 隧道。默认关 (新建/存量无 rejectQuic 字段都放行, 显式
+        // 保存值保留)。与 datagram 不冲突: 开时 QUIC 被 VN 逼回
+        // TCP, 其它 UDP 照常; 关时
         // datagram 开走 datagram、关走包模式 FEC。与握手伪装
         // look=quic 无关。高级 TOML 写了 streams.http3 时粘贴
         // 优先, 开关显示有效值、拨动明说不生效。
         Switch nodeRejectQuicSwitch = switchRow(tunnelForm,
-                "拒绝 QUIC", old == null || nodeRejectQuic(old));
+                "拒绝 QUIC", old != null && nodeRejectQuic(old));
         styleEditSwitch(nodeRejectQuicSwitch);
         editDivider(tunnelForm);
         if (idx >= 0) {
@@ -3469,7 +3469,7 @@ public class MainActivity extends Activity {
                 }
             });
         }
-        editNote(tunnelForm, "默认开; 开=ICMP 拒绝隧道 QUIC 逼 TCP, "
+        editNote(tunnelForm, "默认关; 开=官方 VN 拒绝 QUIC 逼 TCP, "
                 + "关=QUIC 走隧道。");
         nodeDisguiseSpinner.setOnItemSelectedListener(
                 new AdapterView.OnItemSelectedListener() {
@@ -7313,7 +7313,7 @@ i.putExtra("integrated", tsu);
 
     // 拒绝 QUIC: 单开关映射 streams.http3 (开=false 拒绝,
     // 关=true 放行), 不加第二参数。粘贴 streams.http3 优先;
-    // 无字段默认开 (新建/存量/旧链接都拒绝), 显式 false 放行。
+    // 无字段默认关 (新建/存量/旧链接都放行), 显式 true 拒绝。
     private static boolean nodeRejectQuic(JSONObject n) {
         Boolean paste = advTomlBool(n, "streams.http3");
         Boolean field = n != null && n.has("rejectQuic")
@@ -9171,7 +9171,7 @@ i.putExtra("integrated", tsu);
                 // streams_udp 缺省关 (旧链接无此参数兼容)。
                 boolean streamsUdp = "1".equals(p.optString("streams_udp", "0"))
                         || "true".equalsIgnoreCase(p.optString("streams_udp", "0"));
-                // reject_quic 缺省开 (旧链接无此参数也拒绝);
+                // reject_quic 缺省关 (旧链接无此参数也放行, 3860);
                 // 显式 reject_quic=0/false 才关, 导出关时写 0
                 // 保证再导入恢复为关。
                 boolean rejectQuic = QuicSwitch.rejectFromLink(

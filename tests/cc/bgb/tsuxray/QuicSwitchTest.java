@@ -7,8 +7,8 @@ public final class QuicSwitchTest {
         System.out.println("PASS " + name);
     }
     public static void main(String[] args) {
-        // Default reject: no paste, no field (stock/new node).
-        eq(QuicSwitch.reject(null, null), true, "default-reject");
+        // Default allow: no paste, no field (stock/new node).
+        eq(QuicSwitch.reject(null, null), false, "default-allow");
         eq(QuicSwitch.reject(null, true), true, "field-on");
         eq(QuicSwitch.reject(null, false), false, "field-off-allows");
         eq(QuicSwitch.reject(false, false), true, "paste-http3-false-wins");
@@ -17,8 +17,8 @@ public final class QuicSwitchTest {
         eq(QuicSwitch.reject(false, null), true, "paste-http3-false-over-default");
         eq(QuicSwitch.http3(true), false, "reject-maps-http3-false");
         eq(QuicSwitch.http3(false), true, "allow-maps-http3-true");
-        // Link import: absent reject_quic defaults to reject.
-        eq(QuicSwitch.rejectFromLink(null), true, "link-absent-default-reject");
+        // Link import: absent reject_quic defaults to allow.
+        eq(QuicSwitch.rejectFromLink(null), false, "link-absent-default-allow");
         eq(QuicSwitch.rejectFromLink("1"), true, "link-1-reject");
         eq(QuicSwitch.rejectFromLink("true"), true, "link-true-reject");
         eq(QuicSwitch.rejectFromLink("TRUE"), true, "link-TRUE-reject");

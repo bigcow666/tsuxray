@@ -80,18 +80,12 @@ import (
 // nothing, as DoH and DoT do not, and a name resolved before the
 // core started is only as direct as its address is.
 //
-// QUIC (UDP to port 443) bound for the tunnel is refused here with an ICMP
-// port-unreachable in split and global mode when streams.http3 is false
-// (the app's reject-QUIC switch, default off; androidtun reads the
-// key, missing = allow), so the
-// application falls back to TCP at once: tunnelled
-// QUIC rides the stream layer badly and its congestion control fights the
-// tunnel's. This is stronger than the official Version Negotiation in
-// streamroute (http3.go), which answers only a >=1200-byte QUIC Initial
-// and only where the streams engine runs; the ICMP refusal covers every
-// tunnel-bound UDP/443 packet, Initial or not. QUIC placed direct — a
-// domestic or learned address in split mode, a private address anywhere,
-// and everything in direct mode — is untouched.
+// QUIC (UDP to port 443) bound for the tunnel is NOT refused here
+// (3860 softening, li 2026-12-29): the ICMP refusal graft is deleted.
+// Rejection, when the app's switch is on (streams.http3=false), is
+// the official Version Negotiation in streamroute (http3.go) only,
+// answering a >=1200-byte QUIC Initial where the streams engine
+// runs. Switch default off: QUIC tunnels like other UDP.
 //
 // IPv6 follows route.ipv6. A private IPv6 destination — loopback,
 // link-local, a unique-local (ULA) address — goes to the direct engine:
@@ -106,8 +100,7 @@ import (
 // tunnel, as the desktop's "direct" leaves it on the physical interface.
 // With route.ipv6 = "tunnel" it is tunnelled like IPv4 (the domestic
 // list is IPv4, so split keeps no IPv6 direct but the private ranges and
-// manual rules), QUIC bound for the tunnel refused and orphans reset as
-// for IPv4.
+// manual rules), orphans reset as for IPv4.
 
 type androidMode int
 
@@ -427,7 +420,6 @@ type androidRouter struct {
 	own4, own6 netip.Prefix
 	direct     injector           // the direct engine
 	streams    *streamRouter      // nil: tunnelled TCP stays packets
-	rejectQUIC bool               // streams.http3=false: ICMP-refuse tunnel QUIC
 	writeBack  func([]byte) error // to the adapter: IPv6 refusals
 	ranges     *ipRanges
 	manual     *manualRules
@@ -604,9 +596,6 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		r.refuseBlocked(pkt, dst)
 		return false
 	default: // proxy: the tunnel
-		if r.refuseQUIC(pkt, dst) {
-			return false
-		}
 		return r.toTunnel(pkt)
 	}
 }
@@ -1152,28 +1141,6 @@ func (r *androidRouter) dnsAnswered(pkt []byte) {
 	}
 }
 
-// refuseQUIC refuses a tunnel-bound UDP packet to port 443 (QUIC) with an
-// ICMP port-unreachable, rate-limited as the IPv6 refusals are, and says
-// whether it did. A private destination is never refused: it is this
-// network's own, wherever the mode would have sent it.
-func (r *androidRouter) refuseQUIC(pkt []byte, dst netip.Addr) bool {
-	if !r.rejectQUIC || privateRanges.contains(dst) {
-		return false
-	}
-	if dport, _, ok := udpDstPort(pkt); !ok || dport != 443 {
-		return false
-	}
-	r.nDrop.Add(1)
-	if r.recentlyRefused(pkt) {
-		return true // already refused this flow; no token spent
-	}
-	reply, dropped := r.refuse4(pkt)
-	if r.sendRefusal("QUIC", dst, reply, dropped) {
-		r.rememberRefused(pkt)
-	}
-	return true
-}
-
 // refusedFlowTTL is how long a sent refusal covers its flow.
 // 3856: 300ms, not 3855's 2s -- long enough to absorb a churn
 // burst's repeats without spending bucket tokens, short enough
@@ -1255,7 +1222,7 @@ func (r *androidRouter) sendRefusal(kind string, dst netip.Addr, reply []byte, b
 	return true
 }
 
-// refuse4 is refuse6 for IPv4 QUIC: a rate-limited ICMP port-unreachable.
+// refuse4 is refuse6 for IPv4: a rate-limited ICMP port-unreachable.
 // bucketDropped says the rate limit, not the packet, refused it.
 func (r *androidRouter) refuse4(pkt []byte) (reply []byte, bucketDropped bool) {
 	// Build before taking a token (3855 P4): a packet no reply
@@ -1366,24 +1333,13 @@ func (r *androidRouter) route6(pkt []byte) bool {
 }
 
 // tunnel6 sends an IPv6 packet into the tunnel, with the same orphan
-// rule and QUIC refusal as tunnelled IPv4: a TCP packet with no SYN for
-// a connection this router never saw is a previous run's pooled socket
-// and is reset at once; UDP to port 443 is refused so the application
-// falls back to TCP, a private destination never (as IPv4: the adapter's
-// own network and a manual-proxy private address tunnel unrefused). A SYN
-// records the flow, as injectDirect6 does.
+// rule as tunnelled IPv4: a TCP packet with no SYN for a connection
+// this router never saw is a previous run's pooled socket and is
+// reset at once. QUIC is not refused here (3860 softening); official
+// VN in streamroute is the only rejection. A SYN records the flow,
+// as injectDirect6 does.
 func (r *androidRouter) tunnel6(pkt []byte, dst netip.Addr) bool {
 	if r.orphan6(pkt, dst, names.Proxy) {
-		return false
-	}
-	if dport, _, ok := udpDstPort(pkt); ok && dport == 443 && r.rejectQUIC && !isPrivate6(dst) {
-		r.nDrop.Add(1)
-		if !r.recentlyRefused(pkt) {
-			reply, dropped := r.refuse6(pkt)
-			if r.sendRefusal("QUIC", dst, reply, dropped) {
-				r.rememberRefused(pkt)
-			}
-		}
 		return false
 	}
 	return r.toTunnel(pkt)

@@ -204,11 +204,10 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
-	// One QUIC switch, no second key: streams.http3=false refuses
-	// tunnel QUIC here by ICMP (stronger than VN, see androidroute);
-	// true lets it tunnel. Missing key defaults true (allow): the
+	// One QUIC switch, no second key: streams.http3=false is the
+	// official VN rejection in streamroute (3860: ICMP graft deleted);
+	// true lets QUIC tunnel. Missing key defaults true (allow): the
 	// app's reject switch writes this key, default off.
-	router.rejectQUIC = !doc.Bool("streams.http3", true)
 	tunRouter.Store(router)
 	defer tunRouter.CompareAndSwap(router, nil)
 	// The adapter's own networks (tun-addr, either address whatever host
@@ -244,7 +243,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	var streamEngine *netstack.Engine
 	if doc.Bool("streams.tcp", true) || doc.Bool("streams.udp", false) {
 		streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
-		streams.http3, streams.toApps = doc.Bool("streams.http3", true), out // VN backstop; router ICMP-refuses first when false
+		streams.http3, streams.toApps = doc.Bool("streams.http3", true), out // official VN when false
 		streamEngine, err = netstack.New(mtu, streams, out)
 		if err != nil {
 			directEngine.Close()
