@@ -22,6 +22,7 @@ import (
 const (
 	memorySpare  = 5 << 20  // behind the runtime's limit, its almost_full: it goes over that for a moment, and the rest of the process takes some
 	memoryLeast  = 16 << 20 // that a tunnel can do with
+	memoryWall   = 7 << 20  // with less than this left nothing new is taken
 	memoryUntold = 34 << 20 // what the runtime is to do with where the system does not say
 )
 
@@ -38,19 +39,16 @@ func watchMemory(left func() int64, low func(int64)) (stop func()) {
 		}
 		return n
 	}
-	look := func() {
+	over := memory.Follow(func() int64 {
 		if n := ask(); n > 0 {
-			memory.Keep(max(int64(memory.Held())+n-memorySpare, memoryLeast))
-		} else {
-			memory.Keep(memoryUntold)
+			return n
 		}
-	}
-	look()
+		return memoryUntold + memorySpare - int64(memory.Held())
+	}, memorySpare, memoryLeast)
 	if ask() > 0 {
-		memory.From(ask)
+		memory.From(ask, memoryWall)
 	}
-	over := memory.EachCollection(look)
-	return func() { over(); memory.From(nil) }
+	return func() { over(); memory.From(nil, 0) }
 }
 
 // word is what a run leaves in a directory until its eop: the least memory that was left to

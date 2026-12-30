@@ -51,6 +51,8 @@ type PacketFlow interface {
 // Limit Go parallelism: the data plane is a few hot goroutines;
 // more Ps only add scheduler contention on a phone (2130 measured
 // 49.2% at GOMAXPROCS=2 vs 75%+ unlimited in the full shell).
+// Retained from the device-verified fast baseline (3872/3876);
+// removing it in 3874/3875 coincided with felt regression.
 func init() { runtime.GOMAXPROCS(2) }
 
 var tunnel struct {
@@ -95,7 +97,7 @@ type flowDevice struct {
 	dropped      atomic.Uint64
 }
 
-const tunBufSize = 9216 // MTU 9000 plus headroom; matches the mux pool
+const tunBufSize = 9216 // generous headroom over the 1380 TUN MTU; matches the mux pool
 
 func (d *flowDevice) getBuf() *[]byte {
 	if bp, ok := d.pool.Get().(*[]byte); ok {

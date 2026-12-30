@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"log"
 	"net"
 	"net/netip"
 	"strings"
@@ -44,32 +43,10 @@ import (
 // router in the chain, so it only sees what the others leave for the tunnel.
 type streamRouter struct {
 	opener atomic.Pointer[openerBox] // set once the client exists
-	// everStreams: this router has seen the exit take streams.
-	// A SYN in a later gap (reconnect) is then placed on the
-	// synthesizer to wait for the session, not in the packet
-	// tunnel for its whole life.
-	everStreams atomic.Bool
-	// synthSuppressUntil (unix nano): after a dialSynth wait timed
-	// out or OpenStream said ErrNoStreams (the exit takes no
-	// streams, or never came up), new SYNs are not held on the
-	// synthesizer again until this passes: one 6s reset per
-	// connection for a whole session was the failure latch
-	// missing. While suppressed a SYN places in the packet
-	// tunnel at once (3854 placement; 3855's drop-for-
-	// retransmission regressed and 3856 reverts it). The latch
-	// itself and the ErrNoStreams latch stay. available()
-	// seeing streams again clears it and re-arms everStreams
-	// at once.
-	synthSuppressUntil atomic.Int64
-	engine             injector
-	// synth, when set (Android TUN MTU 9000, no via chain),
-	// terminates eligible IPv4 TCP stream flows itself instead
-	// of the netstack engine. Nil everywhere else: desktop,
-	// via, fallback MTU and ordinary shapes keep gVisor.
-	synth  *tcpSynth
-	tcp    bool // TCP goes as streams
-	udp    bool // UDP goes as datagrams on streams
-	http3  bool // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
+	engine injector                  // the gVisor netstack engine ending stream flows here
+	tcp    bool                      // TCP goes as streams
+	udp    bool                      // UDP goes as datagrams on streams
+	http3  bool                      // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
 	toApps func([]byte) error
 	onVN   func(netip.Addr) // VN refusal counter/log hook (Android); nil on desktop
 	// before are those that see what is for the tunnel first, and so the answers to questions.
@@ -90,20 +67,8 @@ type streamRouter struct {
 	// elsewhere is what opens a connection that does not go as a stream from here; nil: it does.
 	elsewhere func(flowKey) netstack.Dialer
 
-	mu    sync.Mutex
-	flows map[flowKey]*flowState
-	// wakeCh is closed (and replaced) when an opener is set, so a
-	// dialSynth waiting for the session wakes at once instead of
-	// at its next poll. Guarded by wakeMu, separate from mu:
-	// setOpener must not queue behind route placement.
-	wakeMu sync.Mutex
-	wakeCh chan struct{}
-	// Single-flow synth fast path, as androidRouter's: a known
-	// synthesized tuple skips the map/clock/sweep per ACK, refreshed
-	// through the full path every 10s. Guarded by mu.
-	fastKey   flowKey
-	fastAt    time.Time
-	fastValid bool
+	mu        sync.Mutex
+	flows     map[flowKey]*flowState
 	lastSweep time.Time
 	// sweepRunning bounds the background sweep to one goroutine
 	// (3856: the periodic sweep no longer runs on a packet).
@@ -123,7 +88,6 @@ type flowKey = approute.Flow
 
 type flowState struct {
 	stream  bool
-	synth   bool          // placed on the TCP synthesizer, not the engine
 	verdict names.Verdict // the android router's placement; the stream router leaves it None
 	closing bool
 	last    time.Time
@@ -144,11 +108,12 @@ const (
 	flowIdle    = 30 * time.Minute // a connection silent this long is forgotten, unless the engine has it
 	flowClosing = time.Minute      // and one whose eop went by, a FIN or RST, after this
 	// A UDP flow's placement must outlive the engine's relay of it
-	// (netstack udpRelayIdle, five minutes in this build): forgetting
-	// the placement first lets the next packet be re-placed —
-	// possibly the other way — while the old relay still exists,
-	// splitting the flow. (Upstream's two minutes assumes its engine
-	// lets go in one; the grafted engine holds five.)
+	// (netstack udpRelayIdle, five minutes in this build):
+	// forgetting the placement first lets the next packet be
+	// re-placed — possibly the other way — while the old relay
+	// still exists, splitting the flow. Six minutes keeps a
+	// one-minute margin over the relay's five minutes, as in
+	// the device-verified 3872/3876 baseline.
 	udpIdle   = 6 * time.Minute
 	askedFor  = 10 * time.Second // an answer to a question about a name is waited for this long
 	flowSweep = 30 * time.Second
@@ -177,128 +142,6 @@ func (r *streamRouter) takes() (tcp, udp bool) {
 // setOpener gives the router the client that opens streams.
 func (r *streamRouter) setOpener(o streamOpener) {
 	r.opener.Store(&openerBox{o})
-	r.signalWake()
-}
-
-// signalWake wakes every dialSynth waiter to re-check the opener.
-func (r *streamRouter) signalWake() {
-	r.wakeMu.Lock()
-	if r.wakeCh != nil {
-		close(r.wakeCh)
-		r.wakeCh = nil
-	}
-	r.wakeMu.Unlock()
-}
-
-// wakeChan is the channel signalWake closes next; capture it
-// before waiting so a signal in between is not missed (the
-// captured channel is the one that gets closed).
-func (r *streamRouter) wakeChan() <-chan struct{} {
-	r.wakeMu.Lock()
-	defer r.wakeMu.Unlock()
-	if r.wakeCh == nil {
-		r.wakeCh = make(chan struct{})
-	}
-	return r.wakeCh
-}
-
-// enableSynth turns on the aggressive TCP synthesizer for eligible
-// IPv4 TCP stream flows. out writes synthesized packets to the TUN.
-// Tombstones keep the synthesizer's own 5s default: the router's
-// 60s closing placement is a separate bound, and stretching the
-// tombstone to it held tuples (and their buffers) a minute.
-func (r *streamRouter) enableSynth(out func(pkt []byte) error) {
-	r.enableSynthV(out, nil)
-}
-
-func (r *streamRouter) enableSynthV(out func(pkt []byte) error, outv func(hdr, payload []byte) error) {
-	s := newTCPSynth(out, r.dialSynth)
-	s.outv = outv
-	r.synth = s
-}
-
-// closeSynth ends every synthesized flow; safe when never enabled.
-func (r *streamRouter) closeSynth() {
-	if r.synth != nil {
-		r.synth.closeAll()
-		if n := r.synth.statSegs.Load(); n > 0 {
-			log.Printf("yamabiko: synthesizer 合计 flows=%d segs=%d bytes=%d avgSeg=%d",
-				r.synth.statFlows.Load(), n, r.synth.statBytes.Load(), r.synth.statBytes.Load()/n)
-		}
-	}
-}
-
-func (r *streamRouter) dialSynth(addr string) (net.Conn, error) {
-	// A SYN placed before the session was up (startup, reconnect)
-	// waits here for the handshake to finish and streams to be
-	// negotiated, in parallel with the application's own connect
-	// timeout, instead of the flow being placed in the packet
-	// tunnel at its first packet and staying there. The wait is
-	// bounded: an exit that turns out to take no streams resets
-	// this one connection, and later ones are placed by
-	// available() as before.
-	deadline := time.Now().Add(6 * time.Second)
-	for {
-		// Capture the wake channel before the check: an opener
-		// set between the check and the wait closes this very
-		// channel, so the wait below returns at once.
-		wake := r.wakeChan()
-		if b := r.opener.Load(); b != nil && b.StreamsAvailable() {
-			conn, err := b.OpenStream(addr)
-			if errors.Is(err, relay.ErrNoStreams) {
-				// StreamsAvailable said yes but the open
-				// says the session takes none (3855 P3):
-				// latch like the wait timeout, or every
-				// following SYN repeats this dial+reset.
-				r.latchNoStreams()
-			}
-			return conn, err
-		}
-		if time.Now().After(deadline) {
-			// Failure latch: this exit/session does not take
-			// streams (yet). Clear everStreams and suppress
-			// further holds for 45s so following SYNs place
-			// in the packet tunnel at once instead of each
-			// eating a 6s reset; available() re-arms the
-			// moment streams are seen again. The first
-			// handshake hold itself stays: it is this one
-			// wait, not a per-connection tax.
-			r.latchNoStreams()
-			return nil, errors.New("yamabiko: no streams for tcp")
-		}
-		// Wake at once when an opener is set, and when
-		// available() sees streams flip on (it signalWakes).
-		// StreamsAvailable flipping inside the client with no
-		// new SYN to notice it has no hook reaching this
-		// router, so a 20ms poll stays as that flip's fallback
-		// only (3856: 50ms notice was first-packet waste): the
-		// wake is the primary path, the poll just bounds the
-		// notice to 20ms.
-		select {
-		case <-wake:
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
-
-// latchNoStreams records that this exit/session takes no streams:
-// everStreams clears and synth holds suppress for 45s (see
-// synthSuppressUntil). available() re-arms on seeing streams.
-func (r *streamRouter) latchNoStreams() {
-	r.everStreams.Store(false)
-	r.synthSuppressUntil.Store(time.Now().Add(45 * time.Second).UnixNano())
-}
-
-// synthEligible is the integration gate on top of the synthesizer's
-// own SYN validation: only large-MSS IPv4 TCP (the MTU 9000 shape
-// worth bypassing gVisor for), never DNS. Everything else keeps the
-// netstack placement it had.
-func (r *streamRouter) synthEligible(pkt []byte, k flowKey) bool {
-	if r.synth == nil || k.UDP || k.Dst.Port() == 53 {
-		return false
-	}
-	p, ok := parseSynthPkt(pkt, true)
-	return ok && synthSYNValid(p) && p.hasMSS && p.mss >= 4096
 }
 
 // placedOpener is an opener with more than one client behind it: openerTo is
@@ -361,18 +204,7 @@ func (r *streamRouter) available(k flowKey, udp bool) bool {
 		return r.udp && ok && d.DatagramsAvailable()
 	}
 	so, ok := o.(streamOpener)
-	if r.tcp && ok && so.StreamsAvailable() {
-		// Wake dialSynth waiters unconditionally (3855 P1):
-		// everStreams already true does not prove no waiter is
-		// parked (opener replaced, streams flipped off and on
-		// with no available() call between). signalWake is a
-		// no-op when nobody captured the channel.
-		r.everStreams.Store(true)
-		r.synthSuppressUntil.Store(0)
-		r.signalWake()
-		return true
-	}
-	return false
+	return r.tcp && ok && so.StreamsAvailable()
 }
 
 // within says whether dst is in the adapter's own networks.
@@ -491,14 +323,6 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 	flags := byte(tcpSYN) // a UDP flow is placed at its first packet, which is its sop whatever it is
 	if !k.UDP {
 		flags = b[13]
-		if flags&(tcpSYN|tcpFIN|tcpRST) == 0 && r.synth != nil {
-			r.mu.Lock()
-			hit := r.fastValid && r.fastKey == k && time.Since(r.fastAt) < 10*time.Second
-			r.mu.Unlock()
-			if hit && r.synth.handle(pkt) {
-				return false
-			}
-		}
 	} else if k.Dst.Port() == 53 {
 		return !r.ask(k, pkt)
 	}
@@ -507,13 +331,6 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 	f := r.flows[k]
 	if f == nil {
 		if flags&tcpSYN == 0 || flags&tcpACK != 0 {
-			// A synthesized flow whose placement was swept is
-			// still owned by the synthesizer: never leak its
-			// packets to the engine or the packet tunnel.
-			if r.synth != nil && r.synth.handle(pkt) {
-				r.mu.Unlock()
-				return false
-			}
 			over := !r.gateway && r.stray != nil && r.stray(k.Src.Addr()) ||
 				flags&tcpSYN == 0 && !r.letIn && r.available(k, false)
 			r.mu.Unlock()
@@ -541,67 +358,20 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 			}
 		}
 		stream := r.available(k, k.UDP)
-		if !stream && r.unreached(k) &&
-			!(r.tcp && r.synthEligible(pkt, k)) {
+		if !stream && r.unreached(k) {
 			r.mu.Unlock()
 			return true // lost, there being nobody to carry it: it is placed when it is sent again
 		}
 		f = &flowState{stream: stream}
-		// tryAccept under r.mu: the decision and the placement
-		// are one step, so a following packet of this tuple
-		// cannot race into the engine while acceptance is in
-		// flight. tryAccept never blocks (dial is async, the
-		// event queue drops rather than stalls).
-		if f.stream && r.synthEligible(pkt, k) && r.synth.tryAccept(pkt) {
-			f.synth = true
-		}
-		if !f.stream && r.tcp && r.synthEligible(pkt, k) &&
-			!(r.own.IsValid() && r.own.Contains(k.Dst.Addr())) &&
-			!(r.own6.IsValid() && r.own6.Contains(k.Dst.Addr())) &&
-			(r.opener.Load() == nil || r.everStreams.Load()) &&
-			time.Now().UnixNano() >= r.synthSuppressUntil.Load() &&
-			r.synth.tryAccept(pkt) {
-			// Placed before the session is up: the synthesizer
-			// holds the SYN and dialSynth waits for the
-			// handshake/streams negotiation to land, rather
-			// than this connection spending its life in the
-			// packet tunnel because its first packet raced
-			// the tunnel coming up.
-			f.stream, f.synth = true, true
-		}
 		r.flows[k] = f
-	} else if f.synth {
-		if r.synth.handle(pkt) {
-			r.fastKey, r.fastAt, r.fastValid = k, now, true
-			f.last = now
-			if flags&(tcpFIN|tcpRST) != 0 {
-				f.closing = true
-			}
-			r.maybeSweepLocked(now, flags&tcpSYN != 0)
-			r.mu.Unlock()
-			return false
-		}
-		// The synthesizer no longer owns the tuple (tombstone
-		// expired): a fresh SYN may be accepted again; anything
-		// else falls to the engine, which resets what it does
-		// not know instead of black-holing the application.
-		f.synth = false
-		if flags&tcpSYN != 0 && flags&tcpACK == 0 && f.stream &&
-			r.synthEligible(pkt, k) && r.synth.tryAccept(pkt) {
-			f.synth = true
-			f.closing = false
-		}
 	}
 	f.last = now
 	if flags&(tcpFIN|tcpRST) != 0 {
 		f.closing = true
 	}
-	stream, synth := f.stream, f.synth
+	stream := f.stream
 	r.maybeSweepLocked(now, flags&tcpSYN != 0)
 	r.mu.Unlock()
-	if synth {
-		return false // consumed by tryAccept above
-	}
 	if !stream || k.UDP && r.fit.within > 0 && r.fit.refuse(pkt) {
 		return !stream
 	}
@@ -713,7 +483,7 @@ func flowIn(pkt []byte) (k flowKey, b []byte, ok bool) {
 }
 
 // tcpFlow reads a TCP packet's addresses, ports and flags, for the
-// Android router and synthesizer grafts; ok is false for anything else,
+// the Android router graft; ok is false for anything else,
 // or for a packet it cannot read whole (as flowIn).
 // udpFlow reads a UDP packet's addresses and ports, as tcpFlow.
 func udpFlow(pkt []byte) (k flowKey, ok bool) {

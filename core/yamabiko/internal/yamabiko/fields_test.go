@@ -341,6 +341,7 @@ reorder = true
 reorder-hold = "30ms"
 reorder-depth = 512
 paths = 2
+renew-flows = false
 dns = ["9.9.9.9"]
 [fec]
 enabled = true

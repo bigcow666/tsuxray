@@ -66,6 +66,13 @@ public final class LogRedactorTest {
                 "hunter2secret", "url-userinfo-redacted");
         lacks("uuid=123e4567-e89b-12d3-a456-426614174000",
                 "123e4567", "uuid-redacted");
+        // Digit-ending package names must not leak (3874).
+        lacks("TUN 白名单: com.example.app2", "app2",
+                "digit-pkg-redacted");
+        lacks("TUN 绕过: org.example.chat123", "chat123",
+                "digit-pkg3-redacted");
+        has("streams.http3=false", "streams.http3",
+                "streams-param-kept");
         // Diagnostics that must survive: versions, files, params, loopback.
         has("版本 0.2.0.6 核心 313.71", "0.2.0.6", "version-kept");
         has("smart-domains.txt 生成失败 config.toml", "smart-domains.txt",

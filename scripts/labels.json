@@ -1,6 +1,6 @@
 {
  "tun-mtu": {
-  "label": "tun-mtu (直连强制 9000, via 按 mtu)",
+  "label": "tun-mtu (直连 9000, via 按 mtu)",
   "type": "i"
  },
  "mtu": {
@@ -80,7 +80,7 @@
   "type": "s"
  },
  "look-name": {
-  "label": "look-name 伪装域名 (可空=核心自动选站, 不建议 google/youtube/facebook, 只提醒不拦截)",
+  "label": "look-name 伪装域名 (可空=核心自动选站; 多个逗号分隔须两端313.90; 不建议 google/youtube/facebook, 只提醒不拦截)",
   "type": "s"
  },
  "route.china-direct": {
@@ -146,6 +146,10 @@
  "paths": {
   "label": "paths 多路径流数 (空=默认 4, 官方 1)",
   "type": "i"
+ },
+ "renew-flows": {
+  "label": "renew-flows 连接被切后同会话换流续上 true/false (本机默认 false 防丢包线路误判, 官方 true, 须look)",
+  "type": "b"
  },
  "names.enabled": {
   "label": "names.enabled true/false (官方 true) [安卓不生效-桌面参数]",
