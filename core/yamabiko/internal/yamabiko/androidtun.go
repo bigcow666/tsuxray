@@ -205,7 +205,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	// Owned reads share the tunMux pool (set below): a buffer read
 	// here is queued by the mux and returned to the same pool, so
 	// no per-packet copy and no pool migration. Sized for the TUN
-	// MTU (9000 direct) with headroom; a larger configured MTU
+	// MTU (official 1380 direct) with headroom; a larger configured MTU
 	// gets its own size so packets are never truncated.
 	readBufSize := int(mtu) + 216
 	if readBufSize < muxBufSize {
@@ -275,16 +275,9 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		streams.own = router.own4
 		streams.own6 = router.own6
 		router.streams = streams
-		// Aggressive: at TUN MTU 9000 without a via chain,
-		// eligible IPv4 TCP stream flows terminate in the
-		// lightweight synthesizer (8960-byte segments)
-		// instead of gVisor. Via, fallback MTU, IPv6, DNS,
-		// direct/smart and every refused shape keep gVisor.
-		if mtu == 9000 && streams.tcp && len(pre.via) == 0 &&
-			len(pre.activeNodeBuild.Via) == 0 {
-			streams.enableSynthV(io.writeBack, io.writeBackV)
-			log.Printf("yamabiko: TCP synthesizer 已启用 (IPv4 大MSS 流绕开 gVisor, 其余回退)")
-		}
+		// The gVisor streamEngine handles every stream flow,
+		// as upstream, at the official TUN MTU 1380 as at any other MTU.
+		log.Printf("yamabiko: TCP 官方路径 (gVisor streamEngine 处理全部流)")
 	}
 
 	ctx, stop := context.WithCancel(ctx)
@@ -306,9 +299,6 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	if err != nil {
 		stop()
 		<-muxDone
-		if router.streams != nil {
-			router.streams.closeSynth()
-		}
 		directEngine.Close()
 		if streamEngine != nil {
 			streamEngine.Close()
@@ -343,9 +333,6 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 			w.Wait()
 		}
 		<-muxDone
-		if router.streams != nil {
-			router.streams.closeSynth()
-		}
 		directEngine.Close()
 		if streamEngine != nil {
 			streamEngine.Close()
@@ -636,7 +623,12 @@ type androidPacketIO struct {
 	// still waits at most about a second (the armed deadline is at
 	// most a second old, so it can only fire early, and the loop
 	// above treats that as its once-a-second check), and a write
-	// still gives up on a wedged adapter within about ten seconds.
+	// gives up on a wedged adapter within 250ms (3880): the old
+	// ten-second deadline held wmu — every engine's output — for
+	// its whole span, which is the single-image >10s tail at
+	// MTU 9000. A dropped segment is retransmitted by the stack
+	// in about a fifth of a second; a draining queue never waits,
+	// so batch throughput is unchanged.
 	rdMu    sync.Mutex
 	rdArmed time.Time // when the read deadline was last set
 	wdArmed time.Time // when the write deadline was last set (under wmu)
@@ -860,38 +852,13 @@ func (a *androidPacketIO) writeBack(pkt []byte) (err error) {
 	if a.closed.Load() {
 		return os.ErrClosed
 	}
-	if now := time.Now(); now.Sub(a.wdArmed) >= time.Second {
+	if now := time.Now(); now.Sub(a.wdArmed) >= 150*time.Millisecond {
 		a.wdArmed = now
-		_ = a.file.SetWriteDeadline(now.Add(10 * time.Second))
+		_ = a.file.SetWriteDeadline(now.Add(250 * time.Millisecond))
 	}
 	_, err = a.file.Write(pkt)
 	if err == nil {
 		a.countOut(len(pkt))
-	}
-	return err
-}
-
-// writeBackV writes header+payload as one TUN packet via writev,
-// so the synthesizer's payload is not copied into a fresh packet.
-// Same locking and panic guard as writeBack. No write deadline:
-// writevFile is a raw nonblocking writev, which os.File deadlines do
-// not govern; a full TUN queue drops (EAGAIN) and retransmission
-// repairs it, so arming a deadline here was dead work per segment.
-func (a *androidPacketIO) writeBackV(hdr, payload []byte) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			a.guardPacketRecover("writeBackV", r)
-			err = nil
-		}
-	}()
-	a.wmu.Lock()
-	defer a.wmu.Unlock()
-	if a.closed.Load() {
-		return os.ErrClosed
-	}
-	err = writevFile(a.file, hdr, payload)
-	if err == nil {
-		a.countOut(len(hdr) + len(payload))
 	}
 	return err
 }
