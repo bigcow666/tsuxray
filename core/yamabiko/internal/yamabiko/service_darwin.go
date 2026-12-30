@@ -91,7 +91,7 @@ func installService(config, whose string, withSystem bool) error {
 	if err != nil {
 		return err
 	}
-	if err := makeOwn(serviceData, u.Username); err != nil {
+	if err := makeOwn(serviceData); err != nil {
 		return err
 	}
 	if kept, err := openLogFile(filepath.Join(serviceData, "yamabiko.log")); err == nil {
@@ -110,6 +110,9 @@ func installService(config, whose string, withSystem bool) error {
 	}
 
 	if err := unload(); err != nil {
+		return err
+	}
+	if err := letRead(serviceData, u.Username); err != nil {
 		return err
 	}
 	exe, err := os.Executable()
@@ -164,10 +167,13 @@ func uninstallService() error {
 	if err := unload(); err != nil {
 		return err
 	}
-	for _, path := range []string{servicePlist, serviceProgram, withSystemMark, filepath.Join(serviceData, keeperSocket)} {
+	for _, path := range []string{servicePlist, serviceProgram, withSystemMark} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+	}
+	if err := dropSockets(serviceData); err != nil {
+		return err
 	}
 	log.Printf("yamabiko: the service is taken away; its configuration stays in %s", serviceData)
 	return nil
@@ -237,11 +243,10 @@ func rootsAlone(fi fs.FileInfo) bool {
 	return ok && st.Uid == 0 && fi.Mode().Perm()&0o022 == 0
 }
 
-// makeOwn makes dir the service's: root's, with what is in it, for its user to
-// read and for nobody else; what is made in it later has that from it. One that somebody made
+// makeOwn makes dir the service's, and root's. One that somebody made
 // before is not trusted to be a plain directory, nor what is in it to be the
 // service's: it is root's alone, or it is moved out of the way.
-func makeOwn(dir, name string) error {
+func makeOwn(dir string) error {
 	if fi, err := os.Lstat(dir); err == nil && (!fi.IsDir() || !rootsAlone(fi)) {
 		if err := os.Rename(dir, fmt.Sprintf("%s.%d", dir, time.Now().Unix())); err != nil {
 			return err
@@ -250,13 +255,36 @@ func makeOwn(dir, name string) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	return os.Chmod(dir, 0o700)
+}
+
+// letRead has its user, and nobody else, read what is in the directory of a
+// service that does not run; what is made in it later has that from it.
+func letRead(dir, name string) error {
+	if err := dropSockets(dir); err != nil { // chmod fails on one, on some releases of macOS
 		return err
 	}
 	may := "user:" + name + " allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
 	for _, args := range [][]string{{"-R", "-N", dir}, {"-R", "+a", may, dir}} {
 		if out, err := exec.Command("/bin/chmod", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("the rights of %s: %w: %s", dir, err, bytes.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+// dropSockets takes away the sockets in the directory of a service that does not run.
+func dropSockets(dir string) error {
+	in, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, e := range in {
+		if e.Type()&fs.ModeSocket == 0 {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 	}
 	return nil

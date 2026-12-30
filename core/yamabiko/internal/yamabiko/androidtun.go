@@ -168,6 +168,16 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		log.Printf("yamabiko: route.rules does not run in android TUN mode and is ignored (android.mode, route.domestic, route.direct and android.rules are the split here)")
 	}
 
+	// Hello/site persistence (official desktop keepHellos/keepSites,
+	// wired for Android): learned hello capability and look-site
+	// knowledge survive process death, stored beside the config file
+	// in the app sandbox. Missing/corrupt files fall back to cold
+	// learning inside keepHellos/keepSites, never a failed start.
+	if keepAndroidHelloState() {
+		log.Printf("yamabiko: hello/site persistence on (servers/sites beside config)")
+	} else {
+		log.Printf("yamabiko: hello/site persistence off (no config path told)")
+	}
 	pre, err := prepareResolving(doc, false, protectedResolve(protect))
 	if err != nil {
 		return err
@@ -204,11 +214,16 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
-	// One QUIC switch, no second key: streams.http3=false refuses
-	// tunnel QUIC here by ICMP (stronger than VN, see androidroute);
-	// true lets it tunnel. Missing key defaults true (allow): the
-	// app's reject switch writes this key, default off.
-	router.rejectQUIC = !doc.Bool("streams.http3", true)
+	// QUIC: official VN only — streams.http3=false (the app
+	// default) and the stream router answers a >=1200B QUIC
+	// Initial with Version Negotiation. Paste http3=true is the
+	// only allow. No ICMP graft, no switch.
+	http3 := doc.Bool("streams.http3", false)
+	if http3 {
+		log.Printf("yamabiko: QUIC 模式=放行 (streams.http3=true, 粘贴)")
+	} else {
+		log.Printf("yamabiko: QUIC 模式=官方VN拒绝 (http3=false)")
+	}
 	tunRouter.Store(router)
 	defer tunRouter.CompareAndSwap(router, nil)
 	// The adapter's own networks (tun-addr, either address whatever host
@@ -244,7 +259,8 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	var streamEngine *netstack.Engine
 	if doc.Bool("streams.tcp", true) || doc.Bool("streams.udp", false) {
 		streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
-		streams.http3, streams.toApps = doc.Bool("streams.http3", true), out // VN backstop; router ICMP-refuses first when false
+		streams.http3, streams.toApps = http3, out // official VN when false; paste true allows
+		streams.onVN = func(dst netip.Addr) { router.logRefusal("VN", dst) }
 		streamEngine, err = netstack.New(mtu, streams, out)
 		if err != nil {
 			directEngine.Close()

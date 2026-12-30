@@ -43,11 +43,7 @@ is written. **Raw TOML** on the same page is the file itself.
 
 ![The settings page](docs/settings.png)
 
-The pictures here are drawn by the tests from made-up data:
-
-```sh
-flutter test --dart-define=PREVIEW=out test/board_test.dart --plain-name pictures
-```
+The pictures here are of made-up data.
 
 ## Prerequisites
 
@@ -248,14 +244,8 @@ the panel then shows blanks for the icons added since. `go run
 built panel for that, and `deploy/build-release.sh` runs it before it packs
 one.
 
-Run `flutter analyze` and `flutter test` before a release. The tests cover the
-control API client, configuration editor loading/synchronization, and the
-service page: what the sign and the boards show for a given status, and what
-their taps do. Starting yamabiko from the panel is tested as far as a test
-can go without the rights prompt: finding it, deciding whether it needs
-rights, the exact command, and -- with `--dart-define=CORE_SMOKE=<folder>` --
-a real proxy-mode yamabiko started, its log read, stopped through the control
-address, and started again. The prompt itself has to be tried by hand. The
+Run `flutter analyze` and `flutter test` before a release, and try the start of
+yamabiko by hand: no test gets past the prompt for an administrator's rights. The
 API contract is defined by `internal/yamabiko/control.go`.
 
 The Windows runner is built and used. The macOS one is built and tried on

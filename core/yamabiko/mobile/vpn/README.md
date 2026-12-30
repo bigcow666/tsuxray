@@ -7,9 +7,10 @@ sleep; the extension came to 32 to 35 MB of the 50 it may take; the system put
 wrong, and are put right since: the tunnel could end by itself on a change
 between Wi-Fi and mobile data (most likely for want of memory), it did not
 start while the first of its nodes did not answer, and the application showed
-nothing of it. What is new has not been on a phone yet. The Go side is tested
-on a desktop (below); the Swift side is compiled and linked by the continuous
-build, the only Mac it has met. A simulator has no VPN services to run it with.
+nothing of it. What is new has not been on a phone yet, and it is all that is seen: the
+application is the desktop's panel now. The Go side is tested on a desktop
+(below); the application is compiled by the continuous build, the only Mac it has
+met, and gone through there in a simulator, which has no VPN.
 
 The trial beside it (`../trial`) runs the proxy inside one application and
 carries that application's own fetches. This is the other thing: the
@@ -21,21 +22,32 @@ tunnel and goes on when the application is not in front.
 - **The core** is yamabiko's own, the code the command runs with an adapter:
   `yamabiko.RunTunnel` (`internal/yamabiko/tunnel.go`) behind package
   `mobile`'s `StartTunnel`, `InputPacket`, `StopTunnel`, `TunnelControl`,
-  `FirstConfig`, `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`, bound with
-  gomobile.
+  `Settings`, `FirstConfig`, `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`,
+  bound with gomobile.
   On a phone the adapter is the system's: the core is handed each packet,
   hands back the packets for the adapter, and says what address, routes and
   resolvers the adapter is to have. It changes nothing of the system.
 - **`Tunnel/`** is the packet tunnel extension, a `NEPacketTunnelProvider`:
   it gives the adapter what the core asks for, reads the adapter into the
   core and writes the core's packets to it.
-- **`App/`** is the application, in SwiftUI (English and Chinese), of two
-  screens. *Service* has the switch, the exit in use and the lanes with a choice
-  for each, the configuration, made there from servers' links or a subscription
-  if that is what is pasted, and the log. *Machines* has one's own machines and
-  what others have shared: how far each is, and what there is on it, a tap away.
+- **`App/`** is the application, for iPhone and iPad: the panel yamabiko has on
+  a desktop (`gui/`, in Flutter), with its pages, its forms for every setting and
+  its three languages. On a phone the tabs are below; what a phone has not is left
+  out (`gui/lib/phone.dart`). The Swift around it turns the VPN on and off, keeps
+  the configuration, and carries what the panel asks to whom it is for.
+- **`Look/`** goes through the application's pages in a simulator and takes a
+  picture of each. There the tunnel runs in the application itself, on an adapter
+  that nothing comes out of (`App/Simulated.swift`).
 - **`project.yml`** describes the Xcode project for XcodeGen. No project file
   is kept, and no team or signing identity is named anywhere.
+
+The configuration is the application's. It is changed with the VPN on or off, by
+the same code that a desktop's yamabiko changes its own with (`Settings`), and a
+VPN that runs is handed what was saved: servers, rules, lanes, resolvers and the
+networks that go direct are in effect at once, and what is under way goes on. What
+the adapter is made with, its address say, waits for the next start, and the panel
+says so. The system's VPN is given it as well, for a start from the system's
+settings.
 
 ## What the core does differently on a phone
 
@@ -77,33 +89,35 @@ of the system and moves single addresses with routes too. Here:
   and takes that back when none is. No phone has run this yet.
 
 Lanes, streams, the names desk with its rules and probes, nodes and exits,
-moves without a restart: as with the command. Not here: rules by application
-(`[apps]`), the gateway, the proxy for other devices, the transports under
-TCP headers, and what `control` and `metrics` listen on.
+moves without a restart, the list of connections: as with the command. Not here:
+rules by application (`[apps]`), the gateway, the proxy for other devices, the
+transports under TCP headers (a server whose link says one is spoken with over
+UDP, which it takes beside), and what `control` and `metrics` listen on.
 
 ## What has been checked, and what has not
 
 On a desktop, with no phone and no Mac:
 
-    go test ./internal/yamabiko -run 'RunTunnel|SingleAddresses|ProbesAreAsked|PrimedKeys|APhoneIs'
-    go test ./mobile -run TunnelStartUseStop
+- the core over an adapter that is played, against an exit: a page through the
+  tunnel, a page of a direct network sent out from the core, a blocked name
+  answered at once, IPv6 refused, and carried (`route.ipv6 = "tunnel"`), a probe
+  asked from inside the tunnel, the control plane asked without a port; and a
+  configuration that is changed and handed on while it runs, with a connection
+  open all the while;
+- the calls that the extension makes, in its order. That it gives the adapter
+  its IPv6 address is compiled, and has not run;
+- the panel in an application that is made up: the first start, the VPN turned
+  on and off from either side, what is saved with it off, and every page and
+  dialog on five screens in three languages, with nothing over an edge.
 
-The first runs the core over an adapter a test plays, against an exit in the
-test: a page through the tunnel, a page of a direct network sent out from
-the core, a blocked name answered at once, IPv6 refused, a probe asked from
-inside the tunnel with its answer back at the desk, the control plane asked
-without a port. `-run RunTunnelCarriesIPv6` is the same with IPv6 carried
-(`route.ipv6 = "tunnel"`): the adapter told its IPv6 address, a page over
-IPv6. The extension's part of that, giving the adapter the address, is in
-the Swift, which the continuous build compiled and linked with 300.04; it
-has not run. The second makes the calls the extension makes, in its
-order. `GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the
-Swift is written against the header gobind generates from package `mobile`.
+`GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the Swift is
+written against the header gobind generates from package `mobile`.
 
-The continuous build (the `mac` workflow) compiles the application and the
-extension for a phone without signing them, and keeps the result as
-`yamabiko-vpn-unsigned.ipa`. That shows the Swift compiles and links against
-the framework, and nothing more.
+The continuous build (the `mac` workflow) goes through the application in a
+simulator (`Look/`), against an exit on the same Mac, and keeps the pictures. It
+compiles the application and the extension for a phone without signing them, and
+keeps the result as `yamabiko-vpn-unsigned.ipa`. The VPN and the extension have
+run in neither.
 
 Not checked by anyone:
 
@@ -119,14 +133,14 @@ Not checked by anyone:
 
 ## Building
 
-It needs macOS with Xcode, XcodeGen, Go, and membership of the Apple
+It needs macOS with Xcode, XcodeGen, Go, Flutter, and membership of the Apple
 Developer Program: the Network Extensions capability is not given to a free
 Apple ID, so a build signed with one does not install.
 
     sh mobile/bind.sh     # the Go core, Yamabiko.xcframework at the root of the repository
-
     mkdir -p mobile/vpn/Frameworks
     cp -R Yamabiko.xcframework mobile/vpn/Frameworks/
+    sh mobile/vpn/panel.sh     # the panel, beside it; "panel.sh debug" for a simulator
     cd mobile/vpn
     xcodegen generate
     open YamabikoVPN.xcodeproj
@@ -160,7 +174,10 @@ signature replaces these.
 
 ## The configuration
 
-yamabiko's own TOML for the adapter mode, pasted into the application:
+The application makes it of a server's link, a subscription's address or an
+invitation, pasted or opened (`tsubasa://…` is an address of the application's), and
+has a form for each setting. It is yamabiko's own TOML for the adapter mode, which
+can be edited as it is written too:
 
     nodes  = ["tsubasa://PASSWORD@192.0.2.1:15300?obfs=tls#first", "tsubasa://PASSWORD@192.0.2.2:15300?obfs=tls#second"]
     active = "first"

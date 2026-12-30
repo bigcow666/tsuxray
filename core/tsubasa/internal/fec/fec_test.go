@@ -402,3 +402,32 @@ func genCoeffsMixed(seed uint32, n int) []byte {
 	fillCoeffsMixed(out, seed)
 	return out[:n]
 }
+
+// with runs f with each kernel in use in turn, and with none.
+func with(t *testing.T, f func(name string)) {
+	t.Helper()
+	old := best
+	defer func() { best = old }()
+	best = nil
+	f("table")
+	for _, k := range kernels {
+		if !k.usable {
+			continue
+		}
+		best = &k
+		f(k.name)
+		if k.many != nil { // that as well where it does not pay
+			k.from = 0
+			f(k.name + " for any number")
+		}
+	}
+}
+
+// product is the field's product by logarithms: what the table and the
+// kernels are checked against, and neither of them.
+func product(c, x byte) byte {
+	if c == 0 || x == 0 {
+		return 0
+	}
+	return gfExp[int(gfLog[c])+int(gfLog[x])]
+}

@@ -5,6 +5,7 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import 'editing.dart';
 import 'joining.dart';
 import 'l10n.dart';
 import 'machines.dart';
@@ -215,14 +216,17 @@ class ReceiveDialog extends StatefulWidget {
 
   /// What this machine is called there.
   final String name;
-  const ReceiveDialog(this.api, this.name, {super.key});
+
+  /// The line, where it is here already.
+  final String line;
+  const ReceiveDialog(this.api, this.name, {super.key, this.line = ''});
 
   @override
   State<ReceiveDialog> createState() => _ReceiveDialogState();
 }
 
 class _ReceiveDialogState extends State<ReceiveDialog> {
-  final _line = TextEditingController();
+  late final _line = TextEditingController(text: widget.line);
   bool _busy = false;
   String? _error;
 
@@ -257,10 +261,10 @@ class _ReceiveDialogState extends State<ReceiveDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(
+                Field(
                     key: const ValueKey('receive-line'),
                     controller: _line,
-                    autofocus: true,
+                    autofocus: widget.line.isEmpty,
                     minLines: 3,
                     maxLines: 6,
                     onChanged: (_) => setState(() {}),

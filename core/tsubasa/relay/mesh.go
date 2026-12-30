@@ -188,6 +188,7 @@ func (n *neighbour) makes() bool {
 type nodeSession struct {
 	mine   bool // made by this node
 	door   bool // from its door
+	psk    []byte
 	link   *link.Link
 	client *Client                                // whose it is, if it is this node's
 	by     func(path uint8) (by mesh.ID, ok bool) // the node a path of it goes by way of
@@ -422,7 +423,9 @@ func (x *Mesh) have(id mesh.ID, s *nodeSession, now time.Time) {
 			x.plan()
 			return
 		}
-		if x.m.In() { // what is opened before waits: nothing is given to an invitation
+		// What is opened before waits: nothing is given to an invitation, and what is said on a
+		// session that was made as one is of that, also once this machine is in.
+		if x.m.In() && bytes.Equal(s.psk, x.m.Shared(id)) {
 			x.talksOn(id, half, s)
 		}
 	}
@@ -709,6 +712,7 @@ func (s *Server) asNode(ss *serverSession) *nodeSession {
 		peer, _ := ss.snapshot()
 		_, _ = s.writeTo(ss, w, peer)
 	})
+	ns.psk = ss.key.psk
 	ns.by = func(path uint8) (mesh.ID, bool) {
 		at, _ := ss.snapshot()
 		if path != 0 {
@@ -777,7 +781,7 @@ func (x *Mesh) follow(ctx context.Context, c *Client, stands func(s *nodeSession
 					c.lastTX.now()
 					_, _ = tun.Write(w)
 				})
-				ns.mine, ns.door, ns.client = true, door, c
+				ns.mine, ns.door, ns.client, ns.psk = true, door, c, c.cfg().PSK
 				ns.by = func(path uint8) (by mesh.ID, ok bool) {
 					w := wireConn(tun)
 					if m, many := tun.(*multiWire); many {

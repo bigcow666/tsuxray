@@ -1,27 +1,29 @@
 package cc.bgb.tsuxray;
-
-/** Plain-main unit test. Run: java cc.bgb.tsuxray.PathLossTextTest */
 public final class PathLossTextTest {
-    private static void eq(String got, String want, String name) {
-        if (!want.equals(got)) throw new AssertionError(
-                name + ": got " + got + " want " + want);
-        System.out.println("PASS " + name + " = " + got);
+    private static void eq(String want, String got, String name) {
+        if (!want.equals(got))
+            throw new AssertionError(name + ": want [" + want
+                    + "] got [" + got + "]");
     }
     public static void main(String[] args) {
-        // Inbound-only path: downlink real, uplink --.
-        eq(LossFormulas.pathLossText(false, true, 0.5, 0.12),
-                "上-- 下12%", "inbound-only");
-        // Outbound path: both real.
-        eq(LossFormulas.pathLossText(true, false, 0.03, 0.12),
-                "上3% 下12%", "outbound");
-        // Neither: whole row --, no stale values.
-        eq(LossFormulas.pathLossText(false, false, 0.03, 0.12),
-                "上-- 下--", "unused");
-        // No sample: -- not fake 0.
-        eq(LossFormulas.pathLossText(true, true, Double.NaN, Double.NaN),
-                "上-- 下--", "no-sample");
-        // Small nonzero: <1% not fake 0.
-        eq(LossFormulas.pathLossText(false, true, Double.NaN, 0.001),
-                "上-- 下<1%", "small-down");
+        // Screenshot-like rows: all known / mixed absent / zero.
+        eq("丢包 ↑ 0.0 ↓10.9 %",
+                LossFormulas.pathLossText(true, 0, true, 0.109), "known");
+        eq("丢包 ↑ 3.1 ↓14.7 %",
+                LossFormulas.pathLossText(true, 0.031, true, 0.147), "pair");
+        eq("丢包 ↑--.- ↓--.- %",
+                LossFormulas.pathLossText(false, 0, false, 0), "absent");
+        eq("丢包 ↑ 2.8 ↓--.- %",
+                LossFormulas.pathLossText(true, 0.028, false, 0), "in-absent");
+        eq("丢包 ↑--.- ↓ 6.2 %",
+                LossFormulas.pathLossText(false, 0, true, 0.062), "out-absent");
+        eq("丢包 ↑ 0.0 ↓ 0.0 %",
+                LossFormulas.pathLossText(true, 0, true, 0), "zero");
+        int w = LossFormulas.pathLossText(true, 0, true, 0.109).length();
+        if (w != LossFormulas.pathLossText(false, 0, false, 0).length()
+                || w != LossFormulas.pathLossText(true, 0, true, 0).length()
+                || w != LossFormulas.pathLossText(true, 0.028, false, 0).length())
+            throw new AssertionError("fixed width across appear/disappear");
+        System.out.println("PASS official-track-loss");
     }
 }

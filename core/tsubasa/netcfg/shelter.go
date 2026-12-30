@@ -32,6 +32,11 @@ func shelterRule(tun string, own netip.Addr) []string {
 	return []string{"-w", "-t", "raw", "-I", "PREROUTING", "-d", own.String(), "!", "-i", tun, "-m", "addrtype", "!", "--src-type", "LOCAL", "-j", "DROP", "-m", "comment", "--comment", "tsubasa-shelter"}
 }
 
+// nftName is an interface's name as it may stand in that of a table.
+func nftName(iface string) string {
+	return strings.NewReplacer("-", "_", ".", "_").Replace(journalName(iface))
+}
+
 func famOf(a netip.Addr) string {
 	if a.Is6() {
 		return "ip6"

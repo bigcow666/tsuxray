@@ -2,38 +2,51 @@ package cc.bgb.tsuxray;
 
 /**
  * Homepage control poll cadence, pure and unit-testable.
- * Steady state polls every 5s (3847: outline panel tick,
- * 1s constant polling wasted power at idle); while real
- * traffic is flowing poll every 1s so speed/download
- * numbers stay realtime. While the homepage dl numbers
- * have not appeared yet (all three --, including when the
- * stats carry no dl fields at all) poll every 700ms so the
+ * Cadence follows the heartbeat resource mode
+ * (0 省电 default / 1 均衡 / 2 快速): steady
+ * 10s/5s/2s, traffic 5s/1s/1s. 省电 must not poll
+ * every 1s just because traffic is flowing. While the official homepage stats
+ * have not appeared yet (no loss_pct / recovered /
+ * delivered fields at all) poll every 700ms so the
  * first numbers show within the first second instead of
  * waiting out a steady tick, but only on the home tab in the
  * foreground with a tunnel session active, and only for a
  * bounded fast window per episode (connect / reset / return
- * to home or foreground) so a session that never produces dl
- * numbers cannot fast-poll forever.
+ * to home or foreground) so a session that never produces stats cannot fast-poll forever.
  */
 final class HomePollPolicy {
     private HomePollPolicy() {}
 
     static final long FAST_MS = 700;
-    static final long TRAFFIC_MS = 1000;
-    static final long STEADY_MS = 5000;
     static final long FAST_MAX_MS = 15000;
+    // Heartbeat modes: 0 省电, 1 均衡, 2 快速.
+    static int clampMode(int mode) {
+        return Math.min(2, Math.max(0, mode));
+    }
+    static long steadyMs(int mode) {
+        return new long[]{10000, 5000, 2000}[clampMode(mode)];
+    }
+    static long trafficMs(int mode) {
+        return new long[]{5000, 1000, 1000}[clampMode(mode)];
+    }
+    /** Display cache stays fresh across one steady
+     *  interval plus slack, so 省电 10s polling does
+     *  not flicker to -- between polls. */
+    static long cacheFreshMs(int mode) {
+        return steadyMs(mode) + 5000;
+    }
 
-    /** dl numbers are shown once any of the three is finite;
-     *  all NaN renders --/--/-- and counts as not shown. */
-    static boolean dlShown(double down, double recovered, double residual) {
-        return Double.isFinite(down) || Double.isFinite(recovered)
-                || Double.isFinite(residual);
+    /** Official stats are shown once loss_pct is present
+     *  or both repaired counts are present. */
+    static boolean statsShown(boolean hasLossPct,
+            boolean hasRecovered, boolean hasDelivered) {
+        return hasLossPct || (hasRecovered && hasDelivered);
     }
 
     static boolean fast(boolean home, boolean resumed,
-            boolean tunnelActive, boolean dlShown,
+            boolean tunnelActive, boolean statsShown,
             long episodeStartAt, long now) {
-        return home && resumed && tunnelActive && !dlShown
+        return home && resumed && tunnelActive && !statsShown
                 && episodeStartAt > 0 && now >= episodeStartAt
                 && now - episodeStartAt < FAST_MAX_MS;
     }
@@ -63,19 +76,30 @@ final class HomePollPolicy {
     }
 
     static long intervalMs(boolean home, boolean resumed,
-            boolean tunnelActive, boolean dlShown,
+            boolean tunnelActive, boolean statsShown,
             long episodeStartAt, long now) {
-        return intervalMs(home, resumed, tunnelActive, dlShown,
-                episodeStartAt, now, false);
+        return intervalMs(home, resumed, tunnelActive, statsShown,
+                episodeStartAt, now, false, 1);
     }
 
     static long intervalMs(boolean home, boolean resumed,
-            boolean tunnelActive, boolean dlShown,
+            boolean tunnelActive, boolean statsShown,
             long episodeStartAt, long now, boolean trafficActive) {
-        if (fast(home, resumed, tunnelActive, dlShown,
+        return intervalMs(home, resumed, tunnelActive, statsShown,
+                episodeStartAt, now, trafficActive, 1);
+    }
+
+    static long intervalMs(boolean home, boolean resumed,
+            boolean tunnelActive, boolean statsShown,
+            long episodeStartAt, long now, boolean trafficActive,
+            int heartbeatMode) {
+        // Fast first-stats window bounded as before in
+        // every mode; background/non-home never fast and
+        // the caller schedules no tick there at all.
+        if (fast(home, resumed, tunnelActive, statsShown,
                 episodeStartAt, now)) return FAST_MS;
         if (home && resumed && tunnelActive && trafficActive)
-            return TRAFFIC_MS;
-        return STEADY_MS;
+            return trafficMs(heartbeatMode);
+        return steadyMs(heartbeatMode);
     }
 }

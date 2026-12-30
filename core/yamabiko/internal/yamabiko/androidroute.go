@@ -80,18 +80,15 @@ import (
 // nothing, as DoH and DoT do not, and a name resolved before the
 // core started is only as direct as its address is.
 //
-// QUIC (UDP to port 443) bound for the tunnel is refused here with an ICMP
-// port-unreachable in split and global mode when streams.http3 is false
-// (the app's reject-QUIC switch, default off; androidtun reads the
-// key, missing = allow), so the
-// application falls back to TCP at once: tunnelled
-// QUIC rides the stream layer badly and its congestion control fights the
-// tunnel's. This is stronger than the official Version Negotiation in
-// streamroute (http3.go), which answers only a >=1200-byte QUIC Initial
-// and only where the streams engine runs; the ICMP refusal covers every
-// tunnel-bound UDP/443 packet, Initial or not. QUIC placed direct — a
-// domestic or learned address in split mode, a private address anywhere,
-// and everything in direct mode — is untouched.
+// QUIC (UDP to port 443) bound for the tunnel is not refused
+// here: it passes to the stream router, where the official
+// Version Negotiation (streamroute, http3.go) answers a
+// >=1200-byte QUIC Initial when streams.http3 is false (the
+// default the app writes), so the application falls back to
+// TCP at once. Paste streams.http3=true is the only allow.
+// QUIC placed direct — a domestic or learned address in split
+// mode, a private address anywhere, and everything in direct
+// mode — is untouched, as before.
 //
 // IPv6 follows route.ipv6. A private IPv6 destination — loopback,
 // link-local, a unique-local (ULA) address — goes to the direct engine:
@@ -106,8 +103,7 @@ import (
 // tunnel, as the desktop's "direct" leaves it on the physical interface.
 // With route.ipv6 = "tunnel" it is tunnelled like IPv4 (the domestic
 // list is IPv4, so split keeps no IPv6 direct but the private ranges and
-// manual rules), QUIC bound for the tunnel refused and orphans reset as
-// for IPv4.
+// manual rules) and orphans reset as for IPv4.
 
 type androidMode int
 
@@ -153,7 +149,7 @@ var privateDirect = []string{
 
 // privateRanges is privateDirect as a set, for the decisions that turn on
 // an address being this network's own whatever the mode: a LAN resolver is
-// not steered, and QUIC to a private address is not refused.
+// not steered.
 var privateRanges = func() *ipRanges {
 	var prefixes []netip.Prefix
 	for _, c := range privateDirect {
@@ -427,7 +423,6 @@ type androidRouter struct {
 	own4, own6 netip.Prefix
 	direct     injector           // the direct engine
 	streams    *streamRouter      // nil: tunnelled TCP stays packets
-	rejectQUIC bool               // streams.http3=false: ICMP-refuse tunnel QUIC
 	writeBack  func([]byte) error // to the adapter: IPv6 refusals
 	ranges     *ipRanges
 	manual     *manualRules
@@ -446,7 +441,7 @@ type androidRouter struct {
 	names      map[netip.Addr]nameEntry
 	sweep      time.Time
 	steerSweep time.Time
-	refuseTok  float64 // the refusal rate limit (IPv6 and QUIC), as relay's sink keeps it
+	refuseTok  float64 // the refusal rate limit (IPv6 and manual-block), as relay's sink keeps it
 	refuseLast time.Time
 	// Smart-DNS failure accounting: consecutive geosite questions to
 	// the domestic resolver that went unanswered, and when the first
@@ -459,7 +454,7 @@ type androidRouter struct {
 	// Refusal logging aggregate: first refusal of a kind logs at once,
 	// the rest count up for one summary line (see logRefusal).
 	refuseLogAt      time.Time
-	refuseHeldQUIC   int
+	refuseHeldVN     int // official VN refusals
 	refuseHeldV6     int
 	refuseHeldBlock  int
 	refuseHeldOrphan int
@@ -469,7 +464,7 @@ type androidRouter struct {
 	// with expiry. A repeat packet of the same flow inside the
 	// TTL is dropped without spending another bucket token
 	// (3855: refusal per-flow, not per-packet, so one churning
-	// QUIC flow cannot starve the bucket for new flows). Only
+	// refused flow cannot starve the bucket for new flows). Only
 	// a sent refusal is remembered: a bucket-denied flow keeps
 	// its chance on the next packet once tokens refill.
 	refusedFlows map[flowKey]time.Time
@@ -494,10 +489,10 @@ type androidRouter struct {
 	// reads) per ACK. Refreshed through the full path every 10s so
 	// flow last-seen/sweep semantics are unchanged. Guarded by mu;
 	// only plain ACK/data packets take it, never SYN/FIN/RST.
-	fastKey                              flowKey
-	fastAt                               time.Time
-	fastValid                            bool
-	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
+	fastKey                flowKey
+	fastAt                 time.Time
+	fastValid              bool
+	nDNSDirect, nDNSTunnel atomic.Uint64
 	// nRefuseBucketDropped: refusals the rate-limit bucket denied
 	// (silent drop, no ICMP sent), counted apart from refusals
 	// actually sent so the log/count never claim a refusal the
@@ -603,10 +598,8 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 	case names.Block:
 		r.refuseBlocked(pkt, dst)
 		return false
-	default: // proxy: the tunnel
-		if r.refuseQUIC(pkt, dst) {
-			return false
-		}
+	default: // proxy: the tunnel (QUIC included: official VN
+		// downstream in the stream router, no ICMP graft here)
 		return r.toTunnel(pkt)
 	}
 }
@@ -1152,28 +1145,6 @@ func (r *androidRouter) dnsAnswered(pkt []byte) {
 	}
 }
 
-// refuseQUIC refuses a tunnel-bound UDP packet to port 443 (QUIC) with an
-// ICMP port-unreachable, rate-limited as the IPv6 refusals are, and says
-// whether it did. A private destination is never refused: it is this
-// network's own, wherever the mode would have sent it.
-func (r *androidRouter) refuseQUIC(pkt []byte, dst netip.Addr) bool {
-	if !r.rejectQUIC || privateRanges.contains(dst) {
-		return false
-	}
-	if dport, _, ok := udpDstPort(pkt); !ok || dport != 443 {
-		return false
-	}
-	r.nDrop.Add(1)
-	if r.recentlyRefused(pkt) {
-		return true // already refused this flow; no token spent
-	}
-	reply, dropped := r.refuse4(pkt)
-	if r.sendRefusal("QUIC", dst, reply, dropped) {
-		r.rememberRefused(pkt)
-	}
-	return true
-}
-
 // refusedFlowTTL is how long a sent refusal covers its flow.
 // 3856: 300ms, not 3855's 2s -- long enough to absorb a churn
 // burst's repeats without spending bucket tokens, short enough
@@ -1234,7 +1205,7 @@ func (r *androidRouter) rememberRefused(pkt []byte) {
 // sendRefusal writes a refusal reply and only then counts/logs it:
 // a refusal the bucket denied (bucketDropped) or that could not be
 // built/written is a silent drop, and claiming it in the count/log
-// made bucket-starved QUIC look refused when the application saw
+// made a bucket-starved refusal look sent when the application saw
 // nothing and waited out its own timeout. Bucket drops count apart.
 func (r *androidRouter) sendRefusal(kind string, dst netip.Addr, reply []byte, bucketDropped bool) bool {
 	if bucketDropped {
@@ -1248,14 +1219,12 @@ func (r *androidRouter) sendRefusal(kind string, dst netip.Addr, reply []byte, b
 	if err := r.writeBack(reply); err != nil {
 		return false
 	}
-	if kind == "QUIC" {
-		r.nQUICRefused.Add(1)
-	}
 	r.logRefusal(kind, dst)
 	return true
 }
 
-// refuse4 is refuse6 for IPv4 QUIC: a rate-limited ICMP port-unreachable.
+// refuse4 is refuse6 for a manual-blocked IPv4 UDP packet: a
+// rate-limited ICMP port-unreachable.
 // bucketDropped says the rate limit, not the packet, refused it.
 func (r *androidRouter) refuse4(pkt []byte) (reply []byte, bucketDropped bool) {
 	// Build before taking a token (3855 P4): a packet no reply
@@ -1272,7 +1241,7 @@ func (r *androidRouter) refuse4(pkt []byte) (reply []byte, bucketDropped bool) {
 
 // The refusals' shared rate limit: a burst of 64, then 64 a second.
 // A refusal the bucket denies is a silent drop; the app then waits
-// out its own QUIC/IPv6 timeout before falling back to TCP/IPv4.
+// out its own timeout before falling back.
 const (
 	refusalBurst  = 64 // tokens the bucket holds
 	refusalPerSec = 64 // tokens refilled per second
@@ -1366,24 +1335,12 @@ func (r *androidRouter) route6(pkt []byte) bool {
 }
 
 // tunnel6 sends an IPv6 packet into the tunnel, with the same orphan
-// rule and QUIC refusal as tunnelled IPv4: a TCP packet with no SYN for
-// a connection this router never saw is a previous run's pooled socket
-// and is reset at once; UDP to port 443 is refused so the application
-// falls back to TCP, a private destination never (as IPv4: the adapter's
-// own network and a manual-proxy private address tunnel unrefused). A SYN
+// rule as tunnelled IPv4: a TCP packet with no SYN for a connection
+// this router never saw is a previous run's pooled socket and is reset
+// at once. QUIC tunnels like any UDP (official VN downstream). A SYN
 // records the flow, as injectDirect6 does.
 func (r *androidRouter) tunnel6(pkt []byte, dst netip.Addr) bool {
 	if r.orphan6(pkt, dst, names.Proxy) {
-		return false
-	}
-	if dport, _, ok := udpDstPort(pkt); ok && dport == 443 && r.rejectQUIC && !isPrivate6(dst) {
-		r.nDrop.Add(1)
-		if !r.recentlyRefused(pkt) {
-			reply, dropped := r.refuse6(pkt)
-			if r.sendRefusal("QUIC", dst, reply, dropped) {
-				r.rememberRefused(pkt)
-			}
-		}
 		return false
 	}
 	return r.toTunnel(pkt)
@@ -1548,7 +1505,7 @@ func (r *androidRouter) verdictLocked(dst netip.Addr, now time.Time) names.Verdi
 	// one must not move traffic.
 	if e, ok := r.names[dst]; ok && !now.After(e.until) {
 		if isForeignName(e.name) && r.mode != androidDirect && r.manual.nameVerdict(e.name) == names.None {
-			return names.Proxy // a foreign name on a China mirror address still tunnels (and its QUIC is refused)
+			return names.Proxy // a foreign name on a China mirror address still tunnels
 		}
 	}
 	if e, ok := r.learned[dst]; ok {
@@ -1730,7 +1687,7 @@ func (r *androidRouter) nameOf(ip string) string {
 	return e.name
 }
 
-// logRefusal logs a QUIC/IPv6 refusal without flooding: the first of a
+// logRefusal logs a refusal without flooding: the first of a
 // burst at once (with its destination), then one aggregate line per
 // thirty seconds counting what was held. An application that ignores
 // the refusal and keeps retrying reads as a count, which is itself the
@@ -1740,8 +1697,8 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 	r.mu.Lock()
 	if now.Sub(r.refuseLogAt) < 30*time.Second {
 		switch kind {
-		case "QUIC":
-			r.refuseHeldQUIC++
+		case "VN":
+			r.refuseHeldVN++
 		case "BLOCK":
 			r.refuseHeldBlock++
 		case "ORPHAN":
@@ -1756,15 +1713,15 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 		r.mu.Unlock()
 		return
 	}
-	heldQUIC, heldV6, heldBlock, heldOrphan := r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan
+	heldVN, heldV6, heldBlock, heldOrphan := r.refuseHeldVN, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan
 	heldAAAA, heldBucket := r.refuseHeldAAAA, r.refuseHeldBucket
-	r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan = 0, 0, 0, 0
+	r.refuseHeldVN, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan = 0, 0, 0, 0
 	r.refuseHeldAAAA, r.refuseHeldBucket = 0, 0
 	r.refuseLogAt = now
 	r.mu.Unlock()
-	if heldQUIC+heldV6+heldBlock+heldOrphan+heldAAAA+heldBucket > 0 {
-		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次, AAAA NODATA %d 次, 限速桶丢弃(未发出拒绝) %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
-			heldQUIC, heldV6, heldBlock, heldOrphan, heldAAAA, heldBucket)
+	if heldVN+heldV6+heldBlock+heldOrphan+heldAAAA+heldBucket > 0 {
+		log.Printf("[conn] 拒绝聚合: 期间另 VN拒绝QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次, AAAA NODATA %d 次, 限速桶丢弃(未发出拒绝) %d 次 (VN/RST 逼回退, 应用若不回退会一直重连)",
+			heldVN, heldV6, heldBlock, heldOrphan, heldAAAA, heldBucket)
 	}
 	if kind == "ORPHAN" {
 		log.Printf("[conn] 重置旧连接 tcp %s 原因=核心重启后旧连接已失效 (RST 逼应用重连, 不用重启应用)", dst)
@@ -1774,8 +1731,8 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 		log.Printf("[conn] AAAA NODATA %s 原因=IPv6拦截, 逼IPv4回退", dst)
 	} else if kind == "BUCKET" {
 		log.Printf("[conn] 拒绝限速桶已空, 本次拒绝未发出 %s (应用等自身超时回退; 同流重复包不占桶)", dst)
-	} else if kind == "QUIC" {
-		log.Printf("[conn] 拒绝 QUIC udp %s:443 原因=隧道方向QUIC拒绝(ICMP port-unreachable) 逼TCP回退", dst)
+	} else if kind == "VN" {
+		log.Printf("[conn] VN拒绝 QUIC udp %s:443 原因=官方VersionNegotiation逼TCP回退", dst)
 	} else {
 		log.Printf("[conn] 拒绝 IPv6 %s 原因=IPv6拦截(RST/ICMPv6) 逼IPv4回退", dst)
 	}

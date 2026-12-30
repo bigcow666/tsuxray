@@ -59,6 +59,9 @@ type namesConfig struct {
 	// ServeStale keeps answers that come through the tunnel and gives them
 	// again, for this long past their TTL while they are renewed; 0 keeps none.
 	ServeStale time.Duration
+	// AtOnce answers a name that was not asked for lately at once, by an address
+	// that stands for it until its own is known (names/stand.go).
+	AtOnce bool
 	// SystemDomestic: Domestic is to be the machine's own resolvers, read
 	// when the run starts.
 	SystemDomestic bool
@@ -154,7 +157,7 @@ func resolverAddrs(lists ...[]names.Server) []netip.Addr {
 }
 
 func parseNamesConfig(d *conf.Doc) (namesConfig, error) {
-	c := namesConfig{Enabled: d.Bool("names.enabled", true), Auto: d.Bool("names.auto", true), Remember: d.Bool("names.remember", true)}
+	c := namesConfig{Enabled: d.Bool("names.enabled", true), Auto: d.Bool("names.auto", true), Remember: d.Bool("names.remember", true), AtOnce: d.Bool("names.at-once", true)}
 	home, err := domesticOf(d)
 	if err != nil {
 		return c, err
@@ -257,6 +260,8 @@ type deskParts struct {
 	physName  string
 	out       func() (iface, gateway string) // the way out of the machine now (netcfg.Routes.Out); nil: not known
 	write     func([]byte) error
+	byName    func(from netip.Addr, lane string, resolver netip.Addr) bool // names.Options.ByName; nil: nothing is answered at once
+	ask       func(pkt []byte)
 	hosts     names.HostRouter
 	logf      func(string, ...any)
 	// Where the two resolvers' sockets are opened: domestic ones outside the
@@ -308,6 +313,9 @@ func deskOptions(p deskParts) (names.Options, error) {
 	if p.probeDial != nil {
 		probe.Dial = p.probeDial
 	}
+	if !p.cfg.AtOnce {
+		p.byName = nil
+	}
 	return names.Options{
 		Rules:      p.rules,
 		Direct:     set,
@@ -324,6 +332,8 @@ func deskOptions(p deskParts) (names.Options, error) {
 		Hosts:      insideNamed,
 		HostsAt:    func(a netip.Addr) bool { return insideAsked(a) && !skip[a] }, // a resolver may be there as well
 		ServeStale: p.cfg.ServeStale,
+		ByName:     p.byName,
+		Ask:        p.ask,
 		ToApp:      p.write,
 		Logf:       p.logf,
 	}, nil

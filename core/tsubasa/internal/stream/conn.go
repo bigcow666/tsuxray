@@ -198,6 +198,12 @@ var (
 	ErrReset = errors.New("stream: reset")
 )
 
+// ResetError is ErrReset of a stream that the far end aborted, and what it said of that.
+type ResetError struct{ Code byte }
+
+func (e *ResetError) Error() string        { return ErrReset.Error() }
+func (e *ResetError) Is(target error) bool { return target == ErrReset }
+
 const (
 	ackEvery     = 8  // acknowledge at once after this many packets that ask for one
 	inTurn       = 64 // packets that arrived looked at in one turn of the loop
@@ -1362,7 +1368,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				s.resetRecv = true
 				s.writeOffLocked()
 				s.mu.Unlock()
-				s.fail(ErrReset)
+				s.fail(&ResetError{f.code})
 			} else {
 				c.givenUp(f.id)
 			}
@@ -2212,8 +2218,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	}
 	rate *= c.yields(c.lane)
 	h := &c.haste
-	// (What a call has on its way does not say that the connection was not at rest.)
-	rested := c.pv.InFlight == 0 || len(c.unacked) == 1 && c.pv.InFlight < c.pv.First/2
+	// (What a call has on its way does not say that the connection was not at rest, nor does
+	// less than a packet of the streams' own: the end of one, an answer about a name.)
+	rested := c.pv.InFlight == 0 || c.listed-len(b) < c.pv.MSS && c.pv.InFlight < c.pv.First/2
 	if carries && rested && !c.long && (!h.on || h.over) {
 		h.begin(rate, 4*float64(min(c.backlog+uint64(len(b)), firstBurst))/c.rtt().Seconds(), now)
 	}

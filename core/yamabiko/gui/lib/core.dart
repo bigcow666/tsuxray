@@ -95,6 +95,10 @@ class CoreLauncher {
     return CoreLauncher(l.core, l.config, first: !there(l.config));
   }
 
+  /// Whether the configuration is changed from here while no yamabiko runs that
+  /// would write it.
+  bool get writes => false;
+
   /// Whether it can be made a service, which it is not yet.
   bool get canBeService => (Platform.isWindows || Platform.isMacOS) && !service;
 

@@ -243,6 +243,9 @@ type logSink struct{}
 func (logSink) Write(p []byte) (int, error) {
 	// State markers become structured events; ordinary lines batch
 	// (events.go). Nothing here blocks on the application.
+	// Also feed the upstream log ring, so the control plane's
+	// /logs (and yamabiko.Log.After) sees the same lines.
+	_, _ = yamabiko.Log.Write(p)
 	queueLogLine(strings.TrimRight(string(p), "\n"))
 	return len(p), nil
 }

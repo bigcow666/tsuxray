@@ -13,6 +13,101 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 313.43 — 2026-12-28
+
+A mend of 313.42, which was taken back the evening it came out. It works with a server of any 310, 312
+or 313. **Update your server too if it is of 313.42**: that one takes a whole processor.
+
+### Fixed
+
+- **A gateway for the devices at home takes no processor by itself on a Linux without `nft`.** With
+  `iptables` alone 313.42 took its rules out and put them in again without an end.
+
+## 313.42 — 2026-12-28
+
+It works with a server of any 310, 312 or 313. The first visit to a site is faster where the server is
+of this version too.
+
+### The application for iPhone and iPad
+
+- **It is the panel that yamabiko has on a desktop**: servers, lanes, rules, names, connections, your
+  machines, and a form for every setting, in English, Chinese and Japanese, by day and by night as the
+  system is. Until now whatever there was to set had to be written into a text. On an iPad the pages'
+  tabs are at the top, on a phone at the bottom. It has been gone through in a simulator; no phone has
+  run it yet.
+- **Settings are changed with the VPN on or off.** While it is on, servers, rules, lanes, resolvers and
+  the networks that go direct are in effect as they are saved, and what is open goes on; what waits
+  for the next start, the address in the tunnel say, is said. With it off, the server to start on is
+  chosen, and each can be tried.
+- **A server's link opens it** (`tsubasa://…`), tapped or scanned with the camera, as an invitation does.
+- A server whose link says fake-TCP is spoken with over UDP there, which it takes beside. Before, it was
+  never reached.
+
+### The panel
+
+- **Night can follow the system**, where the line's colour is chosen.
+- A narrow window has room for every page and dialog, and names may be as long as they are.
+
+### Faster
+
+- **The first visit to a site is as fast as the next.** Each name that was not asked for in the last
+  hour cost a round trip of its own, and the page of a new site has three or four of them one after
+  another. Now yamabiko answers such a name at once, for one second, with an address that stands for
+  it, and the server asks where that is while it connects: a page of 100 KB over a line of 100 ms takes
+  218 ms instead of 318, as one that was there before, and over a real line of 130 ms the front pages
+  of 40 sites began 126 ms sooner. Whoever asks next has the real address. The server has to be of
+  this version too; with an older one it is as before, and so it is for a device that has this machine
+  for its gateway. A site that does not exist shows as a connection that was reset, the first time.
+  `names.at-once = false`, or the panel's Settings, Names, has every name waited for. (On a phone it is
+  the same; no phone has run it yet.)
+- **A site that no rule names is not waited for again the next day.** What a probe found of it held for
+  six hours, and then the first question was kept until another probe was back, a round trip. Now it is
+  gone by for a day more while that one looks.
+
+### Added
+
+- **yamabiko runs on a router with OpenWrt, for every device behind it**, with nothing set on them:
+  `deploy/yamabiko-openwrt.md` has the five steps. Two packages, the program and a script to start it;
+  `yamabiko -init -gateway` makes the configuration of your server's link, and `yamabiko -join` lets the
+  panel on your computer drive it. The router's resolver goes on answering the devices (their names,
+  what it blocks, by IPv6 too), and only what it asks others goes through yamabiko. Run on OpenWrt
+  25.12.7 in a virtual machine: started with the router and with a wrong clock, through lines that dropped and
+  dialled in again, firewall reloads, a guests' network, a kill; not yet on a router of metal.
+- **`[gateway]` needs only nft** (Linux). It wanted iptables; that does where there is no nft.
+
+### Fixed
+
+- **An update on a Mac is not stopped by the sockets of the run before.** On some releases of macOS it ended
+  with `chmod: Failed to open file yamabiko.sock`, and the panel, which could not read the configuration any
+  more, showed its first page. The configuration is still there: with this version
+  `sudo /Applications/Yamabiko.app/Contents/Helpers/yamabiko -install` brings all of it back.
+- **What is opened to another of your machines the moment one has joined goes through.** Now and then it
+  was cut off once: what was said on the session that the invitation had made was taken for the machine's
+  own.
+- **`[gateway]` goes on when the firewall is loaded anew.** A router's is whenever the line dials in, and
+  the devices could then reach nothing by the server until yamabiko was started again.
+- **A service on a Linux machine is reached from outside while yamabiko runs**, on this one or behind
+  it: SSH, or a NAS whose port the router lets in. The answers went into the tunnel, so that whoever
+  came from a network that goes by the server had none. (It needs nft.)
+- **Names are sorted on a Linux machine that has a resolver of its own** and no systemd-resolved: what
+  that asks others goes through the tunnel.
+- **`[gateway]` opens no way from one network at home to another.** It had the firewall forward all that
+  came from each: guests could reach the rest of the house where the router keeps them apart. And
+  a router that is behind another does not serve that one's network.
+- **`[gateway]` serves a network that comes later than yamabiko**, a guests' Wi-Fi say, and follows the
+  way out when that is another.
+
+## 313.34 — 2026-12-28
+
+A mend of 313.33. It works with a server of any 310, 312 or 313.
+
+### Fixed
+
+- **A server that you have given a route of its own is reached by it again**, by the second of two lines
+  say. 313.33 took such a route for one by which a network leads traffic around the tunnel, and
+  removed it: nothing got through at all. A network in `route.direct` that has a route of its own goes
+  by that again too, and not into the tunnel. (On Windows such routes were left alone.)
+
 ## 313.33 — 2026-12-28
 
 What you save is in effect at once, a disguise goes on where a network stops its site, and nobody

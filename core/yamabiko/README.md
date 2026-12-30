@@ -110,6 +110,8 @@ administrator rights, which creating the network adapter needs:
   have it as a service that starts with Windows. One you built yourself needs
   `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
 - **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
+- **A router with OpenWrt**, for all devices behind it:
+  [deploy/yamabiko-openwrt.md](deploy/yamabiko-openwrt.md)
 - **macOS:** `sudo yamabiko -config yamabiko.toml`, or with `-install` as
   well, once, to have it as a service that starts with the Mac. The adapter
   there is new: see *Limits*.
@@ -333,18 +335,30 @@ rules written for another client.
   (`names.subnet` is the network the question names: left out, a network of
   the country `route.domestic` names, and with no country nothing is
   probed). If that address is one
-  that goes direct, the name is served domestically: for the next six hours
+  that goes direct, the name is served domestically: from then on
   its questions go to domestic resolvers outside the tunnel, and its traffic
   stays outside too. Every other name stays in the tunnel and is resolved
-  there.
+  there. A name asked for again after six hours goes as before, while another
+  probe looks.
 - **A whole site at once.** A probe sorts the name's site too (example.com
   for www.example.com), so the site's other names go the same way without
   each waiting for a probe. One of them whose domestic answer has no address
   that goes direct is probed on its own before the answer goes out; one
   sorted for the tunnel by its site is probed in the background, for next
   time.
-- **No made-up answers.** Every address an application is told is one a
-  resolver gave. Where an answer's address would otherwise go the other way
+- **A new name is not waited for.** A name for the tunnel that was not asked for
+  in the last hour is answered at once, for one second, with an address that
+  stands for it (in 198.19.0.0/16), while the question goes on. A connection to
+  that address begins by the name: the server asks the same resolver and
+  connects, a round trip before the application's own answer would have been
+  here. Calls and pings wait for the answer, as they would have, and go to the
+  real address. The first visit to a site takes as long as the next then: a page
+  of 100 KB over a line of 100 ms, 218 ms where it took 318. A site that does not
+  exist shows as a connection that was reset, the first time. It takes a server
+  as new as this, and is for the machine's own programs: a device that has it for
+  its gateway waits as before. `names.at-once = false` turns it off.
+- **Every other answer is a resolver's own.** Where an answer's address would
+  otherwise go the other way
   from its name, yamabiko adds a route for that one address before the
   application has the answer.
 - **Remembered, encrypted.** What the probes found is kept across restarts
@@ -500,9 +514,11 @@ on that lane left by the new one.
 - **DNS.** yamabiko gives its adapter resolvers (`dns`; by default `1.1.1.1`
   and `8.8.8.8`) so that names are resolved by resolvers of your choosing,
   through the tunnel, rather than by whichever the local network hands out.
-  On Linux this goes through systemd-resolved; where resolved does not manage
-  DNS, the system's resolvers stay as they are and yamabiko says so when it
-  starts. On Windows the adapter is given the lowest interface metric so that
+  On Linux this goes through systemd-resolved. Where resolved does not manage
+  DNS and the machine has a resolver of its own, as a router has, that goes on
+  answering, and what it asks others is led into the tunnel; with neither, the
+  system's resolvers stay as they are and yamabiko says so when it starts. On
+  Windows the adapter is given the lowest interface metric so that
   its resolvers are asked first, but Windows may still ask another adapter's
   when they do not answer.
 - **Routes after a crash.** yamabiko adds a route for every network that stays
@@ -519,8 +535,9 @@ on that lane left by the new one.
   if that resolver is on the local network its questions never reach the
   adapter at all.
 - **The first question for a site no rule names waits for its probe**, about
-  one round trip to the server; later ones, for any name of the site, for six
-  hours do not. Routes for single addresses were tested on Linux, in network
+  one round trip to the server; later ones, for any name of the site, do not,
+  unless there was none in more than a day.
+  Routes for single addresses were tested on Linux, in network
   namespaces, and on Windows 11 with administrator rights: made, found in the
   system's own table, removed at stop, and removed by the next start after a
   kill.
@@ -540,7 +557,11 @@ on that lane left by the new one.
   give one, except those listed in `socks.no-key`. SOCKS5 and HTTP proxies
   send the password unencrypted, so on a network others share a key keeps
   them from using the proxy, not from reading the key.
-- **The gateway of a home network** (Linux). With `gateway.enabled`, a device
+- **Who comes from outside is answered by the way they came** (Linux, with
+  nft). A service on this machine, or on one behind it whose port is let in,
+  is reached from abroad as before, though all else goes into the tunnel.
+- **The gateway of a home network** (Linux; on the router itself,
+  [OpenWrt](deploy/yamabiko-openwrt.md)). With `gateway.enabled`, a device
   that takes the machine as its gateway -- a TV or a console that cannot be
   given a proxy -- is carried as the machine's own traffic is, into the
   tunnel or out directly, and its DNS, sent to whatever server, is sorted
@@ -591,9 +612,10 @@ on that lane left by the new one.
   on FreeBSD it is the same code, and nobody has run it there yet; no phone has either.
   It needs the adapter.
 - **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
-  the system's VPN service on iOS: the adapter mode over an adapter the
-  system owns. Its core is tested on a desktop; the application is in use on
-  one phone, a contributor's. A release carries it
+  the system's VPN service on iPhone and iPad: the adapter mode over an adapter
+  the system owns, with the desktop's panel for its application. The core is
+  tested on a desktop; an earlier application is in use on
+  one phone, a contributor's, and this one is on none yet. A release carries it
   unsigned, for the holder of an Apple Developer Program membership to sign,
   or for TrollStore on the versions of iOS that takes.
   `mobile/trial` is the proxy alone inside one application, which the build

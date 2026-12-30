@@ -9,9 +9,9 @@ import java.util.concurrent.ConcurrentHashMap;
 // 下载版 TUN 集成核心 (.so) 新能力门控的唯一判定处, MainActivity /
 // CoreService / TunService 共用, 三处口径不许各写一份漂移。
 //
-// 新能力 = 核心认识 dl_expected (下载预期字节上报) 与 control-token
+// 新能力 = 核心认识 android.mode (安卓集成配置) 与 control-token
 // (control 鉴权) 两个键。判定: 文件是 ELF 且字节里同时含
-// "dl_expected" 与 "control-token" 两个标记串才算具备; 缺任一
+// "android.mode" 与 "control-token" 两个标记串才算具备; 缺任一
 // (旧下载核心两者皆无)、非 ELF 的伪造文件、文件不存在/读不出
 // 一律判不具备, 上层强制切回内置核心并删除旧入口文件。
 // 只含单个标记不算: 半新核心写了它不认识的键可能起不来, 且
@@ -19,15 +19,15 @@ import java.util.concurrent.ConcurrentHashMap;
 final class CoreCapability {
     private CoreCapability() {}
 
-    static final byte[] MARKER_DL =
-            "dl_expected".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] MARKER_ANDROID =
+            "android.mode".getBytes(StandardCharsets.US_ASCII);
     static final byte[] MARKER_TOKEN =
             "control-token".getBytes(StandardCharsets.US_ASCII);
     // 分块扫描块大小; 块间保留 max(标记长)-1 字节重叠, 标记
     // 正好跨块边界也不会漏检。
     static final int CHUNK = 65536;
     private static final int OVERLAP =
-            Math.max(MARKER_DL.length, MARKER_TOKEN.length) - 1;
+            Math.max(MARKER_ANDROID.length, MARKER_TOKEN.length) - 1;
 
     // 判定缓存: 键 = 绝对路径 + 大小 + mtime。核心列表/设置页
     // 刷新会反复判定同一批已下载核心, 不缓存就是每次重扫十几 MB。
@@ -70,7 +70,7 @@ final class CoreCapability {
                 || header[2] != 'L' || header[3] != 'F') {
             return false;
         }
-        boolean foundDl = false;
+        boolean foundAndroid = false;
         boolean foundToken = false;
         byte[] carry = header;
         byte[] buf = new byte[Math.max(1, chunkSize)];
@@ -80,16 +80,16 @@ final class CoreCapability {
             byte[] window = new byte[carry.length + n];
             System.arraycopy(carry, 0, window, 0, carry.length);
             System.arraycopy(buf, 0, window, carry.length, n);
-            if (!foundDl) foundDl = contains(window, MARKER_DL);
+            if (!foundAndroid) foundAndroid = contains(window, MARKER_ANDROID);
             if (!foundToken) foundToken = contains(window, MARKER_TOKEN);
-            if (foundDl && foundToken) return true;
+            if (foundAndroid && foundToken) return true;
             int keep = Math.min(OVERLAP, window.length);
             carry = new byte[keep];
             System.arraycopy(window, window.length - keep, carry, 0, keep);
         }
         // 文件只有 ELF 头后紧跟标记、且总长不足一块时, 上面循环
         // 已把 carry+尾块拼窗查过; 这里只剩 header 本身不可能含标记。
-        return foundDl && foundToken;
+        return foundAndroid && foundToken;
     }
 
     private static boolean contains(byte[] hay, byte[] needle) {

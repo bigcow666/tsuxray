@@ -10,6 +10,7 @@
 package netcfg
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -26,15 +27,6 @@ import (
 func IPRun(args ...string) error {
 	if out, err := command.Run("ip", args...); err != nil {
 		return fmt.Errorf("ip %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-// IptRun runs `iptables <args>`.
-func IptRun(args ...string) error {
-	args = append([]string{"-w"}, args...)
-	if out, err := command.Run("iptables", args...); err != nil {
-		return fmt.Errorf("iptables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -122,8 +114,9 @@ func SinkIPv6(tunName string) (func(), error) {
 
 // SetupDNS makes servers the system's resolvers, reached through tunName, by way
 // of systemd-resolved, and returns a func that undoes it (resolved also forgets
-// a link's settings when the link goes). Where resolved does not manage DNS it
-// fails, and the system resolver is left as it was.
+// a link's settings when the link goes). Where resolved does not manage DNS, as on
+// a router, it leads there what a resolver that the machine has itself asks
+// others (leadResolver); without one it fails, and nothing is changed.
 func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 	if len(servers) == 0 {
 		return func() {}, nil
@@ -135,7 +128,11 @@ func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 		return nil, err
 	}
 	if err := tellResolved(tunName, func(n *linkNames) { n.every = servers }); err != nil {
-		return nil, err
+		undo, lerr := leadResolver(tunName, servers[0])
+		if lerr != nil {
+			return nil, fmt.Errorf("%w; %v", err, lerr)
+		}
+		return undo, nil
 	}
 	return func() { _ = tellResolved(tunName, func(n *linkNames) { n.every = nil }) }, nil
 }
@@ -231,19 +228,10 @@ func masquerade(n backNet, shut []uint16, again bool) (undo func(), err error) {
 	first, last = lentPorts(first, last, shut)
 	cmd := map[string]string{"ip": "iptables", "ip6": "ip6tables"}[n.fam]
 	if _, err := exec.LookPath(cmd); err == nil {
-		rules := gatewayMasquerade(n.subnet, n.out, shut, first, last)
-		undo = func() {
-			for _, r := range rules {
-				_, _ = command.Run(cmd, undoRule(r)...)
-			}
+		if undo, err = keepIptables(cmd, gatewayMasquerade(n.subnet, n.out, shut, first, last)...); err != nil {
+			err = fmt.Errorf("netcfg: %s: NAT for %s: %w", cmd, n.subnet, err)
 		}
-		undo() // those that a run that was killed has left
-		for _, r := range rules {
-			if out, err := command.Run(cmd, r...); err != nil {
-				return undo, fmt.Errorf("netcfg: %s: NAT for %s: %v (%s)", cmd, n.subnet, err, strings.TrimSpace(string(out)))
-			}
-		}
-		return undo, nil
+		return undo, err
 	}
 	undo = func() { _, _ = command.Run("nft", "delete", "table", n.fam, gatewayNftTable(n.subnet)) }
 	if _, err := exec.LookPath("nft"); err != nil {
@@ -253,6 +241,30 @@ func masquerade(n backNet, shut []uint16, again bool) (undo func(), err error) {
 		return undo, fmt.Errorf("netcfg: nft: NAT for %s: %v (%s)", n.subnet, err, strings.TrimSpace(string(out)))
 	}
 	return undo, nil
+}
+
+// keepIptables has rules be there, one behind the other, until undo. If all are they stay as they are:
+// one that goes is heard (kept). If not they go in anew, for a run that was killed may have left some.
+func keepIptables(cmd string, rules ...[]string) (undo func(), err error) {
+	run := func(args []string) error {
+		out, err := command.Run(cmd, args...)
+		if err != nil {
+			err = fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return err
+	}
+	undo = func() {
+		for _, r := range rules {
+			_ = run(ruleAs("-D", r))
+		}
+	}
+	if slices.ContainsFunc(rules, func(r []string) bool { return run(ruleAs("-C", r)) != nil }) {
+		undo()
+		for _, r := range rules {
+			err = errors.Join(err, run(r))
+		}
+	}
+	return undo, err
 }
 
 // forward4 has the host forward IPv4, until undo, and says by which interface it goes out; none
@@ -388,24 +400,20 @@ func writeLinuxRoutes(changes []routeChange) error {
 }
 
 // SetupLANGateway makes this machine the gateway into the tunnel for the
-// devices of lans (lanGatewayRules), and returns a func that takes it all out
-// again and puts IPv4 forwarding back as it was. It needs iptables.
-func SetupLANGateway(lans []string, tunName string, dns netip.Addr) (func(), error) {
-	if err := validateInterfaceName(tunName); err != nil {
-		return nil, err
+// devices of lans (lanGatewayTable), which goes out by wan itself, and returns
+// a func that takes it all out again and puts IPv4 forwarding back as it was.
+// It needs nft, or iptables.
+func SetupLANGateway(lans []string, tunName, wan string, dns netip.Addr, asked bool) (func(), error) {
+	for _, name := range []string{tunName, wan} {
+		if err := validateInterfaceName(name); err != nil {
+			return nil, err
+		}
 	}
 	if len(lans) == 0 {
 		return nil, fmt.Errorf("netcfg: no network to be a gateway for")
 	}
 	if !dns.Is4() {
 		return nil, fmt.Errorf("netcfg: the gateway's DNS server %v is not IPv4", dns)
-	}
-	if _, err := exec.LookPath("iptables"); err != nil {
-		return nil, fmt.Errorf("netcfg: the LAN gateway needs iptables")
-	}
-	_, wan, err := DefaultRoute()
-	if err != nil {
-		return nil, err
 	}
 	prevFwd := "0"
 	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {
@@ -414,24 +422,20 @@ func SetupLANGateway(lans []string, tunName string, dns netip.Addr) (func(), err
 	if _, e := command.Run("sysctl", "-w", "net.ipv4.ip_forward=1"); e != nil {
 		return nil, fmt.Errorf("enable ip_forward: %w", e)
 	}
-	rules := lanGatewayRules(lans, tunName, wan, dns)
+	table, rules := gatewayNftPrefix+"_lan_"+nftName(tunName), lanGatewayRules(lans, tunName, wan, dns, asked)
 	var failed error
 	undo := kept(func(again bool) func() {
-		for _, r := range rules {
-			_ = IptRun(undoRule(r)...) // one left by a run that was killed
-			if err := IptRun(r...); err != nil && again {
-				log.Printf("netcfg: %v", err)
-			} else if err != nil {
-				failed = err
+		takeOut := func() { _, _ = command.Run("nft", "delete", "table", "ip", table) }
+		if said, err := loadTable("ip "+table, lanGatewayTable(table, lans, tunName, wan, dns, asked), again); err != nil {
+			var ierr error
+			if takeOut, ierr = keepIptables("iptables", rules...); ierr != nil && again {
+				log.Printf("netcfg: iptables: %v", ierr)
+			} else if ierr != nil {
+				failed = fmt.Errorf("netcfg: the LAN gateway needs nft (%v %s) or iptables (%v)", err, strings.TrimSpace(string(said)), ierr)
 			}
 		}
-		shut := openFor(wan, tunName, func() {}, lanForwarded(lans)...)
-		return func() {
-			shut()
-			for _, r := range slices.Backward(rules) {
-				_ = IptRun(undoRule(r)...)
-			}
-		}
+		shut := openFor(wan, tunName, func() {}, lanForwarded(lans, tunName, wan)...)
+		return func() { shut(); takeOut() }
 	})
 	revert := func() { undo(); restoreForwarding(prevFwd) }
 	if failed != nil {
@@ -443,6 +447,6 @@ func SetupLANGateway(lans []string, tunName string, dns netip.Addr) (func(), err
 	for _, lan := range lans {
 		nets = append(nets, backNet{"ip", lan, tunName})
 	}
-	shut, long := openNAT(nets), ShortWay(tunName)
+	shut, long := openNAT(nets, true), ShortWay(tunName)
 	return func() { long(); shut(); revert() }, nil
 }

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/mesh"
@@ -286,6 +287,16 @@ func (e *NodeExit) OpenUDP(addr string) (DatagramFlow, error) {
 		return nil, err
 	}
 	return &datagrams{s: s}, nil
+}
+
+// NamesAvailable and OpenNamed are as a Client's.
+func (e *NodeExit) NamesAvailable() bool {
+	l, _, _, _ := e.session()
+	return l != nil && l.Has(crypto.CapNamed)
+}
+
+func (e *NodeExit) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, error) {
+	return e.OpenStream(namedPrefix + resolver.String() + "/" + addr)
 }
 
 func (e *NodeExit) StreamsAvailable() bool   { return true }

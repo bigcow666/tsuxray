@@ -7,6 +7,8 @@ import (
 	"log"
 	"maps"
 	"os"
+	"path/filepath"
+	"sync"
 	"slices"
 	"strings"
 
@@ -59,4 +61,28 @@ func keepHellos(h *relay.Hellos, path string) {
 			log.Printf("yamabiko: which servers take a browser's hello is not kept for the next start: %v", err)
 		}
 	}
+}
+
+var helloState struct {
+	sync.Mutex
+	kept bool
+}
+
+// keepAndroidHelloState persists hellos/sites beside the app config
+// file, once per process: re-calling keep* on in-process restarts
+// would roll memory back to file state and race Save reassignment.
+func keepAndroidHelloState() bool {
+	p := androidConfigPath.Load()
+	if p == nil || *p == "" {
+		return false
+	}
+	helloState.Lock()
+	defer helloState.Unlock()
+	if !helloState.kept {
+		dir := filepath.Dir(*p)
+		keepHellos(&hellos, filepath.Join(dir, "servers"))
+		keepSites(&sites, filepath.Join(dir, "sites"))
+		helloState.kept = true
+	}
+	return true
 }

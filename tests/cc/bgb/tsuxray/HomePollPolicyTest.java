@@ -14,11 +14,11 @@ public final class HomePollPolicyTest {
     public static void main(String[] args) {
         long t0 = 1_000_000L;
         // dl shown: any finite of the three; all NaN = --/--/--.
-        eq(HomePollPolicy.dlShown(Double.NaN, Double.NaN, Double.NaN),
-                false, "dl-all-nan-not-shown");
-        eq(HomePollPolicy.dlShown(0, 0, 0), true, "dl-zeros-shown");
-        eq(HomePollPolicy.dlShown(Double.NaN, 1.5, Double.NaN),
-                true, "dl-one-finite-shown");
+        eq(HomePollPolicy.statsShown(false, false, false),
+                false, "stats-all-nan-not-shown");
+        eq(HomePollPolicy.statsShown(true, true, true), true, "stats-shown");
+        eq(HomePollPolicy.statsShown(false, true, true),
+                true, "stats-one-finite-shown");
         // Fast: home + foreground + tunnel active + not shown,
         // inside the 15s episode window.
         eq(HomePollPolicy.intervalMs(true, true, true, false, t0, t0),
@@ -68,6 +68,37 @@ public final class HomePollPolicyTest {
         eq(HomePollPolicy.speedDtOk(250), true, "speed-dt-250-ok");
         eq(HomePollPolicy.speedDtOk(700), true, "speed-dt-700-ok");
         eq(HomePollPolicy.speedDtOk(15001), false, "speed-dt-stale-no");
+        // Heartbeat modes: 0 省电 steady10/traffic5,
+        // 1 均衡 steady5/traffic1, 2 快速 steady2/traffic1.
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, false, 0),
+                10000, "save-steady-10s");
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, true, 0),
+                5000, "save-traffic-5s-not-1s");
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, false, 1),
+                5000, "balanced-steady-5s");
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, true, 1),
+                1000, "balanced-traffic-1s");
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, false, 2),
+                2000, "fast-mode-steady-2s");
+        eq(HomePollPolicy.intervalMs(true, true, true, true, t0, t0, true, 2),
+                1000, "fast-mode-traffic-1s");
+        // Fast first-stats bounded in 省电 too; cap -> 省电 steady.
+        eq(HomePollPolicy.intervalMs(true, true, true, false, t0, t0, true, 0),
+                700, "save-fast-first-stats");
+        eq(HomePollPolicy.intervalMs(true, true, true, false, t0, t0 + 15000, true, 0),
+                5000, "save-cap-traffic-5s");
+        eq(HomePollPolicy.intervalMs(true, true, true, false, t0, t0 + 15000, false, 0),
+                10000, "save-cap-steady-10s");
+        // Background/non-home never fast, steady by mode
+        // (caller schedules no tick there: zero poll).
+        eq(HomePollPolicy.intervalMs(false, true, true, false, t0, t0, true, 0),
+                10000, "save-non-home-no-fast");
+        eq(HomePollPolicy.intervalMs(true, false, true, false, t0, t0, true, 0),
+                10000, "save-background-no-fast");
+        // Invalid mode clamps to 省电/快速 ends.
+        eq(HomePollPolicy.steadyMs(-1), 10000, "mode-clamp-low");
+        eq(HomePollPolicy.steadyMs(9), 2000, "mode-clamp-high");
+        eq(HomePollPolicy.cacheFreshMs(0), 15000, "save-cache-fresh");
         System.out.println("ALL PASS");
     }
 }

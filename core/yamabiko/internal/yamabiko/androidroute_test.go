@@ -127,7 +127,6 @@ func testRouter(mode androidMode, blockIPv6 bool) (*androidRouter, *recordingInj
 	r := newAndroidRouter(mode, ipv6, ranges, manual, suffixSet{"example.cn": true},
 		func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
 	r.direct = direct
-	r.rejectQUIC = true // streams.http3=false, the app switch on
 	return r, direct, &back
 }
 
@@ -149,7 +148,7 @@ func TestAndroidSplitByAddress(t *testing.T) {
 	}
 	for i, c := range cases {
 		before := len(direct.pkts)
-		got := r.RouteOutbound(udpPacket(tunSrc, c.dst, uint16(40000+i), 8443, []byte("x"))) // not 443: tunnel-bound QUIC is refused, its own test below
+		got := r.RouteOutbound(udpPacket(tunSrc, c.dst, uint16(40000+i), 8443, []byte("x"))) // placement by address (QUIC placement has its own test below)
 		if got != c.tunnel {
 			t.Errorf("%s: tunnel=%v, want %v", c.dst, got, c.tunnel)
 		}
@@ -546,25 +545,19 @@ func TestAndroidDNSSteering(t *testing.T) {
 	}
 }
 
-// Tunnel-bound QUIC is refused with an ICMP port-unreachable so the
-// application falls back to TCP; direct QUIC is untouched.
-func TestAndroidQUICRefusal(t *testing.T) {
+// Tunnel-bound QUIC is not ICMP-refused here: it passes to the
+// stream router for the official VN (streams.http3=false);
+// direct QUIC is untouched. No switch, no graft.
+func TestAndroidQUICPassedForOfficialVN(t *testing.T) {
 	r, direct, back := testRouter(androidSplit, true)
 	quic := func(dst string, sport uint16) []byte {
 		return udpPacket(tunSrc, dst, sport, 443, []byte("x"))
 	}
-	if r.RouteOutbound(quic("198.51.100.9", 40001)) {
-		t.Fatal("split: foreign QUIC was tunnelled")
+	if !r.RouteOutbound(quic("198.51.100.9", 40001)) {
+		t.Fatal("split: foreign QUIC was not passed to the tunnel for VN")
 	}
-	if len(*back) != 1 {
-		t.Fatalf("split: %d refusals, want 1", len(*back))
-	}
-	ref := (*back)[0]
-	if ref[9] != 1 || ref[20] != 3 || ref[21] != 3 || srcOf(ref) != "198.51.100.9" || dstOf(ref) != tunSrc {
-		t.Fatalf("split: the refusal is not an ICMP port-unreachable from the destination: %v", ref[:28])
-	}
-	if len(direct.pkts) != 0 {
-		t.Fatal("split: foreign QUIC went direct")
+	if len(*back) != 0 || len(direct.pkts) != 0 {
+		t.Fatalf("split: %d ICMP refusals, %d direct; want 0, 0", len(*back), len(direct.pkts))
 	}
 	// Domestic and private QUIC goes direct, unrefused.
 	for _, dst := range []string{"203.0.113.9", "192.168.1.1"} {
@@ -572,50 +565,36 @@ func TestAndroidQUICRefusal(t *testing.T) {
 			t.Errorf("split: QUIC to %s was tunnelled", dst)
 		}
 	}
-	if len(direct.pkts) != 2 || len(*back) != 1 {
-		t.Errorf("split: %d direct, %d refusals; want 2 and 1", len(direct.pkts), len(*back))
+	if len(direct.pkts) != 2 || len(*back) != 0 {
+		t.Errorf("split: %d direct, %d refusals; want 2 and 0", len(direct.pkts), len(*back))
 	}
-	// TCP 443 is not QUIC: tunnelled as before.
+	// TCP 443 tunnels as before.
 	if !r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.9", 40003, 443, tcpSYN)) {
 		t.Error("split: TCP 443 was not tunnelled")
 	}
-
-	// Global: everything tunnel-bound is refused, domestic included; a
-	// private destination is not refused (it is placed as global places
-	// it: the tunnel).
+	// Global: everything tunnel-bound passes for VN, domestic and
+	// private included; no ICMP anywhere.
 	gr, _, gback := testRouter(androidGlobal, true)
-	for _, dst := range []string{"198.51.100.9", "203.0.113.9"} {
-		if gr.RouteOutbound(quic(dst, 40004)) {
-			t.Errorf("global: QUIC to %s was tunnelled", dst)
+	for _, dst := range []string{"198.51.100.9", "203.0.113.9", "192.168.1.1"} {
+		if !gr.RouteOutbound(quic(dst, 40004)) {
+			t.Errorf("global: QUIC to %s was not passed for VN", dst)
 		}
 	}
-	if len(*gback) != 2 {
-		t.Errorf("global: %d refusals, want 2", len(*gback))
+	if len(*gback) != 0 {
+		t.Errorf("global: %d ICMP refusals, want 0", len(*gback))
 	}
-	if !gr.RouteOutbound(quic("192.168.1.1", 40005)) {
-		t.Error("global: private QUIC was refused")
-	}
-
 	// Direct mode: QUIC goes direct like everything else.
 	dr, ddirect, dback := testRouter(androidDirect, true)
 	if dr.RouteOutbound(quic("198.51.100.9", 40006)) || len(ddirect.pkts) != 1 || len(*dback) != 0 {
 		t.Error("direct: QUIC was not simply direct")
 	}
-
-	// Switch off (streams.http3=true, the default): QUIC tunnels, no ICMP refusal.
-	off, _, oback := testRouter(androidSplit, true)
-	off.rejectQUIC = false
-	if !off.RouteOutbound(quic("198.51.100.9", 40007)) || len(*oback) != 0 {
-		t.Error("off: QUIC was not tunnelled")
-	}
 }
 
-// The refusal is narrow: only a tunnel-bound UDP packet whose
-// destination port is 443. Everything else keeps its old placement —
-// other UDP ports, TCP 443, a source port of 443, non-UDP protocols,
-// fragments and truncated headers the port cannot be read from, and
-// placements that never reach the tunnel (manual direct, private).
-func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
+// No ICMP QUIC refusal at all now (official VN only): every
+// placement keeps its old verdict — other UDP ports, TCP 443, a
+// source port of 443, non-UDP protocols, fragments and truncated
+// headers, manual direct/proxy, and IPv6 under route.ipv6=tunnel.
+func TestAndroidQUICNoICMPRefusal(t *testing.T) {
 	r, direct, back := testRouter(androidSplit, true)
 	foreign := "198.51.100.9"
 	tunnelled := map[string][]byte{
@@ -648,14 +627,14 @@ func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
 			t.Errorf("%s: was not tunnelled", name)
 		}
 	}
-	if len(*back) != 0 || len(direct.pkts) != 0 || r.nQUICRefused.Load() != 0 {
-		t.Errorf("false positives: %d refusals, %d direct, counter %d; want 0,0,0",
-			len(*back), len(direct.pkts), r.nQUICRefused.Load())
+	if len(*back) != 0 || len(direct.pkts) != 0 {
+		t.Errorf("false positives: %d refusals, %d direct; want 0,0",
+			len(*back), len(direct.pkts))
 	}
 
-	// Manual direct beats the refusal: foreign QUIC placed direct by
-	// rule goes direct, unrefused. Manual proxy in direct mode is
-	// tunnel-bound, so its QUIC is refused like any tunnel QUIC.
+	// Manual direct: foreign QUIC placed direct by rule goes
+	// direct. Manual proxy in direct mode is tunnel-bound, so its
+	// QUIC passes to the tunnel for VN like any tunnel QUIC.
 	manual, err := parseManualRules([]string{
 		"cidr,198.51.100.0/24,direct",
 		"cidr,192.0.2.0/24,proxy",
@@ -668,7 +647,7 @@ func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
 		var b [][]byte
 		mr := newAndroidRouter(mode, routeIPv6Tunnel, newIPRanges(nil), manual, nil,
 			func(pkt []byte) error { b = append(b, append([]byte(nil), pkt...)); return nil })
-		mr.direct, mr.rejectQUIC = d, true
+		mr.direct = d
 		mr.own6 = netip.MustParsePrefix("fd09::/64")
 		return mr, d, &b
 	}
@@ -678,36 +657,13 @@ func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
 		t.Error("manual direct: QUIC was not simply direct")
 	}
 	mr, _, mback = mkManual(androidDirect)
-	if mr.RouteOutbound(udpPacket(tunSrc, "192.0.2.9", 41008, 443, []byte("x"))) || len(*mback) != 1 {
-		t.Error("manual proxy in direct mode: tunnel QUIC was not refused")
-	}
-
-	// Rate limit exhausted: the packet is still dropped, never
-	// tunnelled; only the ICMP replies stop.
-	rr, _, rback := testRouter(androidGlobal, true)
-	for i := 0; i < refusalBurst+5; i++ {
-		if rr.RouteOutbound(udpPacket(tunSrc, foreign, uint16(42000+i), 443, []byte("x"))) {
-			t.Fatalf("rate limit: packet %d was tunnelled", i)
-		}
-	}
-	// Only refusals actually sent count as refused; the 5 the
-	// bucket denied are silent drops, counted apart.
-	if len(*rback) != refusalBurst || rr.nQUICRefused.Load() != refusalBurst ||
-		rr.nRefuseBucketDropped.Load() != 5 {
-		t.Errorf("rate limit: %d ICMP, refused %d, bucket-dropped %d; want %d, %d, 5",
-			len(*rback), rr.nQUICRefused.Load(), rr.nRefuseBucketDropped.Load(),
-			refusalBurst, refusalBurst)
-	}
-	// No writeBack (adapter gone): still refused, no panic, no tunnel.
-	nr, _, _ := testRouter(androidGlobal, true)
-	nr.writeBack = nil
-	if nr.RouteOutbound(udpPacket(tunSrc, foreign, 41009, 443, []byte("x"))) {
-		t.Error("nil writeBack: QUIC was tunnelled")
+	if !mr.RouteOutbound(udpPacket(tunSrc, "192.0.2.9", 41008, 443, []byte("x"))) || len(*mback) != 0 {
+		t.Error("manual proxy in direct mode: tunnel QUIC was not passed for VN")
 	}
 
 	// IPv6 under route.ipv6=tunnel: private and the adapter's own
-	// network tunnel/direct unrefused, other ports and TCP tunnel,
-	// switch off tunnels QUIC; only global UDP/443 is refused.
+	// network tunnel/direct, other ports, TCP and global QUIC all
+	// tunnel unrefused (VN downstream).
 	udp6 := func(dst string, dport uint16) []byte {
 		u := make([]byte, 8)
 		binary.BigEndian.PutUint16(u[0:], 41010)
@@ -730,16 +686,11 @@ func TestAndroidQUICRefusalNoFalsePositives(t *testing.T) {
 	if !vr.RouteOutbound(tunnelled["v6 ext-header"]) {
 		t.Error("v6 extension-header UDP: was refused, want tunnelled (port unreadable)")
 	}
-	if len(*vback) != 0 || vr.nQUICRefused.Load() != 0 {
-		t.Errorf("v6 false positives: %d refusals, counter %d; want 0,0", len(*vback), vr.nQUICRefused.Load())
+	if !vr.RouteOutbound(udp6("2606:4700:4700::1111", 443)) {
+		t.Error("v6 global QUIC: was not passed to the tunnel for VN")
 	}
-	if vr.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*vback) != 1 ||
-		(*vback)[0][6] != 58 || (*vback)[0][40] != 1 || (*vback)[0][41] != 4 {
-		t.Error("v6 global QUIC: was not refused with ICMPv6 port-unreachable (type 1 code 4)")
-	}
-	vr.rejectQUIC = false
-	if !vr.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*vback) != 1 {
-		t.Error("v6 switch off: QUIC was not tunnelled")
+	if len(*vback) != 0 {
+		t.Errorf("v6: %d ICMP refusals, want 0", len(*vback))
 	}
 }
 
@@ -1161,8 +1112,7 @@ func TestAndroidRefusalTokenBucket(t *testing.T) {
 
 // route.ipv6 = "tunnel": IPv6 is tunnelled in split and global mode
 // (the domestic list is IPv4, so no IPv6 range stays direct but the
-// private ones and manual rules), QUIC bound for the tunnel is refused
-// and orphans reset, as for IPv4. Direct mode still leaves it direct,
+// private ones and manual rules) and orphans reset, as for IPv4. Direct mode still leaves it direct,
 // and a manual proxy rule tunnels it even there.
 func TestAndroidIPv6Tunnel(t *testing.T) {
 	udp6 := func(dst string, dport uint16) []byte {
@@ -1177,7 +1127,6 @@ func TestAndroidIPv6Tunnel(t *testing.T) {
 		r := newAndroidRouter(mode, routeIPv6Tunnel, newIPRanges(nil), manual, nil,
 			func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
 		r.direct = direct
-		r.rejectQUIC = true
 		r.own4 = netip.MustParsePrefix("10.9.0.0/24")
 		r.own6 = netip.MustParsePrefix("fd09::/64")
 		return r, direct, &back
@@ -1199,13 +1148,13 @@ func TestAndroidIPv6Tunnel(t *testing.T) {
 		if r.RouteOutbound(udp6("fd00::1", 8443)) || len(direct.pkts) != 1 {
 			t.Errorf("%s/tunnel: private IPv6 did not go direct", mode)
 		}
-		// QUIC bound for the tunnel is refused with ICMPv6.
-		if r.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*back) != 1 || (*back)[0][6] != 58 {
-			t.Errorf("%s/tunnel: IPv6 QUIC was not refused", mode)
+		// QUIC bound for the tunnel passes for official VN, no ICMP.
+		if !r.RouteOutbound(udp6("2606:4700:4700::1111", 443)) || len(*back) != 0 {
+			t.Errorf("%s/tunnel: IPv6 QUIC was not passed for VN", mode)
 		}
 		// An orphan (no SYN, never seen) is reset, not tunnelled.
 		if r.RouteOutbound(tcp6Packet("fd09::3", "2606:4700:4700::1111", 40001, 443, tcpACK)) ||
-			len(*back) != 2 || (*back)[1][53]&tcpRST == 0 {
+			len(*back) != 1 || (*back)[0][53]&tcpRST == 0 {
 			t.Errorf("%s/tunnel: IPv6 orphan was not reset", mode)
 		}
 		// AAAA is not answered NODATA: the question is steered (here
@@ -1301,30 +1250,39 @@ func TestAndroidConfigIPv6TunnelValidates(t *testing.T) {
 	}
 }
 
-// 3855: refusal is per-flow, not per-packet. The same QUIC
-// flow's repeats inside the TTL spend no bucket token and get
-// no second ICMP; a new flow still refuses at once. After the
-// TTL the flow refuses again.
+// 3855: refusal is per-flow, not per-packet. The same manual-
+// blocked flow's repeats inside the TTL spend no bucket token
+// and get no second ICMP; a new flow still refuses at once.
+// After the TTL the flow refuses again. (Manual block is a kept
+// refusal; QUIC itself is VN-only now.)
 func TestAndroidRefusalPerFlow(t *testing.T) {
-	r, _, back := testRouter(androidSplit, true)
+	manual, err := parseManualRules([]string{"cidr,198.51.100.0/24,block"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backPkts [][]byte
+	r := newAndroidRouter(androidSplit, routeIPv6Block, newIPRanges(nil), manual, nil,
+		func(pkt []byte) error { backPkts = append(backPkts, append([]byte(nil), pkt...)); return nil })
+	r.direct = &recordingInjector{}
+	back := &backPkts
 	now := time.Now()
 	r.now = func() time.Time { return now }
-	quic := func(sport uint16) []byte {
-		return udpPacket(tunSrc, "198.51.100.9", sport, 443, []byte("x"))
+	blocked := func(sport uint16) []byte {
+		return udpPacket(tunSrc, "198.51.100.9", sport, 8443, []byte("x"))
 	}
 	for i := 0; i < 5; i++ {
-		if r.RouteOutbound(quic(40001)) {
-			t.Fatal("QUIC tunnelled")
+		if r.RouteOutbound(blocked(40001)) {
+			t.Fatal("manual-blocked packet tunnelled")
 		}
 	}
 	if len(*back) != 1 {
 		t.Fatalf("%d refusals for one flow, want 1", len(*back))
 	}
-	if r.RouteOutbound(quic(40002)) || len(*back) != 2 {
+	if r.RouteOutbound(blocked(40002)) || len(*back) != 2 {
 		t.Fatalf("new flow refusals=%d, want 2", len(*back))
 	}
 	now = now.Add(refusedFlowTTL + time.Second)
-	if r.RouteOutbound(quic(40001)) || len(*back) != 3 {
+	if r.RouteOutbound(blocked(40001)) || len(*back) != 3 {
 		t.Fatalf("after TTL refusals=%d, want 3", len(*back))
 	}
 	// Bucket-denied drops aggregate-log (held counter), and a
@@ -1448,4 +1406,34 @@ func TestAndroidSweepRunsInBackground(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatal("background sweep did not expire the idle flow")
+}
+
+// Official VN only: no Reject QUIC switch, no android.quic-hard
+// known key, router passes QUIC (v4 and v6) to the stream router
+// with no ICMP; VN refusals still count in the aggregate log.
+func TestQuicOfficialVNOnly(t *testing.T) {
+	if knownKeys["android.quic-hard"] {
+		t.Error("android.quic-hard is still a known key")
+	}
+	quic := udpPacket(tunSrc, "198.51.100.9", 40007, 443, []byte("x"))
+	r, _, back := testRouter(androidSplit, true)
+	if !r.RouteOutbound(quic) || len(*back) != 0 {
+		t.Error("v4: QUIC not passed to stream router for VN, or ICMP sent")
+	}
+	var back6 [][]byte
+	r6 := newAndroidRouter(androidSplit, routeIPv6Tunnel, newIPRanges(nil), nil, nil,
+		func(pkt []byte) error { back6 = append(back6, append([]byte(nil), pkt...)); return nil })
+	r6.direct = &recordingInjector{}
+	u := make([]byte, 8)
+	binary.BigEndian.PutUint16(u[0:], 40008)
+	binary.BigEndian.PutUint16(u[2:], 443)
+	if !r6.RouteOutbound(ipv6Packet(17, "fd09::3", "2606:4700:4700::1111", u)) || len(back6) != 0 {
+		t.Error("v6: QUIC not passed to stream router for VN, or ICMP sent")
+	}
+	// VN counter: first of a burst logs at once, the rest are held.
+	r.logRefusal("VN", netip.MustParseAddr("198.51.100.9"))
+	r.logRefusal("VN", netip.MustParseAddr("198.51.100.9"))
+	if r.refuseHeldVN != 1 {
+		t.Errorf("held VN=%d, want 1 (first of burst logs at once)", r.refuseHeldVN)
+	}
 }

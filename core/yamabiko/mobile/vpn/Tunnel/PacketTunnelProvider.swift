@@ -32,14 +32,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return
     }
     MobileSetMemoryLimit(memoryLimit())
-    // The keys the application derived: deriving one here would take 64 MiB,
-    // more than this process is allowed.
-    if let keys = conf[Shared.keysKey] as? String, !keys.isEmpty {
-      var error: NSError?
-      if !MobilePrimeKeys(keys, &error) {
-        log.error("the keys from the application were not taken: \(error?.localizedDescription ?? "?", privacy: .public)")
-      }
-    }
+    take(keys: conf[Shared.keysKey] as? String ?? "")
     adapter.flow = packetFlow
     adapter.change = { [weak self] json in self?.change(json) }
     let state = stateDirectory()
@@ -89,23 +82,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
   }
 
-  /// The application's questions: about the tunnel, through the core's
-  /// control plane in this process (no port is opened), and for the log.
+  /// The application's questions, through the core's control plane in this process (no
+  /// port is opened). One that waits for news has a thread to itself while it does.
   override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-    guard let request = try? JSONDecoder().decode(TunnelRequest.self, from: messageData) else {
+    guard let request = TunnelRequest(messageData) else {
       completionHandler?(nil)
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
-      switch request.op {
-      case "control":
-        completionHandler?(
-          MobileTunnelControl(request.method, request.target, request.body).data(using: .utf8))
-      case "logs":
-        completionHandler?(MobileLogs().data(using: .utf8))
-      default:
-        completionHandler?(nil)
-      }
+      self.take(keys: request.keys)
+      let answer = MobileTunnelControl(request.method, request.target, request.body)
+      completionHandler?(
+        TunnelAnswer(status: answer?.status ?? 500, body: answer?.body ?? Data()).data)
+    }
+  }
+
+  /// Takes the keys that the application derived: deriving one here would take 64 MiB, more
+  /// than this process is allowed.
+  private func take(keys: String) {
+    var error: NSError?
+    if !keys.isEmpty, !MobilePrimeKeys(keys, &error) {
+      log.error("the keys from the application were not taken: \(error?.localizedDescription ?? "?", privacy: .public)")
     }
   }
 

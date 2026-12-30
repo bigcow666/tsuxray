@@ -197,12 +197,17 @@ const CapProbed Caps = 1 << 21
 // flows ask for, not the first one's alone.
 const CapElsewhere Caps = 1 << 22
 
+// CapNamed: a stream may be opened to "dns:RESOLVER/NAME:PORT", for a program that has asked a
+// resolver for a name and does not know the answer yet: the end that connects asks the same of
+// the same, and goes by that (relay.namedPrefix). Of a server's with CapStream, and of a node's.
+const CapNamed Caps = 1 << 23
+
 // Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
 // streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
 // with those, one by one.
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed
 
 // Optional handshake fields.
 const (

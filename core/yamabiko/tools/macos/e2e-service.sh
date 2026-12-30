@@ -116,7 +116,9 @@ stopped || fail "it started with the service, which it was told not to"
 until_ "split tunnel, asked for" 30 up; until_ "answer" 5 says '"auto": *false'
 say "told not to, it waits to be asked"
 
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$data/left.sock"
 "$B/yamabiko" -install || fail "-install over itself ended with $?"
+[ ! -e "$data/left.sock" ] || fail "a socket that a run left is there still"
 until_ "split tunnel after an update" 30 up; carries
 says '"active": *"second"' || fail "an update lost its configuration"
 says '"auto": *false' || fail "an update has it start with the system"

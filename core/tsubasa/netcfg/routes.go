@@ -51,6 +51,7 @@ type routeTable struct {
 	write     func([]routeChange) error // in order, going on past one that fails
 	add       func(routeSpec) (existed bool, err error)
 	del       func(routeSpec) error                                                                       // one that is gone is no error
+	leave     func(by any, want []routeSpec)                                                              // around.leave, nil: none is there
 	reach     func(servers []string) []string                                                             // those that a route can lead to, nil: all
 	inside    func(netip.Addr) bool                                                                       // whether what is sent there goes into the tunnel, or nowhere
 	several   bool                                                                                        // a network may have a route by each interface
@@ -108,7 +109,7 @@ func (r *Routes) look() {
 			continue // there is none just now: the system says when there is
 		}
 		out := routeSpec{iface: iface, gateway: gw}
-		if sign := r.sign(v6); out == was && (!sign.IsValid() || !r.t.inside(sign)) {
+		if sign := r.sign(v6); out == was && (!sign.IsValid() || !r.t.inside(sign)) && !r.unanswered(v6) {
 			continue
 		}
 		if r.out[v6] = out; v6 == 0 {
@@ -141,6 +142,11 @@ func (r *Routes) sign(v6 int) netip.Addr {
 		}
 	}
 	return netip.Addr{}
+}
+
+// unanswered is whether AnswerBack's way out has gone.
+func (r *Routes) unanswered(v6 int) bool {
+	return slices.ContainsFunc(r.sets[v6], func(s routesOut) bool { a, ok := s.(interface{ gone() bool }); return ok && a.gone() })
 }
 
 // Out is the way out of this machine for IPv4, empty for none: the interface, on Windows its index,

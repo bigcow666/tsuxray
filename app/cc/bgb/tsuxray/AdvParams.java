@@ -50,6 +50,6 @@ final class AdvParams {
         {"socks.no-key", "socks.no-key 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
         {"gateway.enabled", "gateway.enabled true/false (空=关) [安卓不生效-桌面参数]", "b"},
         {"gateway.lan", "gateway.lan 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
-        {"streams.http3", "streams.http3 true/false (拒绝QUIC开关映射: false=ICMP拒绝逼TCP; true=QUIC走隧道, 默认false拒绝QUIC, 开关关才true放行)", "b"},
+        {"streams.http3", "streams.http3 true/false (官方VN拒绝: 默认false=VN逼TCP回退; true=放行QUIC走隧道, 仅粘贴可达)", "b"},
     };
 }

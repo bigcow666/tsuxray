@@ -1156,6 +1156,10 @@ func (l *liveClient) openerOf(pkt []byte) relay.Transport {
 	if routing := l.routing.Load(); routing != nil {
 		lane = routing.ofPacket(pkt)
 	}
+	return l.openerBy(lane)
+}
+
+func (l *liveClient) openerBy(lane string) relay.Transport {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if r := l.at[lane]; r != nil {

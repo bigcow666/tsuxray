@@ -32,6 +32,9 @@ entitle() { # entitle FILE BUNDLE
     ldid -e "$bin" | grep -qF "$has" || { echo "$bin does not carry $has" >&2; exit 1; }
   done
 }
+for f in "$app"/Frameworks/*.framework; do # the panel, and what draws it
+  ldid -S "$f/$(basename "$f" .framework)"
+done
 entitle "$here/App/App.entitlements" "$app"
 entitle "$here/Tunnel/Tunnel.entitlements" "$app/PlugIns/YamabikoTunnel.appex"
 

@@ -15,9 +15,10 @@ import 'theme.dart';
 /// A journey as a line: a stop for each machine on it, and between two as much
 /// of the line as it takes, against [longest], the longest there is beside it.
 class JourneyLine extends StatelessWidget {
-  static const double height = 40, _least = 62;
+  static const double _least = 62;
+  static double height(BuildContext context) => 24 + context.letters(16);
 
-  final String from;
+  final String from; // left out where it is empty
   final List<(String, double)> legs;
   final double longest;
   const JourneyLine(this.from, this.legs, {super.key, this.longest = 0});
@@ -26,35 +27,43 @@ class JourneyLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+        final least = min(_least, (box.maxWidth - 16) / legs.length);
         // Room at the end for the last one's name.
-        final room = max(0.0, box.maxWidth - 60 - legs.length * _least);
+        final room = max(0.0, box.maxWidth - 60 - legs.length * least);
         final most = max(longest, legs.fold(0.0, (n, l) => n + l.$2));
         final at = [8.0];
         for (final (_, far) in legs) {
-          at.add(at.last + _least + (most > 0 ? room * far / most : 0));
+          at.add(at.last + least + (most > 0 ? room * far / most : 0));
         }
         final line = context.lineColor;
+        // A name has what is nearer to its stop than to another that has one.
+        double end(int i) => i < 0 || i == 0 && from.isEmpty
+            ? 0
+            : i == legs.length
+                ? box.maxWidth
+                : (at[i] + at[i + 1]) / 2;
         Widget name(String text, int i) => Positioned(
-            left: i == 0 ? 0 : at[i] - 40,
-            width: i == 0 ? _least : 80,
+            left: end(i - 1),
+            width: end(i) - end(i - 1),
             top: 24,
-            child: Text(text,
-                textAlign: i == 0 ? TextAlign.left : TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: 12,
-                    height: 1.2,
-                    fontWeight:
-                        i == legs.length ? FontWeight.w800 : FontWeight.w500,
-                    color: context.ink)));
+            bottom: 0,
+            child: CustomSingleChildLayout(
+                delegate: _Under(at[i] - end(i - 1)),
+                child: Text(text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 12,
+                        height: 1.2,
+                        fontWeight: i == legs.length ? heavy : FontWeight.w500,
+                        color: context.ink))));
         return SizedBox(
-          height: height,
+          height: height(context),
           child: Stack(clipBehavior: Clip.none, children: [
             Positioned.fill(
                 child: CustomPaint(
                     painter: _StopsPainter(at, line, context.board))),
-            name(from, 0),
+            if (from.isNotEmpty) name(from, 0),
             for (final (i, (to, far)) in legs.indexed) ...[
               Positioned(
                   left: at[i] + 8,
@@ -72,6 +81,22 @@ class JourneyLine extends StatelessWidget {
           ]),
         );
       });
+}
+
+/// A name in the middle under its stop, as far as its room lets it.
+class _Under extends SingleChildLayoutDelegate {
+  final double stop;
+  _Under(this.stop);
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints room) => room.loosen();
+
+  @override
+  Offset getPositionForChild(Size room, Size name) => Offset(
+      (stop - name.width / 2).clamp(0, max(0, room.width - name.width)), 0);
+
+  @override
+  bool shouldRelayout(_Under old) => old.stop != stop;
 }
 
 class _StopsPainter extends CustomPainter {
@@ -317,6 +342,22 @@ class _JourneyDialogState extends State<JourneyDialog> {
   Widget _way(
       String exit, Journey w, int i, String from, double longest, bool least) {
     final now = exit == widget.now;
+    final plates = Wrap(
+        alignment: WrapAlignment.end,
+        spacing: 4,
+        runSpacing: 4,
+        children: [
+          if (now)
+            Plate(tr('In use'),
+                color: context.lineColor,
+                on: Theme.of(context).colorScheme.onPrimary),
+          if (least) Plate(tr('Fastest'), color: context.lineColor),
+          if (w.by.isEmpty && widget.exits.machine(exit) != null)
+            Plate(Exits.how(exit), color: context.inkSoft),
+          if (w.loss >= 0.005)
+            Plate(tr('{pct} % lost', {'pct': (w.loss * 100).round()}),
+                color: context.late),
+        ]);
     return Material(
       color: i.isEven
           ? context.lineColor.withValues(alpha: context.isNight ? 0.13 : 0.07)
@@ -328,13 +369,12 @@ class _JourneyDialogState extends State<JourneyDialog> {
           padding: const EdgeInsets.fromLTRB(14, 9, 12, 9),
           child: Row(children: [
             SizedBox(
-              width: 74,
+              width: context.letters(74),
               child: Text.rich(
                   TextSpan(children: [
                     TextSpan(
                         text: w.ms > 0 ? JourneyLine.ms(w.ms) : '–',
-                        style: const TextStyle(
-                            fontSize: 24, fontWeight: FontWeight.w800)),
+                        style: TextStyle(fontSize: 24, fontWeight: heavy)),
                     const TextSpan(text: ' ms', style: TextStyle(fontSize: 11)),
                   ]),
                   style: TextStyle(
@@ -346,26 +386,18 @@ class _JourneyDialogState extends State<JourneyDialog> {
                 child: _to.isEmpty
                     ? Text(tr('over its own connection'),
                         style: TextStyle(fontSize: 13, color: context.inkSoft))
-                    : JourneyLine(from, w.legs, longest: longest)),
-            SizedBox(
-              width: 104,
-              child: Wrap(
-                  alignment: WrapAlignment.end,
-                  spacing: 4,
-                  runSpacing: 4,
-                  children: [
-                    if (now)
-                      Plate(tr('In use'),
-                          color: context.lineColor,
-                          on: Theme.of(context).colorScheme.onPrimary),
-                    if (least) Plate(tr('Fastest'), color: context.lineColor),
-                    if (w.by.isEmpty && widget.exits.machine(exit) != null)
-                      Plate(Exits.how(exit), color: context.inkSoft),
-                    if (w.loss >= 0.005)
-                      Plate(tr('{pct} % lost', {'pct': (w.loss * 100).round()}),
-                          color: context.late),
-                  ]),
-            ),
+                    // In a narrow window the plates are under the line, and where
+                    // it begins is said by the title.
+                    : context.narrow
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                                JourneyLine('', w.legs, longest: longest),
+                                plates
+                              ])
+                        : JourneyLine(from, w.legs, longest: longest)),
+            if (!context.narrow || _to.isEmpty)
+              SizedBox(width: context.letters(104), child: plates),
           ]),
         ),
       ),

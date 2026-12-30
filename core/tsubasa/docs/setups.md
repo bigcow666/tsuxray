@@ -9,7 +9,7 @@ last column is where the speed on a bad path comes from
 |---|---|---|---|
 | a computer's traffic through your server | **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** | `tsubasa-tun` with `-streams` | **streams** |
 | some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` with `-streams` on each | **streams** |
-| the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
+| every device at home, the TV and the console too | yamabiko on the router ([OpenWrt](https://github.com/AFK-in-RL/yamabiko/blob/main/deploy/yamabiko-openwrt.md)), or on another Linux machine with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
 | all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
 | your own machines, each reaching the others | yamabiko with `[mesh]` | the same, or `tsubasa-tun` with `-mesh` | **streams** |
 | clients of one server reaching each other | yamabiko, with `let-in = true` to be reached, or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
@@ -105,6 +105,12 @@ server. Several processes to the same server measure nothing of each other.
 
 For several servers, put them all into one yamabiko: `nodes`, with a lane for
 whatever should go by a particular one.
+
+**A client with two lines of its own** goes out by the one that its default route names. A server
+that is to be reached by the other has a route there for its address, made before yamabiko starts:
+`ip route add 203.0.113.9 via 192.0.2.1 dev wan2`. yamabiko leaves it as it is, and one for a
+network in `route.direct` too. 313.33 takes them out; with that one a table of its own does it:
+`ip route add default via 192.0.2.1 dev wan2 table 100` and `ip rule add to 203.0.113.9 lookup 100`.
 
 ## Machines that reach each other
 

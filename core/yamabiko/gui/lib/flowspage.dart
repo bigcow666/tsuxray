@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'namespage.dart';
+import 'phone.dart';
 import 'rail.dart';
 import 'theme.dart';
 import 'follow.dart';
@@ -343,34 +344,39 @@ class _FlowsViewState extends State<FlowsView> with Follow {
       down += d;
       up += u;
     }
+    // On a phone nobody says whose a connection is, and all are its own.
+    final flat = programs.isEmpty
+        ? onPhone && widget.whose == null
+        : programs.every((g) => g.flows.first.whose.isEmpty);
     // Looked for, or what is wrong: every site of it is what was asked.
-    final spread = want.isNotEmpty || which == _Which.failed;
+    final spread = flat || want.isNotEmpty || which == _Which.failed;
     final rows = <Widget>[
       for (final g in programs) ...[
-        _Row(
-          key: ValueKey(g.key),
-          head: true,
-          group: g,
-          title: switch (g.flows.first.whose) {
-            '' => tr('unknown program'),
-            final w => w.replaceFirst(RegExp(r'\.exe$'), '')
-          },
-          hint: g.flows.first.exe,
-          under: spread || _open.contains(g.key) ? '' : _sites(g),
-          problem: spread || _open.contains(g.key) || g.failed.isEmpty
-              ? ''
-              : '${tr('Not reached')} ${g.failed.length}',
-          open: spread ? null : _open.contains(g.key),
-          onTap: spread
-              ? null
-              : () => setState(() => _open.contains(g.key)
-                  ? _open.remove(g.key)
-                  : _open.add(g.key)),
-          way: Wrap(spacing: 5, runSpacing: 3, children: [
-            for (final (way, color) in _ways(context, g))
-              Plate(way, color: color)
-          ]),
-        ),
+        if (!flat)
+          _Row(
+            key: ValueKey(g.key),
+            head: true,
+            group: g,
+            title: switch (g.flows.first.whose) {
+              '' => tr('unknown program'),
+              final w => w.replaceFirst(RegExp(r'\.exe$'), '')
+            },
+            hint: g.flows.first.exe,
+            under: spread || _open.contains(g.key) ? '' : _sites(g),
+            problem: spread || _open.contains(g.key) || g.failed.isEmpty
+                ? ''
+                : '${tr('Not reached')} ${g.failed.length}',
+            open: spread ? null : _open.contains(g.key),
+            onTap: spread
+                ? null
+                : () => setState(() => _open.contains(g.key)
+                    ? _open.remove(g.key)
+                    : _open.add(g.key)),
+            way: Wrap(spacing: 5, runSpacing: 3, children: [
+              for (final (way, color) in _ways(context, g))
+                Plate(way, color: color)
+            ]),
+          ),
         if (spread || _open.contains(g.key))
           for (final p in _inOrder(g.places.values)
               .take(spread || _whole.contains(g.key) ? 1 << 30 : _few))
@@ -403,44 +409,26 @@ class _FlowsViewState extends State<FlowsView> with Follow {
     return Keys(
       find: _findFocus,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(28, 0, 28, 20),
+        padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 20),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          BarHeading(tr('Connections'),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text(
-                    _error != null
-                        ? tr('no contact')
-                        : '↓ ${rateParts(down).join(' ')}   ↑ ${rateParts(up).join(' ')}',
-                    key: const ValueKey('flow-rate'),
-                    style: TextStyle(
-                        fontSize: 12,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: _error != null
-                            ? context.stopped
-                            : context.inkSoft)),
-                const SizedBox(width: 14),
-                SizedBox(
-                  width: 220,
-                  height: 34,
-                  child: TextField(
-                    key: const ValueKey('conn-find'),
-                    controller: _find,
-                    focusNode: _findFocus,
-                    onChanged: (_) => setState(() {}),
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                        isDense: true,
-                        prefixIcon: const Icon(Icons.search, size: 16),
-                        prefixIconConstraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 0),
-                        hintText: widget.whose == null
-                            ? tr('Program or address')
-                            : tr('Find'),
-                        contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 8)),
-                  ),
-                ),
-              ])),
+          FindHeading(tr('Connections'),
+              said: Text(
+                  _error != null
+                      ? tr('no contact')
+                      : '↓ ${rateParts(down).join(' ')}   ↑ ${rateParts(up).join(' ')}',
+                  key: const ValueKey('flow-rate'),
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color:
+                          _error != null ? context.stopped : context.inkSoft)),
+              field: const ValueKey('conn-find'),
+              find: _find,
+              focus: _findFocus,
+              hint: widget.whose == null && !flat
+                  ? tr('Program or address')
+                  : tr('Find'),
+              changed: () => setState(() {})),
           if (widget.whose == null) ...[
             Wrap(spacing: 8, children: [
               for (final w in _Which.values)
@@ -472,7 +460,7 @@ class _FlowsViewState extends State<FlowsView> with Follow {
                     color: context.board,
                     border: Border.all(color: context.rule)),
                 child: Column(children: [
-                  _Heads(widget.whose ?? tr('Program')),
+                  _Heads(widget.whose ?? (flat ? tr('Site') : tr('Program'))),
                   Expanded(
                     child: rows.isEmpty
                         ? Center(
@@ -566,12 +554,13 @@ class _Row extends StatelessWidget {
       this.onTap});
 
   static const double ways = 176, rate = 104, amounts = 84;
+  static bool _slim(BoxConstraints box) => box.maxWidth < 460;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     Widget figure(String text, double width, [Color? color]) => SizedBox(
-        width: width,
+        width: context.letters(width),
         child: Text(text,
             textAlign: TextAlign.right,
             maxLines: 1,
@@ -590,8 +579,10 @@ class _Row extends StatelessWidget {
               fontWeight: FontWeight.w700,
               color: head ? scheme.onPrimary : context.ink)),
       child: LayoutBuilder(builder: (context, box) {
-        // The figures leave a narrow window from the right.
+        // The figures leave a narrow window from the right, and the way goes
+        // under the name.
         final full = box.maxWidth > 700, some = box.maxWidth > 520;
+        final slim = _slim(box);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 5),
           child: Row(children: [
@@ -629,12 +620,16 @@ class _Row extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 fontSize: 11, color: context.stopped)),
+                      if (slim)
+                        Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 3),
+                            child: SizedBox(width: ways, child: way)),
                     ]),
               ),
             ),
             const SizedBox(width: 10),
-            SizedBox(width: ways, child: way),
-            figure(speed(group.down), rate),
+            if (!slim) SizedBox(width: ways, child: way),
+            figure(speed(group.down), slim ? 88 : rate),
             if (some) figure(speed(group.up), rate),
             if (full)
               figure(group.amount > 0 ? amount(group.amount) : '', amounts,
@@ -685,7 +680,7 @@ class _Heads extends StatelessWidget {
         style: TextStyle(
             fontSize: 10, height: 1.2, color: color ?? context.inkSoft));
     Widget right(String text, double width) => SizedBox(
-        width: width,
+        width: context.letters(width),
         child: Align(alignment: Alignment.centerRight, child: head(text)));
     return Ruled(
       shaded: false,
@@ -696,7 +691,8 @@ class _Heads extends StatelessWidget {
           const SizedBox(width: 20),
           Expanded(child: head(whose)),
           const SizedBox(width: 10),
-          SizedBox(width: _Row.ways, child: head(tr('Goes by'))),
+          if (!_Row._slim(box))
+            SizedBox(width: _Row.ways, child: head(tr('Goes by'))),
           right(tr('Down'), _Row.rate),
           if (box.maxWidth > 520) right(tr('Up'), _Row.rate),
           if (box.maxWidth > 700) right(tr('In all'), _Row.amounts),

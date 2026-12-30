@@ -35,6 +35,7 @@ import (
 //	:                what there is of those, as JSON (things.Thing)
 //	192.168.1.5:445  something on a network behind it, which its owner has said there is
 //	example.org:443  something on the internet, of an exit; resolved here
+//	dns:…            the same, by what a resolver of the asker's says (namedPrefix)
 //	tsubasa:         its tsubasa: HTTP, to what answers its own control interface
 //	ip:              packets of no connection, whole (Mesh.sendWhole)
 //
@@ -96,7 +97,13 @@ func (x *Mesh) asked(from mesh.ID, c *rstream.Stream) {
 		}
 		return e.DialFrom(ctx, network, theirs, netip.AddrPortFrom(x.Adapter.Addr, uint16(n)))
 	}
-	if err != nil {
+	if named, ok := strings.CutPrefix(what, namedPrefix); ok {
+		dial = func(ctx context.Context, _ string) (net.Conn, error) {
+			return dialNamed(ctx, func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return x.beyond(ctx, from, addr, network, addr)
+			}, named)
+		}
+	} else if err != nil {
 		dial = func(context.Context, string) (net.Conn, error) { return nil, err }
 	}
 	if udp {

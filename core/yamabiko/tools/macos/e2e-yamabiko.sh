@@ -7,8 +7,9 @@
 # that the adapter comes up, that the tunnel's network is routed to it and
 # the rest is not, that a UDP packet goes through the adapter to the exit and
 # its echo comes back, that settings are in effect as they are saved, that every
-# route and the interface are gone on exit, and that the run after one that was
-# killed takes out the routes it left.
+# route and the interface are gone on exit, that the run after one that was
+# killed takes out the routes it left, and that a site opens at once by a name
+# that nobody has asked for.
 # Usage: tools/macos/e2e-yamabiko.sh DIR  (DIR holds macOS builds of yamabiko
 # and trialexit)
 set -eu
@@ -21,7 +22,7 @@ cleanup() {
 	pkill -f "$B/trialexit" 2>/dev/null || true
 }
 trap cleanup EXIT
-"$B/trialexit" -listen 127.0.0.1:39792 > "$T/exit.log" 2>&1 &
+"$B/trialexit" -listen 127.0.0.1:39792 -any > "$T/exit.log" 2>&1 &
 sleep 2
 cat > "$T/yamabiko.toml" <<TOML
 password = "$TSUBASA_PASSWORD"
@@ -85,8 +86,18 @@ up "second run"
 kill -9 "$pid"; wait "$pid" 2>/dev/null || true
 sleep 1
 kept || fail "a killed run left no routes: the test of what follows it checks nothing"
+sed -e 's/^dns = \[\]/dns = ["203.0.113.53"]/' -e 's/^enabled = false/auto = false/' -e 's/^\[route\]/&\
+rules = ["suffix,example.org,proxy"]/' "$T/was.toml" > "$T/yamabiko.toml"
 up "after a killed run"
 grep -q "routes left by a run that did not exit cleanly" "$T/cli.log" || fail "the run after a killed one did not say it removed what was left"
+address() { perl -MSocket -e 'print inet_ntoa(inet_aton($ARGV[0]) || "\0\0\0\0")' "$1"; }
+i=0; while at=$(address "first$i.example.org"); case "$at" in 198.19.*) false ;; esac; do # the system takes a moment to go by the resolver
+	i=$((i+1)); [ $i -lt 20 ] || fail "a name that is new has $at for its address"; sleep 0.5
+done
+n=$(curl -s -m 10 http://second.example.org/ | wc -c | tr -d ' '); [ "$n" = 262144 ] || fail "the page of a name that is new is $n bytes"
+sleep 2; dscacheutil -flushcache; killall -HUP mDNSResponder; sleep 1
+now=$(address "first$i.example.org"); [ "$now" = 203.0.113.50 ] || fail "three seconds on the name has $now for its address"
+echo "ok: a name that is new has $at at once, and $now three seconds on, and the page of another opens"
 kill -INT "$pid"; wait "$pid" 2>/dev/null || true
 kept && fail "routes are left after the run that followed a killed one"
 echo "ok: the run after a killed one took out the routes it left"

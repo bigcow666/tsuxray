@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_TSUBASA = "tsubasa (313.33)";
+    private static final String VER_TSUBASA = "tsubasa (313.43)";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -381,7 +381,7 @@ public class MainActivity extends Activity {
     // 3812 速度口径: 隧道节点用官版 bytes_up/down 差分。
     private long lastTunUp = -1, lastTunDown = -1, lastTunTime = 0;
     // 第一秒速度: 缓存最近真值, tick 不许用 null 抹空; 首个
-    // bytes 样本只做基线时靠 dl 未出数 700ms 快查算差分,
+    // bytes 样本只做基线时靠 stats 未出数 700ms 快查算差分,
     // 第一秒内出真实速度, 不等 5 秒 tick/control 门控。
     private volatile String cachedSpeed = "↑--\n↓--";
     private volatile long cachedSpeedAt = 0;
@@ -390,11 +390,11 @@ public class MainActivity extends Activity {
     // 隧道延迟只靠 control stats (tsubasa 恒集成 TUN 无 SOCKS
     // 监听, 不做 SOCKS 探针兜底)。
     private volatile boolean controlRttValid = false;
-    // control 轮询: 稳态 5 秒; 主页 dl 三数未出 (--/无 dl 字段)
+    // control 轮询: 稳态 5 秒; 主页 官方 stats 未出
     // 时 700ms 快查 (HomePollPolicy, 每段快查窗上限 15 秒防
     // 耗电), 出数回 5 秒, 中间显示缓存。
     private long lastControlPollAt = 0;
-    private volatile boolean homeDlShown = false;
+    private volatile boolean homeStatsShown = false;
     private volatile long fastEpisodeStartAt = 0;
     // control 在途去重: 第一秒补查/tick/连接补查叠加时只发
     // 一条, 其余只回填缓存并记 pending, 完成后再补一条。
@@ -406,13 +406,10 @@ public class MainActivity extends Activity {
     // 主页丢包缓存时刻: 最近一次有效窗口数时刻。空闲保留
     // 显示不 --, 切节点/停止 resetStatsDisplay 清零。
     private volatile long cachedLossAt = 0;
-    private volatile String cachedLoss = "0%";
-    private volatile String cachedRecovered = "0%";
-    private volatile String cachedResidual = "0%";
-    private volatile String cachedUplink = "0%";
-    private volatile long cachedUplinkAt = 0;
+    private volatile String cachedLoss = "--";
+    private volatile String cachedRecovered = "--";
     private volatile long homeTrafficAt = 0;
-    private volatile String cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
+    private volatile String cachedLossNote = "";
     private volatile String cachedRtt = "--";
     // 统计代次: 切节点/重启/停止时递增, 旧轮询线程结果作废,
     // 防旧会话统计覆盖新会话显示。
@@ -420,41 +417,24 @@ public class MainActivity extends Activity {
     private int lastStatsPort = -1;
     private long lastSwitchDoneAt = 0;
     private long lastSwitchGen = 0;
-    // 主页下行满 10 秒窗差分 (dl 一本账全流量,
-    // streams 为主时数据报账不动, 故不用 PeerSent 记分卡)。
-    private static final class LossStats {
-        double down = Double.NaN, recovered = Double.NaN;
-        double residual = Double.NaN, uplink = Double.NaN;
-        long windowSec = 10;
-    }
-    // 分路下行 (3844 li 要每项 path 下行): 用核心
-    // recv_loss, 每轨入站线缆丢包真值 (对方在该轨封
-    // 的包含 stream, 未到达占比, 15 秒衰减, 正式版
-    // 3340 同源嫁接)。不用 src 账: recovered 记修复
-    // 包到达轨, 修复集中一轨冲 90% 假数 (3836)。
-    // 3847: 未用轨不显陈旧衰减值, 无样本不假 0, 显 --。
+    // 3867 official-only: per-path loss (out) and
+    // loss_in (in) exactly as control provides them;
+    // absent until measured (official Track). No
+    // No graft counters: official fields only.
     private static double upLossOf(JSONObject pa) {
-        return pa.has("loss") ? pa.optDouble("loss", 0) : Double.NaN;
+        return pa.has("loss") && !pa.isNull("loss")
+                ? pa.optDouble("loss", Double.NaN) : Double.NaN;
     }
     private static double downLossOf(JSONObject pa) {
-        return pa.has("recv_loss") ? pa.optDouble("recv_loss", 0) : Double.NaN;
+        return pa.has("loss_in") && !pa.isNull("loss_in")
+                ? pa.optDouble("loss_in", Double.NaN) : Double.NaN;
     }
-    // 每轨上/下文字 (3847): 活跃轨有值钳 0..100 真数;
-    // 未用/已死轨显 -- 不挂陈旧值, 无样本显 -- 不假 0。
-    // 实现在 LossFormulas (纯类可单测): 只入站轨下行照显。
-    static String pathLossText(boolean active, boolean activeIn,
-            double up, double down) {
-        return LossFormulas.pathLossText(active, activeIn, up, down);
+    static String pathLossText(JSONObject pa) {
+        return LossFormulas.pathLossText(
+                pa.has("loss") && !pa.isNull("loss"), upLossOf(pa),
+                pa.has("loss_in") && !pa.isNull("loss_in"),
+                downLossOf(pa));
     }
-    private static final class LossSample {
-        long t, delivered, recovered, sentTotal;
-        double lossPct, uplink;
-        boolean hasLoss;
-        long peerSent, fated, lost;
-        long dlExpected, dlRecovered, dlMissing;
-    }
-    private final List<LossSample> lossSamples = new ArrayList<>();
-    private long lossWindowStartAt = 0;
     private String lastStatusDiagKey = "";
     private long lastStatusDiagAt = 0;
     private long lastStatusDiagAnyAt = 0;
@@ -576,8 +556,8 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.2 (" + Diagnostics.INTERNAL_BUILD
-                + " 本地包 · 核心 313.33)");
+        LogBus.add("[版本] TsuXray 0.2.0.6 (" + Diagnostics.INTERNAL_BUILD
+                + " · 核心 313.43)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -789,7 +769,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("核心 313.33，服务端需用户自行同步升级到 313.33（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
+        TextView coreNote = text("核心 313.43，服务端需用户自行同步升级到 313.43（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -885,13 +865,19 @@ public class MainActivity extends Activity {
         speedView.setMaxLines(2);
         speedView.setEllipsize(null);
         speedView.setTextSize(10 * uiScale); // 两行初始字号同 setSpeedText 首档, 首刷前也不裁 ↓
-        // 分开显示: 下行/已补回大格并排, 残余/上行
-        // 小字单列, 不合并线损。上行只留线路丢包一个。
+        // 3867 official Line figures: 入站丢包
+        // (loss_pct) and 已修复 (recovered / delivered).
         TextView[] lossLabelOut = new TextView[1];
-        lossView = statCell(stats, "下行丢包", "0%", lossLabelOut);
+        lossView = statCell(stats, "入站丢包", "--", lossLabelOut);
         lossLabel = lossLabelOut[0];
         TextView[] recoveredLabelOut = new TextView[1];
-        recoveredView = statCell(stats, "已补回", "0%", recoveredLabelOut);
+        recoveredView = statCell(stats, "已修复", "--", recoveredLabelOut);
+        // One line "recovered/delivered", same 14sp as the
+        // other stat cells; setRecoveredText shrinks only
+        // for long counts so it never wraps or crops.
+        recoveredView.setSingleLine(true);
+        recoveredView.setMaxLines(1);
+        recoveredView.setEllipsize(null);
         recoveredLabel = recoveredLabelOut[0];
         TextView[] rttLabelOut = new TextView[1];
         rttView = statCell(stats, "延迟", "--", rttLabelOut);
@@ -902,7 +888,7 @@ public class MainActivity extends Activity {
         stats.setLayoutParams(stlp);
         page.addView(stats);
 
-        homeLossNote = text("上行线路丢包 0% · 残余 0% · 全流量口径", 11, SUB, false);
+        homeLossNote = text("", 11, SUB, false);
         homeLossNote.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -912,6 +898,7 @@ public class MainActivity extends Activity {
         // 固定字号, 窄屏靠单行省略号不撑框。
         homeLossNote.setGravity(Gravity.CENTER);
         homeLossNote.setPadding(dp(4), 0, dp(4), dp(6));
+        homeLossNote.setVisibility(View.GONE);
         page.addView(homeLossNote);
 
         // 多路径轨道卡: control paths 数组驱动, 无 paths 时整卡隐藏。
@@ -937,7 +924,7 @@ public class MainActivity extends Activity {
         pathsActiveLabel = text("", 11, SUB, false);
         pathsHead.addView(pathsActiveLabel);
         pathsCard.addView(pathsHead);
-        TextView pathsNote = text("上/下为每轨线路丢包 (核心衰减值)", 10, SUB, false);
+        TextView pathsNote = text("每轨丢包 ↑出 ↓入 % (官方 loss / loss_in)", 10, SUB, false);
         pathsNote.setPadding(0, dp(1), 0, dp(2));
         pathsCard.addView(pathsNote);
         pathsRows = new LinearLayout(this);
@@ -3429,48 +3416,6 @@ public class MainActivity extends Activity {
             });
         }
         editNote(tunnelForm, "默认关; 开后 UDP 只发一次不进 FEC。");
-        // 拒绝 QUIC 单开关: 只映射官方 streams.http3 一个键, 不加
-        // 第二参数。开=http3 false, 核心 ICMP 拒绝隧道 UDP/443
-        // 逼 TCP (比官方 VN 强: VN 只回 >=1200B Initial); 关=http3
-        // true, QUIC 走隧道 (无 VN 无 ICMP)。默认开 (新建/存量无
-        // rejectQuic 字段都拒绝)。与 datagram 不冲突: 开时 QUIC
-        // 在路由层被拒、不进 datagram, 其它 UDP 照常; 关时
-        // datagram 开走 datagram、关走包模式 FEC。与握手伪装
-        // look=quic 无关。高级 TOML 写了 streams.http3 时粘贴
-        // 优先, 开关显示有效值、拨动明说不生效。
-        Switch nodeRejectQuicSwitch = switchRow(tunnelForm,
-                "拒绝 QUIC", old == null || nodeRejectQuic(old));
-        styleEditSwitch(nodeRejectQuicSwitch);
-        editDivider(tunnelForm);
-        if (idx >= 0) {
-            final boolean[] reverting = {false};
-            nodeRejectQuicSwitch.setOnCheckedChangeListener((v, on) -> {
-                if (reverting[0]) return;
-                try {
-                    JSONObject cur = nodes.optJSONObject(idx);
-                    if (cur == null) return;
-                    if (advTomlHasKey(cur, "streams.http3")) {
-                        reverting[0] = true;
-                        nodeRejectQuicSwitch.setChecked(!on);
-                        reverting[0] = false;
-                        toast("高级 TOML 已写 streams.http3, "
-                                + "以粘贴为准, 开关不生效");
-                        return;
-                    }
-                    cur.put("rejectQuic", on);
-                    saveNodes();
-                    toast("拒绝 QUIC " + (on ? "开" : "关")
-                            + (idx == nodeSel && CoreService.running
-                                    ? ", 自动重连生效" : ", 已保存"));
-                    if (idx == nodeSel)
-                        scheduleAutoRestart("编辑当前节点拒绝 QUIC");
-                } catch (Exception e) {
-                    toast("保存失败: " + e.getMessage());
-                }
-            });
-        }
-        editNote(tunnelForm, "默认开; 开=ICMP 拒绝隧道 QUIC 逼 TCP, "
-                + "关=QUIC 走隧道。");
         nodeDisguiseSpinner.setOnItemSelectedListener(
                 new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(
@@ -3978,7 +3923,6 @@ public class MainActivity extends Activity {
                         n.put("cc", nodeCcSwitch.isChecked());
                         n.put("streams", nodeStreamsSwitch.isChecked());
                         n.put("streamsUdp", nodeStreamsUdpSwitch.isChecked());
-                        n.put("rejectQuic", nodeRejectQuicSwitch.isChecked());
                         n.put("transport", TRANSPORT_VALUES[
                                 nodeTransportSpinner
                                         .getSelectedItemPosition()]);
@@ -4303,6 +4247,25 @@ public class MainActivity extends Activity {
         }
         setTextIfChanged(speedView, t);
     }
+    // 已修复格: 单行 recovered/delivered, 短数同其余格
+    // 14sp; 长计数按长度降档防截断 (替代 AutoSize),
+    // 档位不变不调 setTextSize, 不触发整页 relayout。
+    private int lastRecoveredTier = -1;
+    private void setRecoveredText(String t) {
+        if (recoveredView == null) return;
+        if (t == null || t.trim().isEmpty()) t = "--";
+        int len = t.length();
+        int tier = len <= 7 ? 0 : len <= 9 ? 1 : len <= 11 ? 2
+                : len <= 13 ? 3 : len <= 15 ? 4 : 5;
+        if (tier != lastRecoveredTier) {
+            lastRecoveredTier = tier;
+            float sp = tier == 0 ? 14f : tier == 1 ? 12f
+                    : tier == 2 ? 10.5f : tier == 3 ? 9f
+                    : tier == 4 ? 8f : 7f;
+            recoveredView.setTextSize(sp * uiScale);
+        }
+        setTextIfChanged(recoveredView, t);
+    }
     // 字节差分 -> MB/s 量化文本: 0 显示 0.00, 非零但不足
     // 0.01 显示 <0.01 不假 0; >=100 整数, >=10 一位小数,
     // 其余两位小数。同档文本不变即不重绘。
@@ -4350,8 +4313,8 @@ public class MainActivity extends Activity {
               .append(pa.optBoolean("active", false) ? 1 : 0).append(',')
               .append(Math.round(pa.optDouble("rtt_ms", 0) / 10)).append(',')
               .append(pa.optBoolean("active_in", false) ? 1 : 0).append(',')
-              .append(Double.isNaN(upLossOf(pa)) ? -1 : Math.round(upLossOf(pa) * 100)).append(',')
-              .append(Double.isNaN(downLossOf(pa)) ? -1 : Math.round(downLossOf(pa) * 100)).append(',')
+              .append(Double.isNaN(upLossOf(pa)) ? -1 : Math.round(upLossOf(pa) * 1000)).append(',')
+              .append(Double.isNaN(downLossOf(pa)) ? -1 : Math.round(downLossOf(pa) * 1000)).append(',')
               .append(Math.round(frac * 20)).append(';'); // 条宽5%档 (正式版)
         }
         return sb.toString();
@@ -4423,11 +4386,11 @@ public class MainActivity extends Activity {
                 }
                 double rttMs = pa.optDouble("rtt_ms", 0);
                 setTextIfChanged((TextView) row.getChildAt(3),
-                        rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "--");
-                // 每轨上 (loss) / 下 (recv_loss) 线路丢包,
-                // 未用/无样本 -- (3847)。
+                        rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "-- ms");
+                // Official track loss / loss_in; absent
+                // until measured renders official dash.
                 setTextIfChanged((TextView) row.getChildAt(4),
-                        pathLossText(activeOut, activeIn, upLossOf(pa), downLossOf(pa)));
+                        pathLossText(pa));
                 continue;
             }
             LinearLayout row = new LinearLayout(this);
@@ -4435,6 +4398,7 @@ public class MainActivity extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, dp(3), 0, dp(3));
             TextView name = text("轨道 " + (id + 1), 12, TXT, false);
+            name.setSingleLine(true);
             name.setLayoutParams(new LinearLayout.LayoutParams(dp(44),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(name);
@@ -4442,6 +4406,7 @@ public class MainActivity extends Activity {
                     : active ? GOOD : SUB;
             TextView status = text("● " + (dead ? "已死"
                     : active ? "活跃" : "未用"), 11, statusColor, false);
+            status.setSingleLine(true);
             status.setLayoutParams(new LinearLayout.LayoutParams(dp(50),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(status);
@@ -4468,19 +4433,20 @@ public class MainActivity extends Activity {
             bar.addView(fill);
             row.addView(bar);
             double rttMs = pa.optDouble("rtt_ms", 0);
-            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "--",
+            TextView rtt = text(rttMs >= 10 && rttMs <= 5000 ? Math.round(rttMs) + " ms" : "-- ms",
                     11, TXT, false);
+            rtt.setSingleLine(true);
             rtt.setTypeface(Typeface.MONOSPACE);
             rtt.setGravity(Gravity.END);
             rtt.setLayoutParams(new LinearLayout.LayoutParams(dp(54),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(rtt);
-            // 每轨上/下线路丢包, 未用/无样本 -- (3847)。
-            TextView loss = text(pathLossText(activeOut, activeIn, upLossOf(pa), downLossOf(pa)),
-                    11, SUB, false);
+            TextView loss = text(pathLossText(pa), 11, SUB, false);
+            loss.setSingleLine(true);
+            loss.setEllipsize(null);
             loss.setTypeface(Typeface.MONOSPACE);
             loss.setGravity(Gravity.END);
-            loss.setLayoutParams(new LinearLayout.LayoutParams(dp(104),
+            loss.setLayoutParams(new LinearLayout.LayoutParams(dp(128),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(loss);
             pathsRows.addView(row);
@@ -4489,11 +4455,11 @@ public class MainActivity extends Activity {
         setVisIfChanged(pathsCard, View.VISIBLE);
     }
 
-    // 分开显示: 下行/已补回大格 + 残余/上行 小字单列。
+    // Official labels: 入站丢包 / 已修复.
     private boolean lossLabelsSized = false;
     private void updateLossLabels() {
-        setTextIfChanged(lossLabel, "下行丢包");
-        setTextIfChanged(recoveredLabel, "已补回");
+        setTextIfChanged(lossLabel, "入站丢包");
+        setTextIfChanged(recoveredLabel, "已修复");
         if (!lossLabelsSized) {
             lossLabelsSized = true;
             if (lossLabel != null) lossLabel.setTextSize(9 * uiScale);
@@ -4567,9 +4533,9 @@ public class MainActivity extends Activity {
             if (rttView != null) {
                 setTextIfChanged(rttView, n == null ? "--" : delayText(n, false));
             }
-            setTextIfChanged(lossView, "0%");
-            setTextIfChanged(recoveredView, "0%");
-            setTextIfChanged(homeLossNote, "上行线路丢包 0% · 残余 0% · 全流量口径");
+            setTextIfChanged(lossView, "--");
+            setRecoveredText("--");
+            setTextIfChanged(homeLossNote, "");
             cachedPathsArr = null; cachedPathsSig = "";
             renderPaths(null, "");
         }
@@ -4731,7 +4697,7 @@ public class MainActivity extends Activity {
         fastEpisodeStartAt = System.currentTimeMillis();
         refreshHome();
         paintHomeStatsCache(); // 第一帧先回填缓存/--, 不空白等异步
-        // 第一秒立即统一取数; dl 未出数 700ms 快查, 出数 5 秒。
+        // 第一秒立即统一取数; stats 未出数 700ms 快查, 出数 5 秒。
         pollStatus();
         scheduleNextTick();
         if (restartQueued && CoreService.running && !restartInProgress) {
@@ -4792,11 +4758,16 @@ public class MainActivity extends Activity {
                         || CoreService.switchInProgress);
     }
 
+    private int heartbeatMode() {
+        return HomePollPolicy.clampMode(
+                prefs.getInt("heartbeatMode", 0));
+    }
+
     private long nextTickDelayMs(long now) {
         return HomePollPolicy.intervalMs(curTab == 0, activityResumed,
-                tunnelSessionActive(), homeDlShown,
+                tunnelSessionActive(), homeStatsShown,
                 fastEpisodeStartAt, now,
-                now - homeTrafficAt < 15000);
+                now - homeTrafficAt < 15000, heartbeatMode());
     }
 
     // 只在主页前台排 tick; 非主页/后台摘掉不排。
@@ -4839,27 +4810,18 @@ public class MainActivity extends Activity {
     private void paintHomeStatsCache() {
         if (curTab != 0) return;
         long now = System.currentTimeMillis();
-        setSpeedText(now - cachedSpeedAt <= 10000
+        long freshMs = HomePollPolicy.cacheFreshMs(heartbeatMode());
+        setSpeedText(now - cachedSpeedAt <= freshMs
                 ? cachedSpeed : "\u2191--\n\u2193--");
-        // 下行满 10 秒窗才出新数 (3845 li 定): 没出新数
-        // 显最近真实窗口数, 保留到切节点/停止清零, 不按
-        // 10 秒过期抹掉; 开始没有最近数才显 0%。不是
-        // 累计率, 不冻早期高占比。
-        // cachedLossAt==0 是开始/已清, 不是永鲜 (3855):
-        // 无真数时刻的缓存按过期处理显 0%, 与 dlShownOrRecent
-        // 的 MAX_VALUE 年龄口径一致。
-        boolean lossFresh = cachedLoss != null
-                && !"--".equals(cachedLoss)
-                && cachedLossAt > 0
-                && now - cachedLossAt <= LossFormulas.RECENT_TTL_MS;
+        // Last official figures only, short-lived cache
+        // between polls; stale cache is honest --.
+        boolean lossFresh = cachedLossAt > 0
+                && now - cachedLossAt <= freshMs;
         setTextIfChanged(lossView,
-                lossFresh ? statText(cachedLoss) : "0%");
-        setTextIfChanged(recoveredView,
-                lossFresh ? statText(cachedRecovered) : "0%");
-        setTextIfChanged(homeLossNote, !lossFresh
-                || cachedLossNote == null || cachedLossNote.isEmpty()
-                ? "上行线路丢包 0% · 残余 0% · 全流量口径"
-                : cachedLossNote);
+                lossFresh ? statText(cachedLoss) : "--");
+        setRecoveredText(
+                lossFresh ? statText(cachedRecovered) : "--");
+        setTextIfChanged(homeLossNote, "");
         setTextIfChanged(rttView, statText(cachedRtt));
         renderPaths(cachedPathsArr, cachedPathsSig);
     }
@@ -4885,7 +4847,7 @@ public class MainActivity extends Activity {
                     ? cachedSpeed : "↑--\n↓--"; // 旧真值过期不挂
             lastRx = -1; lastTx = -1;
             // 还没拿到首个 bytes 基线 (control 未起/首查失败):
-            // 靠 dl 未出数 700ms 快查续查, 不等 5 秒 tick。
+            // 靠 stats 未出数 700ms 快查续查, 不等 5 秒 tick。
             if (lastTunUp < 0) scheduleSpeedWarmup(true);
         } else if (home) {
             int uid = Process.myUid();
@@ -4925,18 +4887,17 @@ public class MainActivity extends Activity {
             // 普通节点没有隧道控制面: 延迟显示手动测速值, 丢包无数据
             controlRttValid = false;
             lastControlPollAt = 0;
-            homeDlShown = false;
-            cachedLoss = "0%"; cachedLossAt = 0;
-            cachedUplink = "0%"; cachedUplinkAt = 0;
-            cachedRecovered = "0%"; cachedResidual = "0%";
-            cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
+            homeStatsShown = false;
+            cachedLoss = "--"; cachedLossAt = 0;
+            cachedRecovered = "--";
+            cachedLossNote = "";
             cachedPathsArr = null; cachedPathsSig = "";
             renderPaths(null, "");
             cachedRtt = "--";
             if (curTab == 0) {
                 setSpeedText(speed);
-                setTextIfChanged(lossView, "0%");
-                setTextIfChanged(recoveredView, "0%");
+                setTextIfChanged(lossView, "--");
+                setRecoveredText("--");
                 setTextIfChanged(homeLossNote, cachedLossNote);
                 setTextIfChanged(rttView, sel == null ? "--" : delayText(sel, false));
                 setTextIfChanged(rttLabel, "延迟");
@@ -4959,8 +4920,8 @@ public class MainActivity extends Activity {
             // 切换中旧 control 已死/新 control 未起: 显示 --,
             // 不轮询旧会话。
             if (curTab == 0) {
-                setTextIfChanged(lossView, "0%");
-                setTextIfChanged(recoveredView, "0%");
+                setTextIfChanged(lossView, "--");
+                setRecoveredText("--");
                 setTextIfChanged(homeLossNote, cachedLossNote);
                 setTextIfChanged(rttView, cachedRtt);
             }
@@ -4973,9 +4934,9 @@ public class MainActivity extends Activity {
         // 10 秒窗才出新数 (3845), 未满显最近/开始 0%。
         if (!home) return; // 非主页不轮询 control, 回主页立即补
         long controlEveryMs = HomePollPolicy.intervalMs(true,
-                activityResumed, tunnelSessionActive(), homeDlShown,
+                activityResumed, tunnelSessionActive(), homeStatsShown,
                 fastEpisodeStartAt, now,
-                now - homeTrafficAt < 15000);
+                now - homeTrafficAt < 15000, heartbeatMode());
         if (now - lastControlPollAt < controlEveryMs) {
             paintHomeStatsCache();
             return;
@@ -4991,12 +4952,10 @@ public class MainActivity extends Activity {
         lastControlPollAt = now;
         final int epoch = statsEpoch;
         statusPool.execute(() -> {
-            String loss = "--", recoveredText = "--", uplinkText = "--", residualText = "--", rtt = "--";
-            boolean dlShownNow = false; // 本轮 dl 三数是否真出数
-            boolean dlFreshNow = false; // 本轮真新数 (非最近保留)
-            boolean lossSampleFresh = false; // 本轮 stats 真样本才给丢包缓存续命
-            boolean statsFresh = false; // 本轮 stats 在场 (不要求 dl_expected)
-            long diagDelivered = 0, diagRecovered = 0;
+            String loss = "--", recoveredText = "--", rtt = "--";
+            boolean statsShownNow = false;
+            boolean statsFresh = false;
+            String diagOfficial = "stats absent";
             JSONArray pathsArr = null;
             String pathsSig = "";
             try {
@@ -5059,27 +5018,21 @@ public class MainActivity extends Activity {
                                     + truncate(sb.toString(), 500));
                 }
                 long delivered = 0, recoveredCount = 0;
-                long peerSent = 0;
-                long dlExpected = 0, dlRecovered = 0, dlMissing = 0;
-                boolean enoughSamples = false, hasLoss = false;
-                double lossPct = 0;
+                boolean hasLossPct = false, hasDelivered = false;
+                boolean hasRecovered = false;
+                double lossPct = Double.NaN;
                 if (stats != null) {
-                    // 3834 dl 一本账全流量口径: dl_expected/
-                    // dl_recovered/dl_missing 含 streams。
-                    peerSent = Math.max(0, stats.optLong("peer_sent", 0));
-                    delivered = Math.max(0, stats.optLong("delivered", 0));
-                    recoveredCount = Math.max(0,
-                            stats.optLong("recovered", 0));
-                    if (stats.has("dl_expected")) {
-                        dlExpected = Math.max(0,
-                                stats.optLong("dl_expected", 0));
-                        dlRecovered = Math.max(0,
-                                stats.optLong("dl_recovered", 0));
-                        dlMissing = Math.max(0,
-                                stats.optLong("dl_missing", 0));
-                        hasLoss = true;
-                        enoughSamples = true;
-                    }
+                    // 3867 official fields only, raw.
+                    hasLossPct = stats.has("loss_pct")
+                            && !stats.isNull("loss_pct");
+                    if (hasLossPct)
+                        lossPct = stats.optDouble("loss_pct", Double.NaN);
+                    hasDelivered = stats.has("delivered")
+                            && !stats.isNull("delivered");
+                    hasRecovered = stats.has("recovered")
+                            && !stats.isNull("recovered");
+                    delivered = stats.optLong("delivered", 0);
+                    recoveredCount = stats.optLong("recovered", 0);
                     // <10ms 是冻结假样本 (含 rtt_ms=0): 丢弃, 退 min;
                     // >5s 陈旧样本丢弃。延迟真实 ms 不量化。
                     // 3812 速度口径对齐官版 bytes_up/down 差分。
@@ -5115,7 +5068,7 @@ public class MainActivity extends Activity {
                             lastTunUp = bu; lastTunDown = bd;
                             lastTunTime = tNow;
                         }
-                        // 首样本只有基线: 下一份取数 (dl 未出数
+                        // 首样本只有基线: 下一份取数 (stats 未出数
                         // 时 700ms 快查) 算速度差分。
                         if (!hadTunBase && epoch == statsEpoch) {
                             runOnUiThread(() -> scheduleSpeedWarmup(true));
@@ -5144,111 +5097,65 @@ public class MainActivity extends Activity {
                     }
                     if (bestRtt >= 10) rtt = bestRtt + " ms";
                 }
-                // 主页丢包窗口 (3845: 下行攒满 10 秒才出)。
-                long diagWindowSec = 10;
-                if (stats != null && hasLoss) {
-                    // 窗口差分门槛 10 (dl 看 Δexpected), 基线
-                    // 须满 10 秒 (3845 li 定), 不提前出、不
-                    // 60 秒攒包; 永不退累计挂旧数 (3835)。
-                    // stats 无 dl 字段时不入窗 (dlExpected=0
-                    // 会清窗) 且不抹最近真实数, 见下方保留。
-                    LossStats w = computeLossStats(dlExpected, dlRecovered,
-                            dlMissing, hasLoss, paths);
-                    lossSampleFresh = true;
-                    diagWindowSec = w.windowSec;
-                    diagDelivered = delivered; diagRecovered = recoveredCount;
-                    if (enoughSamples) {
-                        // 小值 >0 显示 <1%, 不取整成假 0 (正式版量化)。
-                        loss = pctText(w.down);
-                        recoveredText = pctText(w.recovered);
-                        residualText = pctText(w.residual);
-                        uplinkText = pctText(w.uplink);
-                        dlShownNow = HomePollPolicy.dlShown(
-                                w.down, w.recovered, w.residual);
-                        dlFreshNow = dlShownNow;
-                        uplinkText = LossFormulas.uplinkShownOrRecent(
-                                Double.isFinite(w.uplink), uplinkText,
-                                cachedUplink,
-                                cachedUplinkAt == 0 ? Long.MAX_VALUE
-                                        : System.currentTimeMillis()
-                                                - cachedUplinkAt);
-                        if (Double.isFinite(w.uplink)) {
-                            cachedUplink = uplinkText;
-                            cachedUplinkAt = System.currentTimeMillis();
+                if (stats != null) {
+                    loss = LossFormulas.lostInboundText(
+                            hasLossPct, lossPct);
+                    recoveredText = LossFormulas.repairedText(
+                            hasRecovered, recoveredCount,
+                            hasDelivered, delivered);
+                    statsShownNow = HomePollPolicy.statsShown(
+                            hasLossPct, hasRecovered, hasDelivered);
+                    StringBuilder dg = new StringBuilder();
+                    dg.append("loss_pct=")
+                      .append(hasLossPct ? String.valueOf(lossPct) : "absent")
+                      .append(" delivered=")
+                      .append(hasDelivered ? String.valueOf(delivered) : "absent")
+                      .append(" recovered=")
+                      .append(hasRecovered ? String.valueOf(recoveredCount) : "absent")
+                      .append(" panel入站丢包=").append(loss)
+                      .append(" panel已修复=")
+                      .append(recoveredText.replace("\n", " "));
+                    if (paths != null) {
+                        for (int i = 0; i < paths.length(); i++) {
+                            JSONObject pa = paths.optJSONObject(i);
+                            if (pa == null) continue;
+                            dg.append(" path").append(pa.optInt("id", i))
+                              .append(" loss=")
+                              .append(pa.has("loss") && !pa.isNull("loss")
+                                      ? String.valueOf(upLossOf(pa)) : "absent")
+                              .append(" loss_in=")
+                              .append(pa.has("loss_in") && !pa.isNull("loss_in")
+                                      ? String.valueOf(downLossOf(pa)) : "absent")
+                              .append(" panel=").append(pathLossText(pa));
                         }
-                        // 没出新数 (未满 10 秒/样本不足): 显
-                        // 最近真实数, 开始没有最近才 0%
-                        // (3845 li 定), 不显 --。
-                        String[] shown = LossFormulas
-                                .dlShownOrRecent(dlShownNow, loss,
-                                        recoveredText, residualText,
-                                        cachedLoss, cachedRecovered,
-                                        cachedResidual,
-                                        cachedLossAt == 0
-                                                ? Long.MAX_VALUE
-                                                : System.currentTimeMillis()
-                                                        - cachedLossAt);
-                        loss = shown[0];
-                        recoveredText = shown[1];
-                        residualText = shown[2];
-                        // dlShownNow 只认本轮真新数: 显最近值不算出数,
-                        // 否则快查提前结束等满窗 (3854)。
                     }
-                    // 每轨上/下丢包为核心衰减值原样渲染/缓存 (3844)。
-                    if (paths != null) { pathsArr = paths; pathsSig = pathsSignature(paths); }
-                } else if (paths != null && paths.length() > 0) {
+                    diagOfficial = dg.toString();
+                }
+                if (paths != null && paths.length() > 0) {
                     pathsArr = paths; pathsSig = pathsSignature(paths);
                 }
                 controlRttValid = !"--".equals(rtt);
                 if (stats != null && statusDiagDue(controlRttValid ? "stats-ok" : "stats-zero")) {
                     statusDiag(controlRttValid ? "stats-ok" : "stats-zero",
-                            "延迟诊断: control stats=" + truncate(stats.toString(), 500)
-                                    + ", paths=" + (paths == null ? 0 : paths.length())
-                            + " " + truncate(pathsSig, 400)
+                            "延迟诊断: 官方丢包 " + diagOfficial
                                     + ", 解析延迟=" + rtt
-                                    + ", 解析下行丢包=" + loss
-                                    + ", 解析已补回=" + recoveredText
-                                    + ", 解析残余=" + residualText
-                                    + "(dl全流量口径 dl_expected=" + dlExpected
-                                            + ",dl_recovered=" + dlRecovered
-                                            + ",dl_missing=" + dlMissing
-                                            + ",满窗" + diagWindowSec + "秒)"
-                                    + ", 解析上行丢包=" + uplinkText
                                     + (controlRttValid ? ""
                                             : " (集成模式无 SOCKS 探针, 延迟等 control)"));
                 }
             } catch (Exception e) {
                 controlRttValid = false;
-                // 瞬时 control 报错不抹空主页: 10 秒内真值保留
-                // 显示并快查重试, 过期才显 --。原一报错就清
-                // 速度/丢包/延迟, 是主页数字有时空白的主因之一。
+                // Control error: official figures absent
+                // this round, honest --, no retained account.
                 if (epoch == statsEpoch
                         && System.currentTimeMillis() - cachedStatsAt > 10000) {
-                    // 速度/延迟/轨道过期清, 丢包最近真实数不抹
-                    // (3839): 只切节点/停止清 cachedLoss。
                     cachedSpeed = "\u2191--\n\u2193--"; cachedSpeedAt = 0;
                     rtt = "--"; pathsArr = null; pathsSig = "";
                     runOnUiThread(() -> { if (curTab == 0) setSpeedText(cachedSpeed); });
                 } else if (epoch == statsEpoch) {
                     rtt = cachedRtt; pathsArr = cachedPathsArr;
                     pathsSig = cachedPathsSig;
-                    // 瞬时报错没出新数: 显最近真实数,
-                    // 开始没有最近才 0% (3845)。
-                    String[] shown = LossFormulas
-                            .dlShownOrRecent(false, loss,
-                                    recoveredText, residualText,
-                                    cachedLoss, cachedRecovered,
-                                    cachedResidual,
-                                    cachedLossAt == 0 ? Long.MAX_VALUE
-                                            : System.currentTimeMillis()
-                                                    - cachedLossAt);
-                    loss = shown[0];
-                    recoveredText = shown[1];
-                    residualText = shown[2];
-                    // dlShownNow 只认本轮真新数: 显最近值不算出数,
-                        // 否则快查提前结束等满窗 (3854)。
-                    uplinkText = null;
                 }
+                loss = "--"; recoveredText = "--";
                 if (statusDiagDue("control-error:" + e.getClass().getSimpleName()))
                 statusDiag("control-error:" + e.getClass().getSimpleName(),
                         "延迟诊断: control /status 请求失败: "
@@ -5261,56 +5168,15 @@ public class MainActivity extends Activity {
                 controlPollPending = false; // 旧代次不补查, 新会话自有快查窗
                 return; // 切换已发生, 旧结果作废
             }
-            // stats 缺失/无 dl 字段/control 报错没出新数:
-            // 显最近真实数, 开始没有最近才 0% (3845);
-            // 只切节点/停止 (resetStatsDisplay 已清缓存并
-            // 升 epoch, 旧轮询上面已作废) 才回到开始。
-            if ("--".equals(loss)) {
-                String[] shown = LossFormulas
-                        .dlShownOrRecent(false, loss,
-                                recoveredText, residualText,
-                                cachedLoss, cachedRecovered,
-                                cachedResidual,
-                                cachedLossAt == 0 ? Long.MAX_VALUE
-                                        : System.currentTimeMillis()
-                                                - cachedLossAt);
-                loss = shown[0];
-                recoveredText = shown[1];
-                residualText = shown[2];
-                // dlShownNow 只认本轮真新数: 显最近值不算出数,
-                        // 否则快查提前结束等满窗 (3854)。
-                uplinkText = null;
-            }
-            homeDlShown = dlShownNow;
-            // 过期时刻只由本轮真样本续命: 报错时 rtt/paths 是
-            // 缓存回填, 照它续命会让 stale 永不过期。
-            // 过期续命认本轮真 stats, 不要求 dl_expected
-            // (3855): 无 dl 字段的旧核心 rtt/paths/bytes 照样
-            // 新鲜, 只认 dl 会让缓存 10 秒后被误清。丢包最近数
-            // 的续命仍只认 dlFreshNow (下面), 不混。
+            homeStatsShown = statsShownNow;
+            // Cache timestamp only from a real stats round.
             if (statsFresh
                     && (!"--".equals(rtt) || !"--".equals(loss)
                         || pathsArr != null))
                 cachedStatsAt = System.currentTimeMillis();
             final String lossF = loss;
             final String recoveredF = recoveredText;
-            final String lossNoteF;
-            if (uplinkText == null) {
-                // No fresh uplink: recent, expired/start 0%.
-                String upShown = LossFormulas.uplinkShownOrRecent(
-                        false, null, cachedUplink,
-                        cachedUplinkAt == 0 ? Long.MAX_VALUE
-                                : System.currentTimeMillis()
-                                        - cachedUplinkAt);
-                lossNoteF = "上行线路丢包 " + upShown
-                        + " · 残余 " + residualText + " · 全流量口径";
-            } else {
-                StringBuilder noteSb = new StringBuilder();
-                noteSb.append("上行线路丢包 ").append(uplinkText.isEmpty() ? "--" : uplinkText);
-                noteSb.append(" · 残余 ").append(residualText.isEmpty() ? "--" : residualText);
-                noteSb.append(" · 全流量口径");
-                lossNoteF = noteSb.toString();
-            }
+            final String lossNoteF = "";
             final String rttF = rtt;
             // 3809 App优化: 显示值全没变不投递 UI 线程,
             // 稳态空闲零重绘 (缓存照常更新)。
@@ -5320,12 +5186,7 @@ public class MainActivity extends Activity {
                     || !pathsSig.equals(cachedPathsSig)
                     || !rtt.equals(cachedRtt);
             cachedLoss = lossF;
-            if (dlFreshNow) {
-                cachedLossAt = System.currentTimeMillis();
-                if (residualText != null
-                        && !"--".equals(residualText))
-                    cachedResidual = residualText;
-            }
+            if (statsShownNow) cachedLossAt = System.currentTimeMillis();
             cachedRecovered = recoveredF;
             cachedLossNote = lossNoteF;
             cachedPathsArr = pathsArr;
@@ -5342,10 +5203,11 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (curTab != 0) return;
                 updateLossLabels();
-                setSpeedText(System.currentTimeMillis() - cachedSpeedAt <= 10000
+                setSpeedText(System.currentTimeMillis() - cachedSpeedAt
+                        <= HomePollPolicy.cacheFreshMs(heartbeatMode())
                         ? cachedSpeed : "\u2191--\n\u2193--");
                 setTextIfChanged(lossView, statText(lossF));
-                setTextIfChanged(recoveredView, statText(recoveredF));
+                setRecoveredText(statText(recoveredF));
                 setTextIfChanged(homeLossNote, lossNoteF);
                 renderPaths(pathsArrF, pathsSigF);
                 setTextIfChanged(rttView, statText(rttF));
@@ -5355,7 +5217,7 @@ public class MainActivity extends Activity {
             if (pending) {
                 statusHandler.removeCallbacks(controlPendingPoll);
                 statusHandler.post(controlPendingPoll);
-            } else if (dlShownNow) {
+            } else if (statsShownNow) {
                 scheduleNextTick();
             }
         });
@@ -5365,16 +5227,11 @@ public class MainActivity extends Activity {
     // 缓存的旧丢包/补回会一直显示到下次轮询, 须一并清掉。
     private void resetStatsDisplay() {
         statsEpoch++;
-        homeDlShown = false;
+        homeStatsShown = false;
         fastEpisodeStartAt = System.currentTimeMillis();
-        synchronized (lossSamples) {
-            lossSamples.clear();
-            lossWindowStartAt = 0;
-        }
-        cachedLoss = "0%";
-        cachedUplink = "0%"; cachedUplinkAt = 0;
-        cachedRecovered = "0%"; cachedResidual = "0%";
-        cachedLossNote = "上行线路丢包 0% · 残余 0% · 全流量口径";
+        cachedLoss = "--";
+        cachedRecovered = "--";
+        cachedLossNote = "";
         cachedPathsArr = null; cachedPathsSig = "";
         cachedRtt = "--"; cachedStatsAt = 0; cachedLossAt = 0;
         lastTunUp = -1; lastTunDown = -1; lastTunTime = 0;
@@ -5383,127 +5240,10 @@ public class MainActivity extends Activity {
         cachedSpeed = "↑--\n↓--"; cachedSpeedAt = 0;
         setSpeedText(cachedSpeed);
         lastControlPollAt = 0;
-        if (lossView != null) setTextIfChanged(lossView, "0%");
-        if (recoveredView != null) setTextIfChanged(recoveredView, "0%");
+        if (lossView != null) setTextIfChanged(lossView, "--");
+        if (recoveredView != null) setRecoveredText("--");
         setTextIfChanged(homeLossNote, cachedLossNote);
         renderPaths(null, "");
-    }
-
-    static String pctText(double v) {
-        if (Double.isNaN(v) || Double.isInfinite(v)) return "--";
-        // 整数% 档 (正式版): 0.1% 抖动不每轮重绘; >0 不取整成假 0。
-        if (v > 0 && v < 0.5) return "<1%";
-        return Math.round(Math.max(0, v)) + "%";
-    }
-
-    // dl 一本账三率 (LossFormulas.dlRates), 同分母 expected。
-    static double[] dlRates(long expectedDelta, long recoveredDelta,
-                            long missingDelta) {
-        return LossFormulas.dlRates(expectedDelta, recoveredDelta,
-                missingDelta);
-    }
-
-    // 主页下行攒满 10 秒才出 (3845 li 定, dl 全流量,
-    // 1 秒轮询攒样本): 下行=(Δrecovered+Δmissing)/
-    // Δexpected, 已补回/残余同分母; 只显满窗数, 永不
-    // 退累计 (累计冻住早期高占比, 空闲挂 38% 假数);
-    // 未满 10 秒或 Δexpected<10 本轮不出新数, 主页显
-    // 最近真实数, 开始没有最近才 0%。
-    // 上行 = 活跃轨 fated/lost 真计数窗口差分, 只留
-    // 线路丢包一个 (li 定版)。每轨上/下都显 (3844)。
-    private LossStats computeLossStats(long dlExpected, long dlRecovered,
-                                       long dlMissing, boolean hasDl,
-                                       JSONArray paths) {
-        LossStats w = new LossStats();
-        long fated = 0, lost = 0, sentTotal = 0;
-        if (paths != null) {
-            for (int i = 0; i < paths.length(); i++) {
-                JSONObject pa = paths.optJSONObject(i);
-                if (pa == null) continue;
-                sentTotal += Math.max(0, pa.optLong("sent", 0));
-                if (!pa.optBoolean("active", false)) continue;
-                fated += Math.max(0, pa.optLong("fated", 0));
-                lost += Math.max(0, pa.optLong("lost", 0));
-            }
-        }
-        long now = System.currentTimeMillis();
-        LossSample cur = new LossSample();
-        cur.t = now; cur.dlExpected = dlExpected;
-        cur.dlRecovered = dlRecovered; cur.dlMissing = dlMissing;
-        cur.fated = fated; cur.lost = lost;
-        cur.hasLoss = hasDl;
-        cur.sentTotal = sentTotal;
-
-        List<LossSample> win;
-        synchronized (lossSamples) {
-            if (!lossSamples.isEmpty()) {
-                LossSample last = lossSamples.get(lossSamples.size() - 1);
-                // 只有 dlExpected 倒退 = 新会话未走 reset,
-                // 清窗重来。recovered 倒退是迟到原包翻转
-                // (recovered--/direct++), missing 倒退是填洞
-                // 交还, fated/lost 亦可回退: 全部不清窗,
-                // 否则下载中每轮清窗、窗口永远攒不出数,
-                // 下行列恒 -- (3842 根因)。负差分由
-                // dlRates/uplinkRate 钳制/判 NaN。
-                if (dlExpected < last.dlExpected) {
-                    lossSamples.clear();
-                    lossWindowStartAt = 0;
-                }
-            }
-            if (lossWindowStartAt == 0) lossWindowStartAt = now;
-            lossSamples.add(cur);
-            w.windowSec = 10;
-            // Keep 65s of samples: full-10s dl baseline plus
-            // 3847 small-traffic stretch to 60s for >=50.
-            long cutoff = now - 65000;
-            java.util.Iterator<LossSample> it = lossSamples.iterator();
-            while (it.hasNext()) {
-                if (it.next().t < cutoff) it.remove(); else break;
-            }
-            win = new java.util.ArrayList<>(lossSamples);
-        }
-        if (hasDl && !win.isEmpty()) {
-            // 基线须满 10 秒 (3845): 未满/Δexpected<50/填洞负差分/和>expected 不出新数 (3846 正式版守卫),
-            // 不出新数, 主页显最近真实数、开始才 0%;
-            // 基线永不取会话零点累计 (冻 38%)。
-            int n = win.size();
-            long[] times = new long[n];
-            long[] exps = new long[n];
-            int i10 = n - 1;
-            for (int i = 0; i < n; i++) {
-                times[i] = win.get(i).t;
-                exps[i] = win.get(i).dlExpected;
-                if (i10 == n - 1 && times[i] >= now - 10000) i10 = i;
-            }
-            int base = LossFormulas.dlBaselineIndex(times, exps, now);
-            if (base >= 0) {
-                LossSample b = win.get(base);
-                w.windowSec = Math.max(1, (now - b.t) / 1000);
-                double[] dl = LossFormulas.dlDisplayRates(true, true,
-                        dlExpected - b.dlExpected,
-                        dlRecovered - b.dlRecovered,
-                        dlMissing - b.dlMissing, dlExpected,
-                        dlRecovered, dlMissing, 50);
-                if (dl != null) {
-                    w.down = dl[0];
-                    w.recovered = dl[1];
-                    w.residual = dl[2];
-                }
-            }
-            // Uplink baseline: ~10s window, stretch to 60s
-            // until fated delta >=10 (small traffic, 3847).
-            LossSample u = win.get(i10);
-            for (int i = win.size() - 1; i >= 0; i--) {
-                LossSample c = win.get(i);
-                long age = now - c.t;
-                if (age > 60000) continue;
-                if (age >= 10000 && fated - c.fated >= 10) { u = c; break; }
-                if (age < 10000) continue;
-            }
-            w.uplink = LossFormulas.uplinkRate(fated - u.fated,
-                    lost - u.lost);
-        }
-        return w;
     }
 
     // 延迟诊断限流: 同类最多每 60 秒一条; 类别变化 (ok/zero/error
@@ -6286,6 +6026,7 @@ public class MainActivity extends Activity {
                     + (nodeStreams(n) ? "开" : "关")
                     + " UDP(datagram)=" + (nodeStreamsUdp(n) ? "开" : "关")
                     + "; 服务端未开/旧版 rc2~rc2.5 时自动退包模式不断连");
+            LogBus.add(quicLogLine(n));
             String logLook = nodeLook(n);
             String[] effFec = effectiveFecTarget(n);
             LogBus.add("FEC target=" + effFec[0] + " (" + effFec[1]
@@ -6360,11 +6101,11 @@ i.putExtra("integrated", tsu);
         else startService(i);
         lastControlPollAt = 0;
         controlRttValid = false;
-        homeDlShown = false;
+        homeStatsShown = false;
         fastEpisodeStartAt = System.currentTimeMillis();
         refreshHome();
         toggleButton.postDelayed(this::refreshHome, 300);
-        // 连接后首查 700ms (正式版口径), 之后 dl 未出数 tick
+        // 连接后首查 700ms (正式版口径), 之后 stats 未出数 tick
         // 700ms 快查续上 (上限 15 秒), 出数回 5 秒; 非主页/
         // 后台不排, 回主页/前台立即补查。
         scheduleTick(HomePollPolicy.FAST_MS);
@@ -6843,12 +6584,10 @@ i.putExtra("integrated", tsu);
                         : "tcp = " + nodeStreams(node) + "\n")
                 + (advTomlHasKey(node, "streams.udp") ? ""
                         : "udp = " + nodeStreamsUdp(node) + "\n")
-                // 拒绝 QUIC 单开关只写 streams.http3 一键 (粘贴
-                // 写了以粘贴为准, 不重复写防重复键; 默认开写
-                // http3=false 拒绝, 关写 true 放行)。
+                // QUIC 官方 VN: 默认写 http3=false; 粘贴写了
+                // http3 以粘贴为准不重复写 (粘贴 true=放行)。
                 + (advTomlHasKey(node, "streams.http3") ? ""
-                        : "http3 = " + QuicSwitch.http3(
-                                nodeRejectQuic(node)) + "\n")
+                        : "http3 = false\n")
                 + advLines(node, "streams")
                 // IPv6 档位映射: 允许=tunnel (300.04 走隧道),
                 // 自动/禁止=block (隧道内拒绝逼回 IPv4);
@@ -6870,7 +6609,8 @@ i.putExtra("integrated", tsu);
                 + advTomlSections(node)
                 // conf 解析器不支持顶层点号键 (validName 无 '.'), 必须
                 // 写 [android] 段; 放最后避免后续根键被吞进该段。
-                + (integrated && !forDisplay ? androidSection(androidMode) : "");
+                + (integrated && !forDisplay
+                        ? androidSection(androidMode, node) : "");
     }
 
     private void writeConfig(JSONObject node, String server, String password,
@@ -6889,7 +6629,7 @@ i.putExtra("integrated", tsu);
 
     // [android] 段: mode + 手动规则 (官方格式) + 智能 DNS 表路径
     // (智能关时不写, 核心不加载)。
-    private String androidSection(String androidMode) {
+    private String androidSection(String androidMode, JSONObject node) {
         StringBuilder sb = new StringBuilder();
         sb.append("\n[android]\nmode = \"").append(androidMode).append("\"\n");
         java.util.List<ManualRule> rules = manualRules();
@@ -6990,13 +6730,6 @@ i.putExtra("integrated", tsu);
                     .append("\"}");
             rules.append(",{\"type\":\"field\",\"domain\":[\"geosite:cn\"],\"outboundTag\":\"direct\"}");
             rules.append(",{\"type\":\"field\",\"ip\":[\"geoip:cn\"],\"outboundTag\":\"direct\"}");
-        }
-        if (rewrite && tsubasa) {
-            // 国外 UDP443 (QUIC) 快速拒绝逼 TCP: QUIC 经 v4rewrite 后
-            // UDP over SOCKS TCP 流进隧道 streams, 高丢包下 YouTube
-            // 测速远低于 TCP; 国内直连已在上面命中, 不受影响。
-            rules.append(",{\"type\":\"field\",\"network\":\"udp\",\"port\":\"443\","
-                    + "\"outboundTag\":\"block\"}");
         }
         if (v6loop) {
             rules.append(",{\"type\":\"field\",\"domain\":[\"regexp:.*\"],"
@@ -7311,14 +7044,13 @@ i.putExtra("integrated", tsu);
         return n != null && n.optBoolean("streamsUdp", false);
     }
 
-    // 拒绝 QUIC: 单开关映射 streams.http3 (开=false 拒绝,
-    // 关=true 放行), 不加第二参数。粘贴 streams.http3 优先;
-    // 无字段默认开 (新建/存量/旧链接都拒绝), 显式 false 放行。
-    private static boolean nodeRejectQuic(JSONObject n) {
+    // 启动日志: QUIC 官方 VN 拒绝 (默认 http3=false);
+    // 粘贴 streams.http3=true 是唯一放行 (官方)。
+    private static String quicLogLine(JSONObject n) {
         Boolean paste = advTomlBool(n, "streams.http3");
-        Boolean field = n != null && n.has("rejectQuic")
-                ? n.optBoolean("rejectQuic", false) : null;
-        return QuicSwitch.reject(paste, field);
+        return paste != null && paste
+                ? "QUIC 模式=放行 (streams.http3=true, 粘贴)"
+                : "QUIC 模式=官方VN拒绝 (http3=false)";
     }
 
     // ---- 常用参数 + 高级 TOML 粘贴 (空=官方/App 默认不写) ----
@@ -7416,8 +7148,9 @@ i.putExtra("integrated", tsu);
     // main.go 实锤), failover/diag 已删, sni 是旧 TCP 通道
     // 残留, transport 由节点表单单写不存 adv (但粘贴里的
     // transport 是真键, 不是身份键, 见 isAdvIdentityKey)。
-    // streams.http3 不是死键: 粘贴优先决定拒绝 QUIC 开关
-    // 有效值; adv 存量值不写出 (advLines 跳过, 防重复键)。
+    // streams.http3 不是死键: 粘贴 true 是唯一放行, 缺省
+    // 写 false 走官方 VN; adv 存量值不写出 (advLines 跳过,
+    // 防重复键)。
     private static final java.util.Set<String> DEAD_ADV_KEYS =
             new HashSet<>(java.util.Arrays.asList(
                     "tcp-sni", "tcp-insecure", "cc.compete",
@@ -7544,7 +7277,7 @@ i.putExtra("integrated", tsu);
             }
             String full = section.isEmpty() ? key : section + "." + key;
             if ("cc.compete".equals(full)) continue; // 死参数不写出
-            // streams.http3 粘贴保留: 粘贴优先于拒绝 QUIC 开关。
+            // streams.http3 粘贴保留: 粘贴 true=放行, 否则官方 VN。
             // 粘贴的 obfs.prefix=tls 同样删 (313.33 迁移)。
             if ("obfs.prefix".equals(full)) {
                 String dv = ViaGuard.decodeValue(
@@ -7742,7 +7475,7 @@ i.putExtra("integrated", tsu);
             if (!sec.equals(section)) continue;
             if (isDeadAdvKey(key)) continue;
             if (isDesktopAdvKey(key)) continue; // 安卓不生效不写出
-            // streams.http3 只由拒绝 QUIC 开关/粘贴写, adv 存量
+            // streams.http3 只由默认 false/粘贴写, adv 存量
             // 值不写出防同段重复键与双参数冲突。
             if ("streams.http3".equals(key)) continue;
             // 存量 obfs.prefix=tls 不写出 (313.33 官方要求删:
@@ -9171,12 +8904,8 @@ i.putExtra("integrated", tsu);
                 // streams_udp 缺省关 (旧链接无此参数兼容)。
                 boolean streamsUdp = "1".equals(p.optString("streams_udp", "0"))
                         || "true".equalsIgnoreCase(p.optString("streams_udp", "0"));
-                // reject_quic 缺省开 (旧链接无此参数也拒绝);
-                // 显式 reject_quic=0/false 才关, 导出关时写 0
-                // 保证再导入恢复为关。
-                boolean rejectQuic = QuicSwitch.rejectFromLink(
-                        p.has("reject_quic")
-                                ? p.optString("reject_quic", "") : null);
+                // 旧链接 reject_quic 已废弃: 忽略 (下方 p.remove
+                // 剥离), QUIC 恒官方 VN, 粘贴 http3=true 才放行。
                 String transport = p.optString("transport", "")
                         .trim().toLowerCase();
                 // x-transport 是咱们导出官方格式时保留 auto 的扩展参,
@@ -9258,7 +8987,6 @@ i.putExtra("integrated", tsu);
                 n.put("cc", cc);
                 n.put("streams", streams);
                 n.put("streamsUdp", streamsUdp);
-                n.put("rejectQuic", rejectQuic);
                 n.put("transport", transport);
                 validateAlso(linkAlso, "udp",
                         !p.optString("via", "").isEmpty());
@@ -9824,8 +9552,6 @@ i.putExtra("integrated", tsu);
                         .append("&streams=").append(nodeStreams(n) ? "1" : "0")
                         .append("&streams_udp=")
                         .append(nodeStreamsUdp(n) ? "1" : "0")
-                        .append("&reject_quic=")
-                        .append(nodeRejectQuic(n) ? "1" : "0")
                         .append("&transport=").append(nodeTransport(n));
                 if (!nodeAlso(n).isEmpty())
                     sb.append("&also=")
@@ -10005,8 +9731,6 @@ i.putExtra("integrated", tsu);
         if (nodeCc(n)) q.add("cc=1");
         if (!nodeStreams(n)) q.add("streams=0");
         if (nodeStreamsUdp(n)) q.add("streams_udp=1");
-        // 默认开后关必须显式写 0, 省略会被导入缺省开吞掉。
-        q.add("reject_quic=" + (nodeRejectQuic(n) ? "1" : "0"));
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
             q.add("ip=" + urlEncode(tunAddr));
@@ -10153,7 +9877,7 @@ i.putExtra("integrated", tsu);
     private String gojniSelected() { return "builtin"; }
 
     // 下载核心能力门控: 选中的下载核心不具备新能力 (缺
-    // dl_expected/control-token, 见 CoreCapability) 就强制切回
+    // android.mode/control-token, 见 CoreCapability) 就强制切回
     // 内置: prefs 落盘 builtin (commit, 开机恢复/CoreService
     // 读到的也是新值), 日志+toast 只说已自动切换至内置核心,
     // 旧入口文件直接删除。
@@ -10689,8 +10413,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 本版核心 313.33 须同步升级服务端到 "
-                                + "313.33 (服务器跑 s.sh 一键更新), "
+                        ? "\n\n⚠️ 本版核心 313.43 须同步升级服务端到 "
+                                + "313.43 (服务器跑 s.sh 一键更新), "
                                 + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
@@ -12325,7 +12049,7 @@ i.putExtra("integrated", tsu);
     // nodes 结构: 须为 JSONArray, 每节点为对象; server 必填非空
     // 字符串, type 若有须为已知类型 (旧节点无 type 按 tsubasa),
     // password/remark 若有须字符串, params 若有须对象且值标量,
-    // fec/obfs/cc/streams/streamsUdp/rejectQuic 若有须布尔, transport 若有须 auto/udp/tcp,
+    // fec/obfs/cc/streams/streamsUdp 若有须布尔, transport 若有须 auto/udp/tcp,
     // delayMs/delayAt 若有须数字。返回节点数。
     private static int validateBackupNodes(String sv) throws Exception {
         JSONArray arr;
@@ -12386,7 +12110,7 @@ i.putExtra("integrated", tsu);
                     }
                 }
             }
-            for (String fk : new String[]{"fec", "obfs", "cc", "streams", "streamsUdp", "rejectQuic"}) {
+            for (String fk : new String[]{"fec", "obfs", "cc", "streams", "streamsUdp"}) {
                 if (n.has(fk) && !(n.opt(fk) instanceof Boolean)) {
                     throw new Exception("备份损坏: 第 " + (i + 1)
                             + " 个节点 " + fk + " 不是布尔");

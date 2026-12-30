@@ -82,6 +82,9 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, p movingParts) *liveClien
 		}
 		pinMu.Lock()
 		defer pinMu.Unlock()
+		if p.systemAdapter {
+			p.servers.Store(ip, true) // the desk is not to have it go anywhere
+		}
 		if outside(ip) {
 			return nil
 		}
@@ -251,7 +254,7 @@ const defaultKeepalive = 15 * time.Second
 // lookupServer finds the addresses of a server's name: beside the tunnel, where yamabiko has an
 // adapter up. The system asks through that by then, and the server may be the one that is to carry it.
 func lookupServer(ctx context.Context, host string) ([]netip.Addr, error) {
-	if n := theNode.Load(); n != nil && n.dev != "" {
+	if n := theNode.Load(); n != nil {
 		if a, err := n.lookup(ctx, host); err == nil {
 			return a, nil
 		}

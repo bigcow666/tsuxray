@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import 'l10n.dart';
 import 'machines.dart';
 import 'main.dart';
+import 'phone.dart';
 import 'theme.dart';
 
 /// Something that listens on a machine (GET /things).
@@ -76,6 +77,14 @@ class Thing {
         _ => '$host:$port',
       };
 
+  /// What has a phone open it, by the application it has for that.
+  String? link(String host) => switch (speaks) {
+        'http' || 'https' || 'smb' => at(host),
+        'ssh' || 'vnc' => '$speaks://$host:$port',
+        'rdp' => 'rdp://full%20address=s:$host:$port',
+        _ => null,
+      };
+
   /// The program that opens it here, and what that is given; null where there
   /// is none for certain.
   (String, List<String>)? opener(String host) {
@@ -133,6 +142,12 @@ class ThingsRow extends StatelessWidget {
   String get _host => '$machine$insideSuffix';
 
   Future<void> _open(BuildContext context, Thing t) async {
+    if (onPhone) {
+      final link = t.link(_host);
+      final opens = link != null && await openOutside(link);
+      if (!opens && context.mounted) _copy(context, t);
+      return;
+    }
     final with_ = t.opener(_host);
     if (with_ == null) return _copy(context, t);
     try {

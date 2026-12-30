@@ -8,6 +8,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
@@ -23,11 +24,15 @@ class FirstStart extends StatefulWidget {
 
   /// The country this machine is set to, by its code.
   final Future<String> Function() home;
+
+  /// What is pasted already, by what the application was opened by.
+  final ValueNotifier<String?>? pasted;
   const FirstStart(
       {super.key,
       required this.begin,
       required this.canStartWithSystem,
-      required this.home});
+      required this.home,
+      this.pasted});
 
   @override
   State<FirstStart> createState() => _FirstStartState();
@@ -47,10 +52,20 @@ class _FirstStartState extends State<FirstStart> {
     widget.home().then((code) {
       if (mounted && _home.text.isEmpty) _home.text = code.toUpperCase();
     }).ignore();
+    widget.pasted?.addListener(_given);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _given());
+  }
+
+  void _given() {
+    final given = widget.pasted?.value;
+    if (given == null || !mounted) return;
+    widget.pasted!.value = null;
+    setState(() => _pasted.text = given);
   }
 
   @override
   void dispose() {
+    widget.pasted?.removeListener(_given);
     _pasted.dispose();
     _home.dispose();
     super.dispose();
@@ -78,14 +93,14 @@ class _FirstStartState extends State<FirstStart> {
   @override
   Widget build(BuildContext context) => Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(28),
+          padding: EdgeInsets.symmetric(horizontal: context.side, vertical: 28),
           child: SizedBox(
             width: 560,
             child: Ground(
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    TextField(
+                    Field(
                       key: const ValueKey('first-link'),
                       controller: _pasted,
                       autofocus: true,
@@ -108,7 +123,7 @@ class _FirstStartState extends State<FirstStart> {
                     Row(children: [
                       SizedBox(
                         width: 130,
-                        child: TextField(
+                        child: Field(
                           key: const ValueKey('first-home'),
                           controller: _home,
                           enabled: !_busy,

@@ -345,13 +345,13 @@ func tcpSegment(src, dst string, sport, dport uint16, seq, ack uint32, flags byt
 	binary.BigEndian.PutUint16(t[14:], 65535)
 	copy(t[20:], payload)
 	pkt := ipv4Packet(6, src, dst, t)
-	binary.BigEndian.PutUint16(pkt[10:], checksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[10:], testChecksum(pkt[:20]))
 	pseudo := append(append([]byte{}, pkt[12:20]...), 0, 6, byte(len(t)>>8), byte(len(t)))
-	binary.BigEndian.PutUint16(pkt[20+16:], checksum(append(pseudo, t...)))
+	binary.BigEndian.PutUint16(pkt[20+16:], testChecksum(append(pseudo, t...)))
 	return pkt
 }
 
-func checksum(b []byte) uint16 {
+func testChecksum(b []byte) uint16 {
 	var sum uint32
 	for len(b) >= 2 {
 		sum += uint32(binary.BigEndian.Uint16(b))

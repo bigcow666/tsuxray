@@ -22,6 +22,8 @@ import (
 //
 // Settings go by their names in the panel's form (cfgFields).
 type effect struct {
+	beside string // what the lists of the rules are found beside, where there is no such file
+
 	mu    sync.Mutex
 	doc   *conf.Doc                  // what the parts go by
 	began map[string]json.RawMessage // the form of what yamabiko started with
@@ -56,7 +58,7 @@ var (
 
 	ofApps    = []string{"apps_enabled", "apps_smart_dns", "apps_direct", "apps_smart", "apps_proxy", "route_rules", "lanes"}
 	ofRules   = []string{"route_rules", "lanes", "route_refresh"} // reloadNames
-	ofDesk    = []string{"names_auto", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "domestic", "direct", "dns", "apps_smart_dns"}
+	ofDesk    = []string{"names_auto", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once", "domestic", "direct", "dns", "apps_smart_dns"}
 	ofRoutes  = []string{"domestic", "direct", "dns", "names_probe", "apps_smart_dns"}
 	ofStreams = []string{"streams_tcp", "streams_udp", "streams_http3", "gateway_enabled"}
 	ofGateway = []string{"gateway_enabled", "gateway_lan", "dns"}
@@ -65,7 +67,7 @@ var (
 
 	// what a proxy, which has no adapter, does not go by
 	ofNoProxy = []string{"tun", "let_in", "domestic", "direct", "dns", "route_rules", "route_refresh", "lanes", "apps_enabled", "apps_direct", "apps_smart", "apps_proxy",
-		"names_enabled", "names_auto", "names_remember", "names_domestic", "names_probe", "names_subnet", "names_serve_stale",
+		"names_enabled", "names_auto", "names_remember", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once",
 		"streams_http3", "gateway_enabled", "gateway_lan", "mesh_dir", "mesh_find"}
 
 	// what the adapter and the program are made with
@@ -76,7 +78,7 @@ var (
 
 // unsaid are the defaults of those that the form leaves out where the file does.
 var unsaid = map[string]string{
-	"let_in": "false", "names_enabled": "true", "names_auto": "true", "names_remember": "true",
+	"let_in": "false", "names_enabled": "true", "names_auto": "true", "names_remember": "true", "names_at_once": "true",
 	"streams_tcp": "true", "streams_udp": "false", "streams_http3": "false", "gateway_enabled": "false", "mesh_find": "true",
 }
 
@@ -112,6 +114,13 @@ func newEffect(d *conf.Doc) *effect {
 	e := &effect{doc: d, began: formOf(d), first: at, saved: at}
 	e.left.Store(new(remains))
 	return e
+}
+
+// now is what the parts go by.
+func (e *effect) now() *conf.Doc {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.doc
 }
 
 // has has a part that was set up by what yamabiko started with.

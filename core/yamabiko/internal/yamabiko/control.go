@@ -111,21 +111,14 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 
 // pathsJSON is the status entry for a session with several paths: for each,
 // whether this end sends the session's traffic on it and the other end does
-// (active_in), what each of those ways loses (loss of what this end sent,
-// loss_in of what the other end sent, recv_loss of what arrived, stream
-// packets included), and the round trip it has measured there. The loss
-// figures are absent until there is one. (recv_loss distinct from loss_in,
-// as in the formal 3340 core; 3823.)
+// (active_in), what each of those ways loses (loss, loss_in), and the round
+// trip it has measured there. loss is absent until there is a figure.
 func pathsJSON(paths []link.PathStat) []map[string]any {
 	out := make([]map[string]any, len(paths))
 	for i, p := range paths {
-		e := map[string]any{"id": p.ID, "active": p.CarriesOut(), "dead": p.Dead, "rtt_ms": float64(p.MinRTT.Microseconds()) / 1000.0, "sent": p.Sent, "received": p.Recv, "recv_expected": p.RecvExpected, "recv_got": p.RecvGot, "src_expected": p.SrcExpected, "src_got": p.SrcGot, "fated": p.Fated, "lost": p.Lost}
+		e := map[string]any{"id": p.ID, "active": p.CarriesOut(), "dead": p.Dead, "rtt_ms": p.MinRTT.Milliseconds(), "sent": p.Sent, "received": p.Recv}
 		if p.Known {
 			e["loss"] = p.Loss
-			e["loss_samples"] = p.On
-		}
-		if p.RecvKnown {
-			e["recv_loss"] = p.RecvLoss
 		}
 		if p.InKnown {
 			e["loss_in"] = p.LossIn
@@ -238,6 +231,18 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 	if c, ok := cli.(interface{ inEffect() *effect }); ok {
 		eff = c.inEffect()
 	}
+	beside := cfgPath // the lists of the rules are found beside it
+	if cfgPath == "" && eff != nil {
+		beside = eff.beside
+	}
+	_, elsewhere := cli.(runsElsewhere)
+	valid := func(d *conf.Doc) error {
+		err := validateYamabikoDoc(d)
+		if err == nil && elsewhere { // with an adapter of the system's
+			_, err = prepareForSystem(d)
+		}
+		return err
+	}
 	status := func() map[string]any {
 		active, exits, twins := "", exits, map[string]string(nil)
 		if i := cli.ActiveServer(); i >= 0 && i < len(exits) {
@@ -327,7 +332,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 	reloadNames := func(d *conf.Doc) string {
 		rulesMu.Lock()
 		defer rulesMu.Unlock()
-		rules, err := nameRules(d, cfgPath)
+		rules, err := nameRules(d, beside)
 		if err != nil {
 			return "; the rules about names were NOT applied: " + err.Error()
 		}
@@ -353,14 +358,17 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 	}
 	// takes has the run go by a configuration that was just written, and says what came of it.
 	takes := func(w http.ResponseWriter, d *conf.Doc) string {
+		if elsewhere { // what goes by it is given it by whoever keeps the file, and says itself
+			return ""
+		}
 		if eff == nil {
-			return "restart yamabiko to go by it" + reloadNames(d)
+			return ": restart yamabiko to go by it" + reloadNames(d)
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)) // it may be thousands of routes
 		left := eff.take(d)
-		note := "in effect"
+		note := ": in effect"
 		if len(left.restart) > 0 {
-			note = "in effect, but once yamabiko starts again for " + strings.Join(left.restart, ", ")
+			note = ": in effect, but once yamabiko starts again for " + strings.Join(left.restart, ", ")
 		}
 		if left.problem != "" {
 			note += "; not as saved: " + left.problem
@@ -397,6 +405,16 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		name := r.URL.Query().Get("exit")
 		// ?lane= sets that lane to the node, and not the exit in use.
 		if lane := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lane"))); lane != "" {
+			if elsewhere {
+				configMu.Lock()
+				defer configMu.Unlock()
+				if err := setLaneInConfig(cfgPath, lane, name); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
 			lm, ok := cli.(laneMover)
 			if !ok {
 				http.Error(w, "this run has no lanes", http.StatusBadRequest)
@@ -470,7 +488,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			// the next run can start on: nodes each have their own password
 			// and transport, so moving between them is a restart. Record the
 			// choice and say that it waits for one (202).
-			if cfgPath == "" || goesInside(name) {
+			if cfgPath == "" || goesInside(name) && !elsewhere {
 				http.Error(w, "unknown exit "+name, http.StatusBadRequest)
 				return
 			}
@@ -521,11 +539,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if err := validateYamabikoDoc(d); err != nil {
+			if err := valid(d); err != nil {
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if _, err := nameRules(d, cfgPath); err != nil { // lists are found beside the file
+			if _, err := nameRules(d, beside); err != nil {
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -546,7 +564,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			fmt.Fprintf(w, "saved %d bytes to %s: %s", len(b), cfgPath, note)
+			fmt.Fprintf(w, "saved %d bytes to %s%s", len(b), cfgPath, note)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -598,11 +616,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if err := validateYamabikoDoc(d); err != nil {
+			if err := valid(d); err != nil {
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if _, err := nameRules(d, cfgPath); err != nil {
+			if _, err := nameRules(d, beside); err != nil {
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -615,11 +633,32 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			}
 			note := takes(w, d)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			fmt.Fprintf(w, "saved %d bytes to %s: %s", len(toml), cfgPath, note)
+			fmt.Fprintf(w, "saved %d bytes to %s%s", len(toml), cfgPath, note)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+	if cfgPath == "" && eff != nil {
+		// The configuration is kept by the program that this run is part of, which hands on one that has
+		// changed. Nothing is written.
+		mux.HandleFunc("POST /take", func(w http.ResponseWriter, r *http.Request) {
+			b, err := readLimited(r.Body, 1<<20)
+			var d *conf.Doc
+			if err == nil {
+				d, err = conf.Parse(b)
+			}
+			if err == nil {
+				err = valid(d)
+			}
+			if err != nil {
+				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			configMu.Lock()
+			defer configMu.Unlock()
+			_, _ = io.WriteString(w, strings.TrimPrefix(takes(w, d), ": "))
+		})
+	}
 	// GET: the subscription the config remembers. POST: fetch it (?url= or the
 	// body names it; with neither, the remembered one is fetched again) and
 	// replace the nodes it gave before with the ones it gives now.
@@ -691,7 +730,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			http.Error(w, "composed config invalid: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if err := validateYamabikoDoc(d2); err != nil {
+		if err := valid(d2); err != nil {
 			http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -699,7 +738,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		note := fmt.Sprintf("%d nodes from the subscription, %d in all (%d before): %s",
+		note := fmt.Sprintf("%d nodes from the subscription, %d in all (%d before)%s",
 			len(nodes), len(f.Nodes), before, takes(w, d2))
 		if dropped != "" {
 			note += fmt.Sprintf(". The exit to start on, %q, is no longer listed: yamabiko will start on the first node", dropped)
@@ -767,11 +806,17 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if cfgPath == "" {
+		var d *conf.Doc
+		var err error
+		switch {
+		case cfgPath != "":
+			d, err = conf.ParseFile(cfgPath)
+		case eff != nil:
+			d = eff.now()
+		default:
 			http.Error(w, "no config file", http.StatusNotFound)
 			return
 		}
-		d, err := conf.ParseFile(cfgPath)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -780,6 +825,9 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
+		}
+		if elsewhere || cfgPath == "" { // a phone's
+			overUDP(targets)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 		defer cancel()

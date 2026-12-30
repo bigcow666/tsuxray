@@ -552,6 +552,7 @@ func main() {
 			anew.Fatalf("tsubasa-tun: route setup: %v", err)
 		}
 		defer routes.Close()
+		routes.AnswerBack()
 		v4, v6, _ := netcfg.TunAddrs(*tunAddr) // checked when the adapter was set up
 		defer netcfg.Shelter(dev.Name(), v4.Addr(), v6.Addr())()
 		log.Printf("tsubasa-tun: routing %v through %s", cidrs, dev.Name())

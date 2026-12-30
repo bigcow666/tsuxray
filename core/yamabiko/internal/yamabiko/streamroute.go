@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
@@ -68,6 +69,7 @@ type streamRouter struct {
 	udp    bool // UDP goes as datagrams on streams
 	http3  bool // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
 	toApps func([]byte) error
+	onVN   func(netip.Addr) // VN refusal counter/log hook (Android); nil on desktop
 	// before are those that see what is for the tunnel first, and so the answers to questions.
 	before relay.Routers
 	own    netip.Prefix // the adapter's network: what is for it goes as packets, from this end's own address
@@ -77,6 +79,13 @@ type streamRouter struct {
 	// tunnel: an address of this machine's other interfaces. nil: of none.
 	stray   func(netip.Addr) bool
 	gateway bool // other machines' traffic comes in too, and none is
+
+	// stand is what an address stands for that a program was given for a name (standin.go); nil: none does.
+	stand standsFor
+	// elsewhere says of an address that a connection to it does not go as a stream from here, and
+	// system opens one that does not, as the system does a program's.
+	elsewhere func(netip.Addr) bool
+	system    netstack.Dialer
 
 	mu    sync.Mutex
 	flows map[flowKey]*flowState
@@ -289,11 +298,38 @@ func (r *streamRouter) synthEligible(pkt []byte, k flowKey) bool {
 }
 
 // placedOpener is an opener with more than one client behind it: openerTo is
-// the one a connection to addr goes by, and openerOf the one that pkt does, which is of
-// none; nil when there is none to carry it.
+// the one a connection to addr goes by, openerOf the one that pkt does, which is of
+// none, and openerBy the one of a lane; nil when there is none to carry it.
 type placedOpener interface {
 	openerTo(addr netip.Addr) relay.Transport
 	openerOf(pkt []byte) relay.Transport
+	openerBy(lane string) relay.Transport
+}
+
+// openerAt is the client that a connection to dst goes by, nil where nobody carries it.
+func (r *streamRouter) openerAt(dst netip.Addr) any {
+	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerTo(dst) })
+}
+
+func (r *streamRouter) openerFor(which func(placedOpener) relay.Transport) any {
+	b := r.opener.Load()
+	if b == nil {
+		return nil
+	}
+	if p, ok := b.streamOpener.(placedOpener); ok {
+		if t := which(p); t != nil {
+			return t
+		}
+		return nil
+	}
+	return b.streamOpener
+}
+
+// takesNames says whether a connection by a lane can begin by a name.
+func (r *streamRouter) takesNames(lane string) bool {
+	tcp, _ := r.takes()
+	o, ok := r.openerFor(func(p placedOpener) relay.Transport { return p.openerBy(lane) }).(namedOpener)
+	return tcp && ok && o.NamesAvailable()
 }
 
 // wayTo is where a connection to addr goes (bookedDialer).
@@ -309,16 +345,10 @@ func (r *streamRouter) wayTo(addr string) flows.Way {
 // available says whether a new connection to dst goes as a stream: whether
 // the client that has it carries them.
 func (r *streamRouter) available(udp bool, dst netip.Addr) bool {
-	b := r.opener.Load()
-	if b == nil || r.within(dst) {
+	if r.within(dst) {
 		return false
 	}
-	var o any = b.streamOpener
-	if p, ok := o.(placedOpener); ok {
-		if o = p.openerTo(dst); o == nil {
-			return false // nobody carries it: it goes on as a packet, to be refused
-		}
-	}
+	o := r.openerAt(dst) // nobody: it goes on as a packet, to be refused
 	if udp {
 		d, ok := o.(datagramOpener)
 		return r.udp && ok && d.DatagramsAvailable()
@@ -344,28 +374,39 @@ func (r *streamRouter) within(dst netip.Addr) bool {
 }
 
 // ask has the exit that a question about a name goes by ask it itself, and says whether it does.
+func (r *streamRouter) ask(k flowKey, pkt []byte) bool {
+	if _, udp := r.takes(); !udp || r.within(k.dst.Addr()) {
+		return false
+	}
+	return r.asks(k, pkt)
+}
+
+// askFor has a question of the names desk's own asked so, whatever goes as streams.
+func (r *streamRouter) askFor(pkt []byte) {
+	if k, ok := udpFlow(pkt); ok {
+		r.asks(k, pkt)
+	}
+}
+
 // askOpener is ask's guard, shared with the android router's DNS
 // retry (3856): a question is only tracked for retransmission
-// when this path would actually carry the retransmit.
+// when this path would actually carry the retransmit. It asks
+// openerFor the same way asks does, so the two cannot disagree
+// about which exit (if any) would carry it.
 func (r *streamRouter) askOpener(k flowKey, pkt []byte) (datagramOpener, bool) {
-	b := r.opener.Load()
-	if _, udp := r.takes(); !udp || b == nil || r.within(k.dst.Addr()) {
+	if _, udp := r.takes(); !udp || r.within(k.dst.Addr()) {
 		return nil, false
 	}
-	var o any = b.streamOpener
-	if p, ok := o.(placedOpener); ok {
-		o = p.openerOf(pkt)
-	}
-	d, ok := o.(datagramOpener)
+	d, ok := r.openerFor(func(p placedOpener) relay.Transport { return p.openerOf(pkt) }).(datagramOpener)
 	if !ok || !d.DatagramsAvailable() {
 		return nil, false
 	}
 	return d, true
 }
 
-func (r *streamRouter) ask(k flowKey, pkt []byte) bool {
-	d, ok := r.askOpener(k, pkt)
-	if !ok {
+func (r *streamRouter) asks(k flowKey, pkt []byte) bool {
+	d, ok := r.openerFor(func(p placedOpener) relay.Transport { return p.openerOf(pkt) }).(datagramOpener)
+	if !ok || !d.DatagramsAvailable() {
 		return false
 	}
 	_, q, _ := behindIP(pkt)
@@ -401,7 +442,16 @@ func (r *streamRouter) unreached(dst netip.Addr) bool {
 
 // DialContext opens a stream for a connection the engine terminated, or for
 // datagrams for a UDP flow it did.
-func (r *streamRouter) DialContext(_ context.Context, network, addr string) (net.Conn, error) {
+func (r *streamRouter) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if at, err := netip.ParseAddrPort(addr); err == nil && r.stand != nil {
+		if s, ok := r.stand(at.Addr()); ok {
+			return r.toItsName(ctx, network, s, at)
+		}
+	}
+	return r.opens(network, addr)
+}
+
+func (r *streamRouter) opens(network, addr string) (net.Conn, error) {
 	b := r.opener.Load()
 	if b == nil {
 		return nil, errors.New("yamabiko: no streams for " + network)
@@ -468,8 +518,12 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 		}
 		if k.udp && !r.http3 && r.toApps != nil && r.available(false, k.dst.Addr()) {
 			if no := noHTTP3(pkt); no != nil {
+				onVN := r.onVN
 				r.mu.Unlock()
 				_ = r.toApps(no)
+				if onVN != nil {
+					onVN(k.dst.Addr())
+				}
 				return false
 			}
 		}

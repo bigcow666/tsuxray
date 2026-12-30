@@ -125,17 +125,43 @@ jobs:
       - name: yamabiko as a service of the Mac
         if: ${{ !cancelled() }}
         run: sudo sh tools/macos/e2e-service.sh "$RUNNER_TEMP/mac"
-      # yamabiko as a VPN (mobile/vpn): the application and its packet tunnel
-      # extension, compiled for a phone and not signed. This is all a build
-      # machine can do with them: a simulator has no VPN services, and a
-      # phone takes a signed build alone.
+      # yamabiko as a VPN (mobile/vpn), the desktop's panel in an application. A
+      # simulator has no VPN: the tunnel runs in the application there, and it is
+      # gone through as a finger would, against an exit on this machine.
+      - name: the VPN application, gone through in a simulator
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: |
+          brew install xcodegen ldid
+          mkdir -p mobile/vpn/Frameworks
+          cp -R Yamabiko.xcframework mobile/vpn/Frameworks/
+          sh mobile/vpn/panel.sh debug
+          go build -o "$RUNNER_TEMP/vpnexit" ./mobile/trial/tool/trialexit
+          "$RUNNER_TEMP/vpnexit" -listen 127.0.0.1:15301 -password only-for-this-run > "$RUNNER_TEMP/vpnexit.log" 2>&1 &
+          trap "kill $! 2> /dev/null" EXIT
+          cd mobile/vpn
+          xcodegen generate
+          UDID=$(xcrun simctl list devices available | grep -m1 'iPhone' | grep -oE '[0-9A-F]{8}-[0-9A-F-]{27}')
+          went=0
+          TEST_RUNNER_LINK="tsubasa://only-for-this-run@127.0.0.1:15301#here" \
+            xcodebuild test -project YamabikoVPN.xcodeproj -scheme Look -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO -derivedDataPath build/look -resultBundlePath look.xcresult \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO > look.log 2>&1 || went=$?
+          grep -E "error:|passed|failed" look.log | cut -c1-600 | head -30
+          xcrun xcresulttool export attachments --path look.xcresult --output-path "$RUNNER_TEMP/look" || true
+          exit $went
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: vpn-on-simulator
+          path: ${{ runner.temp }}/look
+      # And with its packet tunnel extension, compiled for a phone and not
+      # signed: a phone takes a signed build alone.
       - name: the VPN application and its tunnel extension, compiled
         if: ${{ !cancelled() }}
         working-directory: mobile/vpn
         run: |
-          brew install xcodegen ldid
-          mkdir -p Frameworks
-          cp -R ../../Yamabiko.xcframework Frameworks/
+          sh panel.sh release
           xcodegen generate
           xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \

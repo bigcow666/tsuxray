@@ -31,14 +31,17 @@ if len(set(keys)) != len(keys):
 
 labels = json.loads((root / "scripts/labels.json").read_text())
 # 身份/App 管理键不进参数表 (节点表单/开关另有入口)
-skip = {"password", "server", "tun-addr", "tun", "exits", "active",
+skip = {"password", "via-password", "server", "tun-addr", "tun", "exits", "active",
         "control", "control-token", "nodes",
         "subscription.url", "subscription.updated", "subscription.nodes",
         "android.mode", "android.rules", "android.smart-domains",
         "android.direct-domains",
         "fec.enabled", "cc.enabled", "obfs.enabled", "streams.tcp",
         "streams.udp", "transport", "socks-listen", "route.domestic",
-        "route.refresh"}
+        "route.refresh",
+        # 死键/桌面专属/身份类: 安卓参数表不暴露 (3868 口径)
+        "cc.compete", "tcp-sni", "tcp-insecure", "mode", "let-in",
+        "names.at-once", "mesh.dir", "mesh.find", "failover", "diag"}
 stale = skip - set(keys)
 if stale:
     sys.exit(f"错误: skip 名单有 knownKeys 里不存在的键 {sorted(stale)}, 名单过期先核对")
@@ -54,9 +57,10 @@ if suspect:
     sys.exit(f"错误: 疑似身份/App 管理键 {suspect} 不在 skip 名单, 人工确认后再跑")
 
 rows = []
-for k in keys:
-    if k in skip:
-        continue
+# 参数表顺序以 labels.json 为准 (人工排版), 无标签新键按 knownKeys 顺序追加
+ordered = [k for k in labels if k in keys and k not in skip]
+ordered += [k for k in keys if k not in skip and k not in labels]
+for k in ordered:
     lab = labels.get(k, {})
     t = lab.get("type", "s")
     if t not in "sbifl r".replace(" ", ""):

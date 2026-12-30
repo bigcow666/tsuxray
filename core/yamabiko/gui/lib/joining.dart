@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
 import 'main.dart';
@@ -138,12 +139,6 @@ String? atPort(String typed, {int? orElse = 15300}) {
   return a == null || port == null || port < 1 || port > 65535 ? null : t;
 }
 
-const mono = TextStyle(
-    fontSize: 12,
-    height: 1.4,
-    fontFamily: 'Consolas',
-    fontFamilyFallback: ['Menlo', 'monospace']);
-
 /// A machine's name, which is a part of an address.
 class NameField extends StatelessWidget {
   final TextEditingController controller;
@@ -155,7 +150,7 @@ class NameField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = controller.text;
-    return TextField(
+    return Field(
         controller: controller,
         onChanged: (_) => changed(),
         inputFormatters: [
@@ -219,9 +214,9 @@ class _CopyButtonState extends State<CopyButton> {
 class Beginning extends StatefulWidget {
   final Api api;
 
-  /// A line to come in by at once, pasted where yamabiko was not running yet; and
-  /// what is told that it was taken from there.
-  final String? line;
+  /// A line to come in by, and whether at once: one pasted where yamabiko was
+  /// not running yet; and what is told that it was taken from there.
+  final (String, bool)? line;
   final VoidCallback? onTaken;
   const Beginning(this.api, {super.key, this.line, this.onTaken});
 
@@ -238,13 +233,24 @@ class _BeginningState extends State<Beginning> {
   @override
   void initState() {
     super.initState();
+    _take();
+  }
+
+  @override
+  void didUpdateWidget(Beginning old) {
+    super.didUpdateWidget(old);
+    if (widget.line != old.line) _take();
+  }
+
+  void _take() {
     if (widget.line == null) return;
-    _line.text = widget.line!.trim();
+    final (line, now) = widget.line!;
+    _line.text = line.trim();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       widget.onTaken?.call();
       // Without a name that can be one here a person is to give it first.
-      if (NameField.good(_name.text)) _join();
+      if (now && NameField.good(_name.text)) _join();
     });
   }
 
@@ -292,9 +298,7 @@ class _BeginningState extends State<Beginning> {
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(title,
                 style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
-                    color: context.ink)),
+                    fontSize: 16, fontWeight: heavy, color: context.ink)),
             const SizedBox(height: 4),
             Text(about,
                 style: TextStyle(
@@ -305,7 +309,7 @@ class _BeginningState extends State<Beginning> {
         );
     final comes = half(tr('Join'),
         tr('Paste an invitation from another machine, or a share.'), [
-      TextField(
+      Field(
           key: const ValueKey('net-line'),
           controller: _line,
           minLines: 3,
@@ -351,7 +355,9 @@ class _BeginningState extends State<Beginning> {
                         Expanded(flex: 2, child: begins),
                       ]),
                 )
-              : Column(children: [comes, const Divider(height: 1), begins]),
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [comes, const Divider(height: 1), begins]),
         );
       }),
       if (_error != null)
@@ -516,12 +522,12 @@ class _InviteDialogState extends State<InviteDialog> {
 
   Widget _address() => Padding(
         padding: const EdgeInsets.only(top: 4, bottom: 12),
-        child: TextField(
+        child: Field(
             key: const ValueKey('invite-at'),
             controller: _at,
             autofocus: true,
             onChanged: (_) => setState(() {}),
-            onSubmitted: (_) => _placed ? _ask() : null,
+            onFieldSubmitted: (_) => _placed ? _ask() : null,
             decoration: InputDecoration(
                 isDense: true,
                 labelText: tr('IP address'),
@@ -660,7 +666,7 @@ class Ticket extends StatelessWidget {
                         style: TextStyle(
                             fontSize: 19,
                             height: 1.2,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: heavy,
                             color: ink)),
                     const SizedBox(height: 6),
                     Text(tr('for one machine'),
@@ -926,7 +932,7 @@ class _MachineDialogState extends State<MachineDialog> {
                 if (_locked)
                   part(
                       tr('Network key'),
-                      TextField(
+                      Field(
                           key: const ValueKey('machine-key'),
                           controller: _key,
                           obscureText: true,
@@ -1118,29 +1124,35 @@ class _ComingsState extends State<Comings> {
                       child: Text(tr('Withdraw'))),
               ]),
             ),
-          Row(children: [
-            if (widget.net.admits)
-              FilledButton.icon(
-                  key: const ValueKey('net-add'),
-                  onPressed: () => showDialog<void>(
-                      context: context,
-                      builder: (_) => InviteDialog(widget.api)),
-                  icon: const Icon(Icons.add, size: 18),
-                  label: Text(tr('Add a machine'))),
-            const SizedBox(width: 8),
-            OutlinedButton(
-                key: const ValueKey('receive'),
-                onPressed: () => showDialog<void>(
-                    context: context,
-                    builder: (_) =>
-                        ReceiveDialog(widget.api, widget.net.here!.name)),
-                child: Text(tr('Receive a share'))),
-            const Spacer(),
-            TextButton(
-                key: const ValueKey('net-leave'),
-                onPressed: _leaving ? null : _leave,
-                child: Text(tr('Leave network'))),
-          ]),
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                runSpacing: 8,
+                children: [
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    if (widget.net.admits)
+                      FilledButton.icon(
+                          key: const ValueKey('net-add'),
+                          onPressed: () => showDialog<void>(
+                              context: context,
+                              builder: (_) => InviteDialog(widget.api)),
+                          icon: const Icon(Icons.add, size: 18),
+                          label: Text(tr('Add a machine'))),
+                    OutlinedButton(
+                        key: const ValueKey('receive'),
+                        onPressed: () => showDialog<void>(
+                            context: context,
+                            builder: (_) => ReceiveDialog(
+                                widget.api, widget.net.here!.name)),
+                        child: Text(tr('Receive a share'))),
+                  ]),
+                  TextButton(
+                      key: const ValueKey('net-leave'),
+                      onPressed: _leaving ? null : _leave,
+                      child: Text(tr('Leave network'))),
+                ]),
+          ),
           if (_error != null)
             Padding(
                 padding: const EdgeInsets.only(top: 6),

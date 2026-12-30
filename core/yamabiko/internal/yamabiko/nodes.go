@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -283,16 +284,11 @@ func startOnNode(cfgPath, name string) (note string, code int, err error) {
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
-	nodes, err := nodesFromDoc(d)
-	if err != nil {
+	if _, err := nodesFromDoc(d); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
-	found := goesInside(name) || name == "" && noExit(d)
-	for _, n := range nodes {
-		if n.Name == name {
-			found = true
-		}
-	}
+	all, _, _ := checkTargets(d) // the nodes, or without any the exits
+	found := goesInside(name) || name == "" && noExit(d) || slices.ContainsFunc(all, func(n subscribe.Node) bool { return n.Name == name })
 	if !found {
 		return "", http.StatusBadRequest, fmt.Errorf("unknown exit %s", name)
 	}

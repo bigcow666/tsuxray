@@ -176,24 +176,10 @@ type snapshot struct {
 	MaxWire   int     `json:"max_wire"`
 	Delivered uint64  `json:"delivered"`
 	Recovered uint64  `json:"recovered"`
-	// PeerSent: official scorecard denominator, datagrams only
-	// (streams not counted). 3830 read-only exposure.
-	PeerSent uint64 `json:"peer_sent"`
-	// Downlink source account; present only when the core keeps one
-	// (DlOK), so the panel falls back honestly instead of reading 0s.
-	DlExpected  *uint64 `json:"dl_expected,omitempty"`
-	DlDirect    *uint64 `json:"dl_direct,omitempty"`
-	DlRecovered *uint64 `json:"dl_recovered,omitempty"`
-	DlMissing   *uint64 `json:"dl_missing,omitempty"`
-	// The stream connection's counters (see relay.Stats).
-	StreamSent    uint64    `json:"stream_sent"`
-	StreamLost    uint64    `json:"stream_lost"`
-	StreamRebuilt uint64    `json:"stream_rebuilt"`
-	StreamLossPct float64   `json:"stream_loss_pct"`
-	BytesUp       uint64    `json:"bytes_up"`
-	BytesDown     uint64    `json:"bytes_down"`
-	Secured       bool      `json:"secured"`
-	Hops          []hopJSON `json:"hops,omitempty"`
+	BytesUp   uint64    `json:"bytes_up"`
+	BytesDown uint64    `json:"bytes_down"`
+	Secured   bool      `json:"secured"`
+	Hops      []hopJSON `json:"hops,omitempty"`
 }
 
 func ms(d time.Duration) float64       { return float64(d) / float64(time.Millisecond) }
@@ -203,17 +189,8 @@ func jsonSnapshot(s relay.Stats, hs []link.HopStatus) snapshot {
 	out := snapshot{
 		RTTms: ms(s.LastRTT), MinRTTms: ms(s.MinRTT), BtlBwMbps: mbps(s.BtlBw),
 		LossPct: s.Loss * 100, WindowLo: s.Window.Lo, WindowHi: s.Window.Hi,
-		MaxWire: s.MaxWire, Delivered: s.Delivered, Recovered: s.Recovered, PeerSent: s.PeerSent,
-		StreamSent: s.StreamSent,
-		StreamLost: s.StreamLost, StreamRebuilt: s.StreamRebuilt,
-		StreamLossPct: s.StreamLoss * 100,
-		BytesUp:       s.BytesUp, BytesDown: s.BytesDown, Secured: s.Secured,
-	}
-	if s.DlOK {
-		out.DlExpected = &s.DlExpected
-		out.DlDirect = &s.DlDirect
-		out.DlRecovered = &s.DlRecovered
-		out.DlMissing = &s.DlMissing
+		MaxWire: s.MaxWire, Delivered: s.Delivered, Recovered: s.Recovered,
+		BytesUp: s.BytesUp, BytesDown: s.BytesDown, Secured: s.Secured,
 	}
 	for _, h := range hs {
 		out.Hops = append(out.Hops, hopJSON{
@@ -242,10 +219,6 @@ func prometheus(s relay.Stats, hs []link.HopStatus) string {
 	// counters
 	b.WriteString("# TYPE tsubasa_delivered_total counter\ntsubasa_delivered_total " + strconv.FormatUint(s.Delivered, 10) + "\n")
 	b.WriteString("# TYPE tsubasa_recovered_total counter\ntsubasa_recovered_total " + strconv.FormatUint(s.Recovered, 10) + "\n")
-	b.WriteString("# TYPE tsubasa_stream_sent_total counter\ntsubasa_stream_sent_total " + strconv.FormatUint(s.StreamSent, 10) + "\n")
-	b.WriteString("# TYPE tsubasa_stream_lost_total counter\ntsubasa_stream_lost_total " + strconv.FormatUint(s.StreamLost, 10) + "\n")
-	b.WriteString("# TYPE tsubasa_stream_rebuilt_total counter\ntsubasa_stream_rebuilt_total " + strconv.FormatUint(s.StreamRebuilt, 10) + "\n")
-	g("stream_loss_ratio", "share of stream packets lost lately, sender-side", s.StreamLoss)
 	b.WriteString("# HELP tsubasa_app_bytes_total the application's bytes through the tunnel\n# TYPE tsubasa_app_bytes_total counter\n")
 	b.WriteString(`tsubasa_app_bytes_total{direction="up"} ` + strconv.FormatUint(s.BytesUp, 10) + "\n")
 	b.WriteString(`tsubasa_app_bytes_total{direction="down"} ` + strconv.FormatUint(s.BytesDown, 10) + "\n")

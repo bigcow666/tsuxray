@@ -136,58 +136,33 @@ class _LogsViewState extends State<LogsView> with Follow {
   @override
   Widget build(BuildContext context) {
     final shown = _shown;
-    final mono = TextStyle(
-        fontFamily: 'Consolas',
-        fontFamilyFallback: const [
-          'Cascadia Mono',
-          'DejaVu Sans Mono',
-          'monospace'
-        ],
-        fontSize: 12,
-        height: 1.45,
-        color: context.ink);
+    final said = mono.copyWith(height: 1.45, color: context.ink);
     return Keys(
       find: _filterFocus,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(28, 0, 28, 20),
+        padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 20),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          BarHeading(tr('Log'),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text(
-                    _error != null
-                        ? tr('no contact')
-                        : (shown.length == _lines.length
-                            ? (_lines.length == 1
-                                ? tr('1 line')
-                                : tr('{n} lines', {'n': _lines.length}))
-                            : tr('{shown} of {n} lines',
-                                {'shown': shown.length, 'n': _lines.length})),
-                    key: const ValueKey('log-count'),
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: _error != null
-                            ? context.stopped
-                            : context.inkSoft)),
-                const SizedBox(width: 14),
-                SizedBox(
-                  width: 220,
-                  height: 34,
-                  child: TextField(
-                    key: const ValueKey('log-filter'),
-                    controller: _filter,
-                    focusNode: _filterFocus,
-                    onChanged: (_) => setState(() {}),
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                        isDense: true,
-                        prefixIcon: const Icon(Icons.search, size: 16),
-                        prefixIconConstraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 0),
-                        hintText: tr('Find in the log'),
-                        contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 8)),
-                  ),
-                ),
+          FindHeading(tr('Log'),
+              said: Text(
+                  _error != null
+                      ? tr('no contact')
+                      : (shown.length == _lines.length
+                          ? (_lines.length == 1
+                              ? tr('1 line')
+                              : tr('{n} lines', {'n': _lines.length}))
+                          : tr('{shown} of {n} lines',
+                              {'shown': shown.length, 'n': _lines.length})),
+                  key: const ValueKey('log-count'),
+                  style: TextStyle(
+                      fontSize: 12,
+                      color:
+                          _error != null ? context.stopped : context.inkSoft)),
+              field: const ValueKey('log-filter'),
+              find: _filter,
+              focus: _filterFocus,
+              hint: tr('Find in the log'),
+              changed: () => setState(() {}),
+              more: [
                 const SizedBox(width: 8),
                 FilterChip(
                   label: Text(tr('Follow')),
@@ -206,7 +181,7 @@ class _LogsViewState extends State<LogsView> with Follow {
                       : () => Clipboard.setData(ClipboardData(
                           text: shown.map((l) => l.text).join('\n'))),
                 ),
-              ])),
+              ]),
           Expanded(
             child: Container(
               width: double.infinity,
@@ -249,7 +224,7 @@ class _LogsViewState extends State<LogsView> with Follow {
                                             TextStyle(color: context.inkFaint)),
                                   TextSpan(text: rest),
                                 ]),
-                                style: mono);
+                                style: said);
                           },
                         ),
                       ),

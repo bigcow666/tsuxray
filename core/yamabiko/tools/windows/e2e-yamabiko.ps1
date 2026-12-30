@@ -9,7 +9,8 @@
 # through it and the panel is told whose the packet was (GET /flows), that
 # settings are in effect as they are saved, on what is open, that it
 # stops, also while it waits, with the routes and the adapter gone, and that
-# the run after one that was killed takes out what that left.
+# the run after one that was killed takes out what that left, and that a site
+# opens at once by a name that nobody has asked for.
 # Usage: tools/windows/e2e-yamabiko.ps1 DIR  (DIR holds yamabiko.exe,
 # wintun.dll and trialexit.exe)
 param([Parameter(Mandatory)][string]$Dir, [string]$Tun = 'yamabiko0')
@@ -90,8 +91,13 @@ try {
 	# killed, and what the next run makes of what it left
 	(Get-Content "$T\y.toml") -replace 'active = "first"', 'active = "second"' | Set-Content -Encoding ascii "$T\y.toml"
 	Up; Until 'split tunnel, third run' 30 { (By 203.0.113.5) -eq $Tun } | Out-Null; $script:y.Kill(); $script:y.WaitForExit(); Start-Sleep 1; Say "killed: $(Routes) routes left"
+	(Get-Content -Raw "$T\y.toml") -replace '(?m)^dns = \[\]', 'dns = ["203.0.113.53"]' -replace '(?m)^\[route\]', "[route]`r`nrules = [`"suffix,example.org,proxy`"]" -replace '(?m)^enabled = false', 'auto = false' | Set-Content -Encoding ascii "$T\y.toml"
 	Up; Until 'split tunnel after a killed run' 40 { (By 203.0.113.5) -eq $Tun -and (Routes) -eq $kept.Count } | Out-Null
 	if (-not (Select-String -Path "$T\y.log" -Pattern 'did not exit cleanly' -Quiet)) { Say 'NOTE: the log says nothing of what the killed run left' }
+	$script:n = 0; Until 'name that is answered at once, by an address that stands for it' 20 { $script:n++; $script:at = "$([Net.Dns]::GetHostAddresses("first$script:n.example.org")[0])"; $script:at -like '198.19.*' } | Out-Null
+	$w = [Diagnostics.Stopwatch]::StartNew(); $p = [Net.WebClient]::new().DownloadData('http://second.example.org/'); $ms = $w.ElapsedMilliseconds; if ($p.Length -ne 20MB) { Fail "the page of a name that is new is $($p.Length) bytes" }
+	Start-Sleep 2; Clear-DnsClientCache; $now = "$([Net.Dns]::GetHostAddresses("first$script:n.example.org")[0])"; if ($now -ne '203.0.113.50') { Fail "two seconds on the name has $now for its address" }
+	Say "a name that is new has $script:at at once, and $now two seconds on; the page of another was here in $ms ms"
 	try { Told '/quit' | Out-Null } catch { }; [void]$script:y.WaitForExit(20000); if (Routes) { Fail 'routes are left at the end' }; Say 'the run after a killed one cleaned up'
 	Say "the log on disk has $((Get-Content "$T\y.log").Count) lines"; Get-Content "$T\y.log" -TotalCount 40
 	Write-Host 'PASS'

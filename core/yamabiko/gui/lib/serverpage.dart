@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'afar.dart';
+import 'editing.dart';
 import 'flowspage.dart';
 import 'follow.dart';
 import 'journeys.dart';
@@ -56,19 +57,24 @@ class AfarBar extends StatelessWidget {
                 onPressed: onBack,
                 icon: Icon(Icons.arrow_back, color: on)),
             const SizedBox(width: 4),
-            ExitName(exitInside(name),
-                style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.4,
-                    color: on)),
-            const SizedBox(width: 16),
             Expanded(
-                child: Text(detail,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        fontSize: 12, color: on.withValues(alpha: 0.85)))),
+                child: Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                  ExitName(exitInside(name),
+                      style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: heavy,
+                          letterSpacing: 0.4,
+                          color: on)),
+                  Text(detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 12, color: on.withValues(alpha: 0.85))),
+                ])),
+            const SizedBox(width: 12),
             OutlinedButton.icon(
               key: const ValueKey('afar-restart'),
               onPressed: busy ? null : onRestart,
@@ -214,7 +220,7 @@ class _ServerViewState extends State<ServerView> {
       ),
       if (_error != null)
         Padding(
-            padding: const EdgeInsets.fromLTRB(28, 10, 28, 0),
+            padding: EdgeInsets.fromLTRB(context.side, 10, context.side, 0),
             child: Text(_error!,
                 style: TextStyle(fontSize: 12, color: context.stopped))),
       Expanded(
@@ -342,7 +348,7 @@ class _ServicePageState extends State<_ServicePage> with Follow {
             .where((j) => j.by == inside!.$2)
             .firstOrNull;
     return ListView(
-        padding: const EdgeInsets.fromLTRB(28, 0, 28, 28),
+        padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 28),
         children: [
           BarHeading(tr('Exit for its clients'),
               trailing: OutlinedButton.icon(
@@ -361,10 +367,10 @@ class _ServicePageState extends State<_ServicePage> with Follow {
                 color: context.board,
                 border: Border.all(color: context.lineColor)),
             child: a == null
-                ? const SizedBox(height: JourneyLine.height)
+                ? SizedBox(height: JourneyLine.height(context))
                 : a.out.isEmpty
                     ? SizedBox(
-                        height: JourneyLine.height,
+                        height: JourneyLine.height(context),
                         child: Align(
                             alignment: Alignment.centerLeft,
                             child: Text(tr('Direct, over its own connection.'),
@@ -373,7 +379,7 @@ class _ServicePageState extends State<_ServicePage> with Follow {
                     : Row(children: [
                         Expanded(
                             child: JourneyLine(
-                                widget.machine.name,
+                                context.narrow ? '' : widget.machine.name,
                                 way == null || way.legs.isEmpty
                                     ? [
                                         if (inside!.$2.isNotEmpty)
@@ -404,9 +410,11 @@ class _ServicePageState extends State<_ServicePage> with Follow {
         LayoutBuilder(
             builder: (context, box) => Row(children: [
                   Expanded(child: name),
-                  SizedBox(width: _rate, child: down),
-                  if (box.maxWidth > 420) SizedBox(width: _rate, child: up),
-                  if (box.maxWidth > 560) SizedBox(width: _all, child: all),
+                  SizedBox(width: context.letters(_rate), child: down),
+                  if (box.maxWidth > context.letters(420))
+                    SizedBox(width: context.letters(_rate), child: up),
+                  if (box.maxWidth > context.letters(560))
+                    SizedBox(width: context.letters(_all), child: all),
                 ]));
     Widget right(String text, [TextStyle? style]) => Text(text,
         textAlign: TextAlign.right,
@@ -646,7 +654,7 @@ class _ServerSettingsViewState extends State<ServerSettingsView> {
               onChanged: _canSet(s) ? (v) => _change(s, '$v') : null)
           : SizedBox(
               width: width,
-              child: TextFormField(
+              child: Field(
                 key: ValueKey('server:${s.name}#$_loads'),
                 initialValue: s.value,
                 enabled: _canSet(s),
@@ -682,7 +690,7 @@ class _ServerSettingsViewState extends State<ServerSettingsView> {
       child: Column(children: [
         Expanded(
           child: ListView(
-              padding: const EdgeInsets.fromLTRB(28, 0, 28, 20),
+              padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 20),
               children: [
                 Align(
                   alignment: Alignment.topLeft,
@@ -728,7 +736,7 @@ class _ServerSettingsViewState extends State<ServerSettingsView> {
                             SizedBox(
                               width: 220,
                               height: 34,
-                              child: TextField(
+                              child: Field(
                                 key: const ValueKey('server-find'),
                                 controller: _find,
                                 onChanged: (_) => setState(() {}),
@@ -757,7 +765,7 @@ class _ServerSettingsViewState extends State<ServerSettingsView> {
         ),
         if (_set.isNotEmpty || _trying != null || _said != null)
           Container(
-            padding: const EdgeInsets.fromLTRB(28, 10, 28, 12),
+            padding: EdgeInsets.fromLTRB(context.side, 10, context.side, 12),
             decoration: BoxDecoration(
                 color: context.board,
                 border: Border(top: BorderSide(color: context.rule))),
@@ -825,10 +833,8 @@ class _Plain extends StatelessWidget {
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(s.name,
-                  style: TextStyle(
+                  style: mono.copyWith(
                       fontSize: 13,
-                      fontFamily: 'Consolas',
-                      fontFamilyFallback: const ['Menlo', 'monospace'],
                       fontWeight: changed || s.value != s.usual
                           ? FontWeight.w700
                           : FontWeight.w400,
@@ -905,11 +911,7 @@ class _CommandsViewState extends State<CommandsView> {
     });
   }
 
-  static const _mono = TextStyle(
-      fontSize: 12.5,
-      height: 1.5,
-      fontFamily: 'Consolas',
-      fontFamilyFallback: ['Menlo', 'monospace']);
+  static final _mono = mono.copyWith(fontSize: 12.5, height: 1.5);
 
   @override
   Widget build(BuildContext context) {
@@ -917,7 +919,7 @@ class _CommandsViewState extends State<CommandsView> {
         ? widget.at.substring(0, widget.at.lastIndexOf(':'))
         : widget.at;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(28, 0, 28, 20),
+      padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 20),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         BarHeading(tr('Commands')),
         Row(children: [
@@ -926,13 +928,13 @@ class _CommandsViewState extends State<CommandsView> {
                   fontWeight: FontWeight.w700, color: context.ink)),
           const SizedBox(width: 10),
           Expanded(
-            child: TextField(
+            child: Field(
               key: const ValueKey('command'),
               controller: _line,
               style: _mono,
               autofocus: true,
               onChanged: (_) => setState(() {}),
-              onSubmitted: _run,
+              onFieldSubmitted: _run,
               decoration:
                   const InputDecoration(isDense: true, hintText: '-help'),
             ),

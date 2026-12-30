@@ -767,8 +767,7 @@ tsubasa-tun client ══ its session with the server, under its own password �
 In an emulated chain of two hops, each of 50 Mbit/s and 40 ms round trip, a
 download of 24 MB as a stream of a carried session, against the same session
 straight over one path with the two hops' delay and loss (Mbit/s; one or two
-runs each, on one machine that ran every end;
-`CARRIED_GRID=1 go test ./relay -run TestCarriedGrid -v` runs it):
+runs each, on one machine that ran every end):
 
 | loss on each hop | straight | carried, stream packets as any payload | carried, stream packets bare |
 |---|---|---|---|
@@ -1318,6 +1317,14 @@ routes are up a rule of its own, in nftables or iptables, turns such a packet aw
 machine's. Windows takes none by another interface anyway; for macOS and FreeBSD nothing is done
 yet.
 
+**Who comes from outside is answered by the way they came** (Linux, with nft). With all traffic led into
+the tunnel the answers to them went there too, and left from the server's network under this machine's
+address, which its provider does not let out: a page on a NAS behind a router, or SSH, was not to be reached
+from any network that goes by the tunnel. What was begun by the interface that this machine goes out by is
+marked in the kernel's record of connections, and its answers go by a table of routes with that way out
+alone, for IPv4 and IPv6, by this machine and by those behind it. It follows the way out, as when a line
+dials in again. A forwarded packet takes 6.0 µs with it and without, to within 0.06.
+
 ```sh
 # landing (becomes the internet egress; -streams is for yamabiko clients, whose TCP then goes as streams)
 TSUBASA_PASSWORD=… tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -streams -multi
@@ -1669,6 +1676,42 @@ downloads was 31.8 Mbit/s as streams and 16.5 Mbit/s as packets, measured a
 minute apart (1.0.0-rc.2 again). On two real paths with 1.0.0-rc.3, one flow
 each: 85 to 88 Mbit/s over a path of some 95 that lost nothing of its own,
 and 8.6 to 9.2 Mbit/s into hosts whose limiters pass some 9.
+
+**A name that is new costs no round trip of its own.** Before a program connects
+it asks a resolver for the name, and through a tunnel that is a round trip in which
+nothing else happens: one for a page whose site was visited lately, and three or four,
+one after another, for one of a site that is new. yamabiko's names desk keeps the answers
+it has seen and gives them again. For a name that was not asked for in the last hour it
+has none, and gives the program at once an address that stands for the name, good for one
+second, while the question goes on. The program connects to that, yamabiko ends the
+connection as it does any other, and opens a stream not to an address but to
+`dns:RESOLVER/NAME:PORT`. The server asks the resolver that the program asked, for the
+same, and connects to what it says: where the program would have connected a round trip
+later, over IPv4 as it would have, and seen by the site from the same address. When the
+program's own answer comes it is kept here, and whoever asks next has that.
+
+What is no connection, a call or a ping, waits for the answer as it would have, goes to the
+address in it, and what comes back comes from the one that the program knows. Where the
+server finds that the name has an address on a private network, or none, it connects to
+nothing and says so; the program's own answer decides then: a machine at home is connected
+to at home, a name that the resolver filters or that does not exist is a connection that is
+reset, and nobody else has heard of it. Not answered so are names that no rule and no probe
+has sent into the tunnel, those not under a suffix that names are given out under (a
+printer's), questions of a program that checks signatures, those for another resolver than
+`dns` has, those of a device that uses the machine as its gateway, which may send only its
+questions there, and the few names whose address somebody looks at and does not connect to.
+
+Pages of 100 KB over HTTPS between network namespaces, 100 ms there and back, medians of
+40, each name asked for the first time:
+
+| lost each way | waited for | answered at once | a name asked for before |
+|---|---|---|---|
+| nothing | 318 ms | 218 ms | 216 ms |
+| 5 % | 321 ms | 219 ms | 219 ms |
+| 20 % | 325 ms | 225 ms | 222 ms |
+
+Over a real line of 130 ms the front pages of 40 sites, twice, began 126 ms sooner (±8), at
+289 ms in place of 430, with the same answer from every one.
 
 **Browsers use TCP for what they would use HTTP/3 for.** HTTP/3 is UDP, and goes
 through the tunnel as packets: the site's rate control then works against the
@@ -2023,7 +2066,9 @@ to have the tunnel's interface beside that one, since within a zone it forwards.
 service of the host.) With `-gateway` a packet is then sent as if by a client, to
 end at the first router. If it does not leave the host, the log has a warning:
 nothing else would tell, since pages open all the same, by streams, while DNS,
-calls and games have no answer. All of it is taken back when the server ends.
+calls and games have no answer. The kernel says when the firewall is loaded anew, or
+empties its chains and fills them again, as a router's does whenever its line dials in, and the
+rules go in again. All of it is taken back when the server ends.
 Tried behind firewalld 2.3, ufw, and rules laid out as those that images of hosts
 come with; with the nft of Debian 11 to 13 and Ubuntu 20.04 to 24.04.
 

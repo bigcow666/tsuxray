@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os/exec"
 	"slices"
-	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/internal/command"
 )
@@ -20,7 +19,7 @@ func Shelter(tun string, own ...netip.Addr) (undo func()) {
 	if len(own) == 0 || validateInterfaceName(tun) != nil {
 		return func() {}
 	}
-	name := "tsubasa_shelter_" + strings.NewReplacer("-", "_", ".", "_").Replace(journalName(tun))
+	name := "tsubasa_shelter_" + nftName(tun)
 	return kept(func(again bool) (undo func()) {
 		var out []byte
 		_, err := exec.LookPath("nft")
@@ -29,17 +28,18 @@ func Shelter(tun string, own ...netip.Addr) (undo func()) {
 				return func() { _, _ = command.Run("nft", "delete", "table", "inet", name) }
 			}
 		}
+		var undos []func()
 		undo = func() {
-			for _, a := range own {
-				_, _ = command.Run(iptablesOf(a), undoRule(shelterRule(tun, a))...)
+			for _, undo := range undos {
+				undo()
 			}
 		}
-		undo() // those that a run that was killed has left
 		for _, a := range own {
-			if said, ierr := command.Run(iptablesOf(a), shelterRule(tun, a)...); ierr != nil {
+			takeOut, ierr := keepIptables(iptablesOf(a), shelterRule(tun, a))
+			if undos = append(undos, takeOut); ierr != nil {
 				undo()
 				if !again {
-					log.Printf("netcfg: who is on this machine's own network can speak to its address in the tunnel, %v: neither nft (%v %s) nor %s (%v %s) keeps that from it", a, err, bytes.TrimSpace(out), iptablesOf(a), ierr, bytes.TrimSpace(said))
+					log.Printf("netcfg: who is on this machine's own network can speak to its address in the tunnel, %v: neither nft (%v %s) nor %s (%v) keeps that from it", a, err, bytes.TrimSpace(out), iptablesOf(a), ierr)
 				}
 				return func() {}
 			}

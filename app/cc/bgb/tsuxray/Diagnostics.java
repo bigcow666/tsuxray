@@ -15,8 +15,8 @@ import java.util.Map;
 /** 临时监控: 按需10秒采样, 空闲不轮询。进程/线程CPU(%单核)+tun流量。 */
 public final class Diagnostics {
     /** 内部版本号: 10秒监控按钮与监控日志统一带它, 便于区分
-     *  同为 0.2.0.2 的本地包。改内部号时只改这一处。 */
-    public static final String INTERNAL_BUILD = "3856";
+     *  同为 0.2.0.6 的包 (内部标记 3868)。改内部号时只改这一处。 */
+    public static final String INTERNAL_BUILD = "3868";
 
     private Diagnostics() {}
 

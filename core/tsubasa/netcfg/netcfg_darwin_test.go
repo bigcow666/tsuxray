@@ -60,16 +60,14 @@ func TestTheAdapterOnMacOS(t *testing.T) {
 	}
 	t.Logf("adapter %s; default route by %s on %s", name, gw, wan)
 
-	undo, err := SetupSplitRoutes(allButTestNet, name, []*net.UDPAddr{{IP: net.IPv4(192, 0, 2, 77), Port: 1}, {IP: net.IPv4(127, 0, 0, 1), Port: 1}})
+	routes, err := NewRoutes(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	undone := false
-	defer func() {
-		if !undone {
-			undo()
-		}
-	}()
+	defer routes.Close()
+	if err := routes.Split(allButTestNet, []*net.UDPAddr{{IP: net.IPv4(192, 0, 2, 77), Port: 1}, {IP: net.IPv4(127, 0, 0, 1), Port: 1}}); err != nil {
+		t.Fatal(err)
+	}
 	if by := routeGoesBy(t, "203.0.113.5"); by != name {
 		t.Errorf("an address of the tunnel's goes by %q, want %s", by, name)
 	}
@@ -87,8 +85,7 @@ func TestTheAdapterOnMacOS(t *testing.T) {
 		}
 		sink()
 	}
-	undo()
-	undone = true
+	routes.Close()
 	if by := routeGoesBy(t, "203.0.113.5"); by == name {
 		t.Errorf("an address of the tunnel's still goes by %s after the routes were taken out", name)
 	}
@@ -159,16 +156,14 @@ func TestTheAdaptersIPv6OnMacOS(t *testing.T) {
 	if out, _ := run("ifconfig", name); !strings.Contains(out, "inet6 fd7d:9::2 ") {
 		t.Fatalf("the adapter has no fd7d:9::2:\n%s", out)
 	}
-	undo, err := SetupRoutes([]string{"198.51.100.0/24", "2001:db8:95::/48"}, name, nil)
+	routes, err := NewRoutes(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	undone := false
-	defer func() {
-		if !undone {
-			undo()
-		}
-	}()
+	defer routes.Close()
+	if err := routes.Into([]string{"198.51.100.0/24", "2001:db8:95::/48"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	routed := [][]string{{"10.125.0.77"}, {"-inet6", "fd7d:9::77"}, {"198.51.100.9"}, {"-inet6", "2001:db8:95::9"}}
 	for _, to := range routed {
 		if by := routeGoesBy(t, to...); by != name {
@@ -201,8 +196,7 @@ func TestTheAdaptersIPv6OnMacOS(t *testing.T) {
 		t.Errorf("the packet read is from %v to %v", src, dst)
 	}
 
-	undo()
-	undone = true
+	routes.Close()
 	for _, to := range routed[2:] {
 		if by := routeGoesBy(t, to...); by == name {
 			t.Errorf("%v still goes by %s after the routes were taken out", to, name)

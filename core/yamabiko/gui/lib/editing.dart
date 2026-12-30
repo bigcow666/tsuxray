@@ -46,17 +46,50 @@ Map<String, dynamic> withChanges(Map<String, dynamic> now,
   return out;
 }
 
-/// Ctrl+F (Cmd on a Mac) goes to a page's find field, and Ctrl+S saves it.
+/// A field. What it holds is a name, an address or a figure, which a phone is
+/// not to make words of.
+class Field extends TextFormField {
+  Field(
+      {super.key,
+      super.controller,
+      super.initialValue,
+      super.focusNode,
+      super.decoration,
+      super.keyboardType,
+      super.textCapitalization,
+      super.style,
+      super.textAlign,
+      super.autofocus,
+      super.readOnly,
+      super.obscureText,
+      super.enabled,
+      super.minLines,
+      super.maxLines,
+      super.expands,
+      super.maxLength,
+      super.inputFormatters,
+      super.onChanged,
+      super.onFieldSubmitted})
+      : super(
+            autocorrect: false,
+            enableSuggestions: false,
+            smartDashesType: SmartDashesType.disabled,
+            smartQuotesType: SmartQuotesType.disabled);
+}
+
+/// Ctrl+F (Cmd on a Mac or an iPad) goes to a page's find field, and Ctrl+S saves it.
 class Keys extends StatelessWidget {
   final FocusNode? find;
   final VoidCallback? save;
   final Widget child;
   const Keys({super.key, this.find, this.save, required this.child});
 
+  static final _apple = Platform.isMacOS || Platform.isIOS;
+
   @override
   Widget build(BuildContext context) {
-    SingleActivator on(LogicalKeyboardKey key) => SingleActivator(key,
-        control: !Platform.isMacOS, meta: Platform.isMacOS);
+    SingleActivator on(LogicalKeyboardKey key) =>
+        SingleActivator(key, control: !_apple, meta: _apple);
     return CallbackShortcuts(
       bindings: {
         if (find case final f?) on(LogicalKeyboardKey.keyF): f.requestFocus,

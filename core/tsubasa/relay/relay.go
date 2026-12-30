@@ -2700,25 +2700,7 @@ func (c *Client) Paths() []link.PathStat {
 	if l == nil {
 		return nil
 	}
-	out := l.Paths()
-	// Add the stream ledger's per-path direct/recovered split to the
-	// link's packet-mode source account (3836): disjoint by frame
-	// type, as in Stats' dl account.
-	c.streamMu.Lock()
-	cs := c.streams
-	c.streamMu.Unlock()
-	if cs != nil {
-		st := cs.conn.Stats()
-		for i := range out {
-			if int(out[i].ID) < len(st.DlPathDirect) {
-				d := st.DlPathDirect[out[i].ID]
-				r := st.DlPathRecovered[out[i].ID]
-				out[i].SrcGot += d
-				out[i].SrcExpected += d + r
-			}
-		}
-	}
-	return out
+	return l.Paths()
 }
 
 // describePaths is one line on a session's paths: which carry the traffic, and
@@ -2755,20 +2737,6 @@ type Stats struct {
 	MaxWire   int
 	Delivered uint64 // application datagrams handed up
 	Recovered uint64 // reconstructed by FEC (loss masked)
-	// PeerSent is the official scorecard denominator (report.Sample.Sent):
-	// datagrams the peer has sent, by the highest number of one that came.
-	// Streams resend what they lose and are not counted (card.go). Read-only
-	// display exposure (3830); transport does not read it back.
-	PeerSent uint64
-	// Downlink account (display only, formal graft): stream ledger
-	// plus link packet account, covering streams and packet mode.
-	// DlExpected == DlDirect + DlRecovered + DlMissing always;
-	// still-pending packets enter only when classified.
-	DlExpected, DlDirect, DlRecovered, DlMissing uint64
-	DlOK                                         bool
-	StreamSent                                   uint64
-	StreamLost, StreamRebuilt                    uint64
-	StreamLoss                                   float64
 	// The application's bytes that have gone into the tunnel and come out of it
 	// since the client started, across every session it has had.
 	BytesUp, BytesDown uint64
@@ -2780,30 +2748,7 @@ func (c *Client) Stats() Stats {
 	c.mu.Lock()
 	l := c.link
 	c.mu.Unlock()
-	streamSent, streamLost, streamRebuilt, streamLoss, sDirect, sRec, sMiss := c.streamCounters()
-	st := statsOf(l, c.up.Load(), c.down.Load())
-	st.StreamSent, st.StreamLost, st.StreamRebuilt, st.StreamLoss = streamSent, streamLost, streamRebuilt, streamLoss
-	// 3827: 3826 counted only packet-mode sources; streams carry the
-	// download, so the sparse packet account read 100%. Add the
-	// stream ledger (formal downlink.go) and derive expected as the
-	// sum, so the identity holds at every instant.
-	// The two accounts are disjoint by frame type (3828 review):
-	// the link account counts only TypeSource/TypeFecData packets,
-	// whose inner frames routeData accepts as Data/Frag alone --
-	// never TypeStream -- while the stream ledger counts only
-	// frames inside TypeStream packets. The one crossing was a
-	// packet-mode datagram: it arrives as EventData (link-counted)
-	// and handUp feeds it to Conn.Datagram, which no longer enters
-	// the stream ledger; an in-connection datagram frame is counted
-	// there alone. Where neither along nor FEC runs the link
-	// account is absent and packet-mode datagrams enter neither
-	// account, rather than being counted on arrival only.
-	st.DlDirect += sDirect
-	st.DlRecovered += sRec
-	st.DlMissing += sMiss
-	st.DlExpected = st.DlDirect + st.DlRecovered + st.DlMissing
-	st.DlOK = st.DlOK || st.DlExpected > 0
-	return st
+	return statsOf(l, c.up.Load(), c.down.Load())
 }
 
 // statsOf is those of a session, or of none, by which so many bytes have gone and come.
@@ -2812,7 +2757,6 @@ func statsOf(l *link.Link, up, down uint64) Stats {
 		return Stats{BytesUp: up, BytesDown: down}
 	}
 	delivered, recovered := l.Delivery()
-	dlExp, dlDirect, dlRec, dlMiss, dlOK := l.DlAccount()
 	p := l.Params()
 	return Stats{
 		MinRTT:     l.MinRTT(),
@@ -2823,9 +2767,6 @@ func statsOf(l *link.Link, up, down uint64) Stats {
 		MaxWire:    p.MaxWire,
 		Delivered:  delivered,
 		Recovered:  recovered,
-		PeerSent:   l.PeerSent(),
-		DlExpected: dlExp, DlDirect: dlDirect,
-		DlRecovered: dlRec, DlMissing: dlMiss, DlOK: dlOK,
 		BytesUp:   up,
 		BytesDown: down,
 		Secured:   l.Secured(),

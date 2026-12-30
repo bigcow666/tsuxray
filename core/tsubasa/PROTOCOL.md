@@ -142,6 +142,7 @@ Version 2 defines these capabilities:
 | 20 | answers cut anyhow | the initiator reads the answer to a look's hello under TCP headers however it is cut into segments, and whatever is joined of them (9) |
 | 21 | what has come of probes | the end says in its report on a PROBE which packets have come (5.3): its peer can ask how long a datagram may be (5.4) |
 | 22 | elsewhere | under a look: a responder says which ports it has to spare, and stands for the site that each flow of a session asks for; an initiator reads the one, and may use the other (8.8) |
+| 23 | opened by a name | the end that connects what a stream asks for takes `dns:address:port/name:port`: it asks the resolver at that address for the name's IPv4 addresses and connects to one that is on the internet, where who opened the stream has asked the same and does not have the answer yet. Where there is none it resets the stream with code 6 and has sent nothing on. Of a responder with bit 3, and of a node (10) |
 
 ### 3.4 No common version
 
@@ -1312,6 +1313,7 @@ What a stream between nodes is opened to says what its opener wants:
 | `:` | which of those there are for the opener to have: a JSON array, each with its `port`, and as far as they are known the `program` that listens, what it `speaks` (`http`, `https`, `ssh`, `smb`, `rdp`, `vnc`) and the `title` of its page. The node closes the stream behind it |
 | `address:port` on a network the node's certificate has behind it | that, opened by the node |
 | any other `host:port` | the same, of a node with rights bit 1; not on a private network |
+| `dns:address:port/name:port` | the same, by what the resolver at that address says of the name; of a node that announces bit 23 |
 | `tsubasa:` | HTTP/1.1 with the node's control interface |
 | `ip:` | IPv4 packets of neither TCP nor UDP, whole, one in a datagram, under the addresses inside |
 

@@ -13,6 +13,64 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 313.43 — 2026-12-28
+
+A mend of 313.42, which was taken back the evening it came out. It works with any 310, 312 or 313
+at the other end; a server of 313.42 should be updated.
+
+### Fixed
+
+- **A server with `-gateway` is at rest again when nobody uses it.** 313.42 takes a whole processor on a
+  host whose `iptables` is that of nftables, as Debian's and Ubuntu's are: it took its NAT rule out
+  and put it in again, heard that a rule of its own had gone, and began anew, without an end. What its
+  clients sent by UDP had no way out now and then. A rule that is there stays there now, and where
+  somebody else takes ours out they go in again once a second at the most.
+
+## 313.42 — 2026-12-28
+
+It works with any 310, 312 or 313 at the other end. The first point is for two ends of this version.
+
+### Faster
+
+- **A client can have a site's connection opened before it knows the site's address** (`-streams`).
+  It says which resolver it has asked, and for what name; the server asks the same there and connects,
+  while the client's own answer is still on its way: a round trip sooner. The server's own resolver is
+  not asked, IPv6 is not used, and where the name has no address on the internet nothing is connected
+  to. yamabiko does so for each name that it does not know yet, once both are of this version.
+- **A page behind something small goes at once** (streams). What follows a rest goes as fast as the
+  path is known to pass, but not where anything was on its way already: the end of another stream or an
+  answer about a name, 60 bytes and a few milliseconds ahead of it. Then a page of 100 kB took 14 ms
+  behind its first byte where the line needs 6 (200 Mbit/s, 100 ms there and back).
+
+### Fixed
+
+- **What is opened to another node the moment one has joined goes through.** Now and then it
+  was cut off once: what was said on the session that the invitation had made was taken for the node's
+  own.
+- **A server's rules go in again after a firewall that empties its chains is loaded anew**, as OpenWrt's
+  does: its port was shut to new clients, and with `-gateway` nothing was forwarded, until it was started again.
+- **A service on a Linux client is reached from outside while all its traffic goes into the tunnel**
+  (`-routes`): SSH, say. The answers went into the tunnel too, and got nowhere. (It needs nft.)
+
+## 313.34 — 2026-12-28
+
+A mend of 313.33, for a client that reaches its server by a route made for that. It works with any
+310, 312 or 313 at the other end.
+
+### Fixed
+
+- **A server that has a route of its own is reached by it again**, by the second of two lines say
+  (`-routes`, and yamabiko's adapter). 313.33 took such a route for one by which a network leads
+  traffic around the tunnel, and removed it: nothing got through at all. (On Windows such routes were
+  left alone.)
+
+### Faster
+
+- **Losses in bursts take less of the processor.** How much is still on its way was counted packet by
+  packet at each report, over all the repairs that a burst had called for. It is looked up now, in 5 ns
+  and not 60 to 1000. Where a fifth of the packets go in bursts both ends together take some 17 %
+  less. (By PatchouliTC, pull request 62, whose measurement that is.)
+
 ## 313.33 — 2026-12-28
 
 The QUIC look goes on where a network cuts its site's name off, a download and an upload are

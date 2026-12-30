@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"sync/atomic"
@@ -36,6 +37,12 @@ func (a *appsRouter) RouteOutbound(pkt []byte) bool {
 func (a *appsRouter) RouteInbound(pkt []byte) bool {
 	e := a.engine.Load()
 	return e == nil || e.RouteInbound(pkt)
+}
+
+// has says whether a rule about addresses has a.
+func (a *appsRouter) has(addr netip.Addr) bool {
+	e := a.engine.Load()
+	return e != nil && e.Has(addr)
 }
 
 // status is what the control plane says of it.

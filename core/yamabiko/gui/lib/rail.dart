@@ -8,6 +8,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
 import 'theme.dart';
@@ -96,15 +97,72 @@ class BarHeading extends StatelessWidget {
                   color: context.lineColor,
                   borderRadius: BorderRadius.circular(2))),
           const SizedBox(width: 9),
-          Text(text,
-              style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: context.ink)),
-          const Spacer(),
+          Expanded(
+              child: Text(text,
+                  style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: context.ink))),
           if (trailing != null) trailing!,
         ]),
       );
+}
+
+/// The heading of a page with something to find in it: the field is beside the
+/// words, or under them where the window is narrow.
+class FindHeading extends StatelessWidget {
+  final String text, hint;
+  final Widget said;
+  final Key field;
+  final TextEditingController find;
+  final FocusNode focus;
+  final VoidCallback changed;
+  final List<Widget> more;
+  const FindHeading(this.text,
+      {super.key,
+      required this.said,
+      required this.field,
+      required this.find,
+      required this.focus,
+      required this.hint,
+      required this.changed,
+      this.more = const []});
+
+  @override
+  Widget build(BuildContext context) {
+    final field = SizedBox(
+      height: 34,
+      child: Field(
+        key: this.field,
+        controller: find,
+        focusNode: focus,
+        onChanged: (_) => changed(),
+        style: const TextStyle(fontSize: 13),
+        decoration: InputDecoration(
+            isDense: true,
+            prefixIcon: const Icon(Icons.search, size: 16),
+            prefixIconConstraints:
+                const BoxConstraints(minWidth: 32, minHeight: 0),
+            hintText: hint,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 8, vertical: 8)),
+      ),
+    );
+    if (!context.narrow) {
+      return BarHeading(text,
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            said,
+            const SizedBox(width: 14),
+            SizedBox(width: 220, child: field),
+            ...more,
+          ]));
+    }
+    return Column(children: [
+      BarHeading(text, trailing: said),
+      Row(children: [Expanded(child: field), ...more]),
+      const SizedBox(height: 10),
+    ]);
+  }
 }
 
 /// The tinted, round-cornered ground a group of boards sits on.
@@ -261,6 +319,7 @@ class StationSign extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _Numbering(code: 'YB', number: at < 0 ? 0 : at + 1),
+            const SizedBox(width: 8),
             Expanded(
               child: Column(children: [
                 // A new station turns over like a departure board: the old
@@ -283,28 +342,39 @@ class StationSign extends StatelessWidget {
                           child:
                               SlideTransition(position: slide, child: child));
                     },
-                    child: FittedBox(
+                    // A long name is set smaller, down to 22, and from there on
+                    // in two lines.
+                    child: LayoutBuilder(
                       key: ValueKey('station:$name'),
-                      fit: BoxFit.scaleDown,
-                      child: Text.rich(
-                          TextSpan(text: name, children: [
-                            if (inside != null)
-                              TextSpan(
-                                  text: insideSuffix,
-                                  style: TextStyle(
-                                      fontSize: 19,
-                                      letterSpacing: 0.4,
-                                      fontWeight: FontWeight.w500,
-                                      color: context.inkFaint)),
-                          ]),
-                          key: const ValueKey('station-name'),
-                          maxLines: 1,
-                          style: TextStyle(
-                              fontSize: 38,
-                              height: 1.1,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.5,
-                              color: context.ink)),
+                      builder: (context, box) => FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                              maxWidth:
+                                  box.maxWidth * context.letters(38) / 22),
+                          child: Text.rich(
+                              TextSpan(text: name, children: [
+                                if (inside != null)
+                                  TextSpan(
+                                      text: insideSuffix,
+                                      style: TextStyle(
+                                          fontSize: 19,
+                                          letterSpacing: 0.4,
+                                          fontWeight: FontWeight.w500,
+                                          color: context.inkFaint)),
+                              ]),
+                              key: const ValueKey('station-name'),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 38,
+                                  height: 1.1,
+                                  fontWeight: heavy,
+                                  letterSpacing: 1.5,
+                                  color: context.ink)),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -327,8 +397,10 @@ class StationSign extends StatelessWidget {
                       : address.isNotEmpty || onRoute != null
                           ? Padding(
                               padding: const EdgeInsets.only(top: 4),
-                              child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
+                              child: Wrap(
+                                  alignment: WrapAlignment.center,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 10,
                                   children: [
                                     if (address.isNotEmpty)
                                       Text(address,
@@ -336,15 +408,12 @@ class StationSign extends StatelessWidget {
                                               fontSize: 13,
                                               letterSpacing: 0.6,
                                               color: context.inkSoft)),
-                                    if (onRoute != null) ...[
-                                      if (address.isNotEmpty)
-                                        const SizedBox(width: 10),
+                                    if (onRoute != null)
                                       _RouteButton(
                                           active.isEmpty
                                               ? tr('Choose an exit')
                                               : Exits.how(active),
                                           onRoute!),
-                                    ],
                                   ]),
                             )
                           : const SizedBox(width: double.infinity),
@@ -371,6 +440,7 @@ class StationSign extends StatelessWidget {
                 ),
               ]),
             ),
+            const SizedBox(width: 8),
             // As wide as the numbering on the left, so the name stays centred.
             SizedBox(
               width: 54,
@@ -523,13 +593,13 @@ class _Numbering extends StatelessWidget {
               style: TextStyle(
                   fontSize: 12,
                   height: 1.0,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: heavy,
                   color: context.ink)),
           Text(number == 0 ? '--' : number.toString().padLeft(2, '0'),
               style: TextStyle(
                   fontSize: 19,
                   height: 1.1,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: heavy,
                   color: context.ink)),
         ]),
       );
@@ -971,7 +1041,7 @@ class _Timetable extends StatelessWidget {
                             style: TextStyle(
                                 fontSize: 18,
                                 height: 1.2,
-                                fontWeight: FontWeight.w800,
+                                fontWeight: heavy,
                                 letterSpacing: 0.4,
                                 color: onLine)),
                       ),
@@ -998,8 +1068,7 @@ class _Timetable extends StatelessWidget {
                   TextSpan(children: [
                     TextSpan(
                         text: '${server.score ?? server.rttMs}',
-                        style: const TextStyle(
-                            fontSize: 24, fontWeight: FontWeight.w800)),
+                        style: TextStyle(fontSize: 24, fontWeight: heavy)),
                     TextSpan(
                         text: ' ${server.score == null ? 'ms' : tr('/ 100')}',
                         style: const TextStyle(fontSize: 11)),
@@ -1132,7 +1201,7 @@ class _TrackRow extends StatelessWidget {
       number: Text('${track.id + 1}',
           style: TextStyle(
               fontSize: 18,
-              fontWeight: FontWeight.w800,
+              fontWeight: heavy,
               color: quiet
                   ? context.inkSoft
                   : Theme.of(context).colorScheme.onPrimary)),
@@ -1345,6 +1414,21 @@ class LaneBoard extends StatelessWidget {
         fontWeight: strong ? FontWeight.w700 : FontWeight.w400,
         color: color ?? context.ink,
         fontFeatures: const [FontFeature.tabularFigures()]);
+    Widget name(Lane l) => Text(l.name,
+        overflow: TextOverflow.ellipsis, style: cell(strong: true));
+    Widget state(Lane l, double size) => Text.rich(
+        TextSpan(children: [
+          TextSpan(text: l.state),
+          if (l.figure != null)
+            TextSpan(
+                text: '  ·  ${l.figure}',
+                style: TextStyle(
+                    color: l.closed ? context.stopped : context.inkFaint)),
+        ]),
+        overflow: TextOverflow.ellipsis,
+        maxLines: 1,
+        style: cell(color: l.closed ? context.stopped : context.inkSoft)
+            .copyWith(fontSize: size));
     return Container(
       decoration: BoxDecoration(
           color: context.board,
@@ -1360,46 +1444,33 @@ class LaneBoard extends StatelessWidget {
               SizedBox(
                   width: 22, child: ServiceMark(lanes[i].service, size: 20)),
               const SizedBox(width: 10),
-              SizedBox(
-                  width: 110,
-                  child: Text(lanes[i].name,
-                      overflow: TextOverflow.ellipsis,
-                      style: cell(strong: true))),
-              Expanded(
-                  child: Stack(alignment: Alignment.centerLeft, children: [
-                Positioned.fill(
-                    child: CustomPaint(
-                        key: ValueKey('reach:${lanes[i].name}'),
-                        painter: ReachPainter(lanes[i].service,
-                            color: switch (lanes[i].service) {
-                              Service.normal => context.lineColor,
-                              Service.delayed => context.late,
-                              _ => context.stopped,
-                            }))),
-                Container(
-                    color: context.board,
-                    padding: const EdgeInsets.only(right: 12),
-                    child: Text.rich(
-                        TextSpan(children: [
-                          TextSpan(text: lanes[i].state),
-                          if (lanes[i].figure != null)
-                            TextSpan(
-                                text: '  ·  ${lanes[i].figure}',
-                                style: TextStyle(
-                                    color: lanes[i].closed
-                                        ? context.stopped
-                                        : context.inkFaint)),
-                        ]),
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 1,
-                        style: cell(
-                            color: lanes[i].closed
-                                ? context.stopped
-                                : context.inkSoft))),
-              ])),
+              if (context.narrow)
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [name(lanes[i]), state(lanes[i], 11)]))
+              else ...[
+                SizedBox(width: 110, child: name(lanes[i])),
+                Expanded(
+                    child: Stack(alignment: Alignment.centerLeft, children: [
+                  Positioned.fill(
+                      child: CustomPaint(
+                          key: ValueKey('reach:${lanes[i].name}'),
+                          painter: ReachPainter(lanes[i].service,
+                              color: switch (lanes[i].service) {
+                                Service.normal => context.lineColor,
+                                Service.delayed => context.late,
+                                _ => context.stopped,
+                              }))),
+                  Container(
+                      color: context.board,
+                      padding: const EdgeInsets.only(right: 12),
+                      child: state(lanes[i], 13)),
+                ])),
+              ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 170,
+                width: context.narrow ? 140 : 170,
                 child: busy == lanes[i].name
                     ? const Center(
                         child: SizedBox(
@@ -1779,7 +1850,7 @@ class RestartNotice extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
         width: double.infinity,
-        padding: const EdgeInsets.fromLTRB(28, 6, 16, 6),
+        padding: EdgeInsets.fromLTRB(context.side, 6, 16, 6),
         decoration: BoxDecoration(
             color: context.late.withValues(alpha: 0.12),
             border: Border(bottom: BorderSide(color: context.rule))),
@@ -1858,6 +1929,9 @@ class TopTab extends StatelessWidget {
 
   /// The page has changes that wait to be saved.
   final bool unsaved;
+
+  /// It is as wide as it is given, and its label no larger than fits there.
+  final bool shares;
   final VoidCallback onTap;
   const TopTab(
       {super.key,
@@ -1865,6 +1939,7 @@ class TopTab extends StatelessWidget {
       required this.label,
       required this.selected,
       this.unsaved = false,
+      this.shares = false,
       required this.onTap});
 
   /// How wide the mark under the selected tab is.
@@ -1887,13 +1962,15 @@ class TopTab extends StatelessWidget {
       textScaler: MediaQuery.textScalerOf(context),
       maxLines: 1,
     )..layout();
-    final width = math.max(bold.width, _markWidth).ceilToDouble();
+    final width = shares
+        ? double.infinity
+        : math.max(bold.width, _markWidth).ceilToDouble();
     bold.dispose();
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(10),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        padding: EdgeInsets.symmetric(horizontal: shares ? 3 : 16, vertical: 6),
         child: SizedBox(
           width: width,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1905,14 +1982,16 @@ class TopTab extends StatelessWidget {
                   child: Icon(icon, size: 24, color: color)),
             ),
             const SizedBox(height: 3),
-            Text(label,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.visible,
-                style: TextStyle(
-                    fontSize: size,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? context.ink : context.inkSoft)),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                      fontSize: size,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? context.ink : context.inkSoft)),
+            ),
             const SizedBox(height: 5),
             SizedBox(
               width: _markWidth,

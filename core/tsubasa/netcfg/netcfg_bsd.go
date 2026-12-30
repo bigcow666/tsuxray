@@ -101,6 +101,6 @@ func SinkIPv6(tunName string) (func(), error) {
 }
 
 // SetupLANGateway is Linux's alone for now.
-func SetupLANGateway([]string, string, netip.Addr) (func(), error) {
+func SetupLANGateway([]string, string, string, netip.Addr, bool) (func(), error) {
 	return nil, errors.New("netcfg: the LAN gateway (gateway.enabled) runs on Linux only")
 }

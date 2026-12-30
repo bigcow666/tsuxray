@@ -208,8 +208,8 @@ ipv6 = "block"
 # ── Names (adapter mode) ─────────────────────────────────────────────────────
 # yamabiko reads the DNS questions on its adapter and sends each name the way
 # its rule says; a name no rule names is sorted by a probe through the tunnel
-# that asks what a client on a domestic network would be told. Answers are real: no address
-# is made up.
+# that asks what a client on a domestic network would be told. Answers are real, but for the
+# first second of a name that was not asked for in the last hour (at-once).
 [names]
 enabled  = true
 auto     = true                            # sort names no rule names
@@ -219,19 +219,23 @@ domestic = ["223.5.5.5", "119.29.29.29"]   # asked outside the tunnel, for names
 probe    = ["8.8.8.8", "8.8.4.4"]          # asked through the tunnel; must honour the client-subnet option (an https address here is at an address: "https://8.8.8.8/dns-query")
 subnet   = "101.80.0.0/24"                 # the domestic network a probe asks for, /16 to /24 (left out: a network of route.domestic's country)
 serve-stale = "1h"                         # answers through the tunnel are kept and given again, up to this long past their TTL while renewed; "0s" keeps none
+at-once  = true                            # a name for the tunnel not asked for in the last hour is answered at once, by an address in 198.19.0.0/16 that stands for it until its own is known; needs a server as new as this
 
 # ── Gateway for the devices at home (Linux, adapter mode) ────────────────────
 # A device that takes this machine as its gateway -- a TV, a console, anything
 # that cannot be given a proxy -- is carried as this machine's own traffic is:
 # into the tunnel, or out directly where the routes say so. Its DNS, sent to
 # this machine or to any server, goes to the first of `dns` through the tunnel,
-# where the names desk sorts it. Set the device's gateway (and DNS server) to
-# this machine's address on the LAN, by hand or in the router's DHCP.
+# where the names desk sorts it; but a resolver that this machine has itself, as
+# a router has, goes on answering, and what it asks others goes there. Set the
+# device's gateway (and DNS server) to this machine's address on the LAN, by
+# hand or in the router's DHCP. On the router itself nothing is to be set
+# (deploy/yamabiko-openwrt.md).
 # IPv6 that the router gives out is kept from these devices, and from no others:
 # they would go out by it beside this machine. route.ipv6 = "direct" leaves it.
 # [gateway]
 # enabled = true
-# lan = ["192.168.1.0/24"]   # by default the private networks this machine is on
+# lan = ["192.168.1.0/24"]   # by default the private networks this machine is on; on a router, those behind it
 
 # ── A network of your own machines (adapter mode) ────────────────────────────
 # The panel's Machines page writes this when a machine starts a network or comes

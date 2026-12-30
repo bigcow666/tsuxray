@@ -375,6 +375,7 @@ domestic = ["223.5.5.5"]
 probe = ["8.8.8.8"]
 subnet = "101.80.0.0/24"
 serve-stale = "2h"
+at-once = false
 [streams]
 tcp = false
 udp = true

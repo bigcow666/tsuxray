@@ -38,16 +38,11 @@ unsigned application as artifacts.
 
 ## What is checked, and where
 
-Without a Mac, on any machine with Go and Flutter:
-
-    go test ./mobile                      # the calls the application makes, against an exit in the test
-    cd mobile/trial && flutter analyze && flutter test
-
-The second runs the screen against a core the tests play: starting and
-stopping, a start that is refused, a proxy that ends by itself, coming back
-from the background, the report, and the layout on seven screens from a
-4-inch phone to a tablet on its side, at two text sizes and in both
-languages. `test/shots_test.dart` writes pictures of those, to look at.
+Without a Mac: the calls the application makes, against an exit; and its screen
+against a core that is played: starting and stopping, a start that is refused,
+a proxy that ends by itself, coming back from the background, the report, and
+the layout on seven screens from a 4-inch phone to a tablet on its side, at two
+text sizes and in both languages.
 
 On a Mac, CI's `ios` job builds the framework, runs the application on a
 simulator against an exit on the same machine (`tool/trialexit`: a tunnel

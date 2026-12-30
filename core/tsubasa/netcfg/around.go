@@ -16,7 +16,8 @@ import (
 // than the tunnel's has what it covers go by that network in the clear, with nothing to show for
 // it (TunnelVision, CVE-2024-3661). around has it go into the tunnel all the same, by two routes of half that
 // size, as the default route's is; one for a single address, which has no halves, is taken out
-// until the end.
+// until the end. What this run has go outside does so by such a route, if there is one: that is how
+// a server is reached by the second of two lines.
 //
 // The system says of each route that comes which it is, and that is enough to tell those that lead around the
 // tunnel from this run's own, by the thousand as those are: the table is read for one of the former alone.
@@ -24,6 +25,8 @@ type around struct {
 	t     *routeTable
 	mu    sync.Mutex
 	ours  map[netip.Prefix]bool // this run's, and whether they lead into the tunnel
+	left  map[netip.Prefix]int  // what is to go outside, by whoever's route, and how many of said say so
+	said  map[any][]netip.Prefix
 	gone  map[netip.Prefix]bool // those that went while the table was being read; nil: it is not
 	halve []routeSpec           // those of them that are here for others'
 	out   []routeSpec           // others' that were taken out
@@ -35,7 +38,7 @@ type around struct {
 
 func newAround(t *routeTable) *around {
 	ctx, stop := context.WithCancel(context.Background())
-	a := &around{t: t, ours: map[netip.Prefix]bool{}, news: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
+	a := &around{t: t, ours: map[netip.Prefix]bool{}, left: map[netip.Prefix]int{}, said: map[any][]netip.Prefix{}, news: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	if t.hear == nil { // a test's: it looks itself
 		close(a.done)
 		return a
@@ -68,6 +71,7 @@ func newAround(t *routeTable) *around {
 // there no more. By the thousand that takes a while, and what is on its way out is still ours.
 func (a *around) known(t *routeTable) *routeTable {
 	k := *t
+	k.leave = a.leave
 	k.write = func(changes []routeChange) error {
 		var gone []routeChange
 		come := map[string]bool{}
@@ -87,6 +91,7 @@ func (a *around) known(t *routeTable) *routeTable {
 		return err
 	}
 	k.add = func(r routeSpec) (existed bool, err error) {
+		a.leave(r.prefix, []routeSpec{r})
 		a.note(routeChange{r, false})
 		if existed, err = t.add(r); existed || err != nil {
 			a.note(routeChange{r, true})
@@ -95,6 +100,7 @@ func (a *around) known(t *routeTable) *routeTable {
 	}
 	k.del = func(r routeSpec) error {
 		err := t.del(r)
+		a.leave(r.prefix, nil)
 		a.note(routeChange{r, true})
 		return err
 	}
@@ -111,6 +117,60 @@ func (a *around) note(changes ...routeChange) {
 			}
 		} else if err == nil {
 			a.ours[p] = c.iface == a.t.tun
+		}
+	}
+}
+
+// leave has those of want that lead outside be left to whoever has a route for them, in place of
+// what by wanted before. What was done against such a one is undone.
+func (a *around) leave(by any, want []routeSpec) {
+	var out []netip.Prefix
+	for _, r := range want {
+		if p, err := netip.ParsePrefix(r.prefix); err == nil && r.iface != a.t.tun {
+			out = append(out, p)
+		}
+	}
+	a.mu.Lock()
+	was := a.said[by]
+	for _, p := range out {
+		a.left[p]++
+	}
+	for _, p := range was {
+		if a.left[p]--; a.left[p] > 0 {
+			continue
+		}
+		delete(a.left, p)
+		if _, own := a.ours[p]; !own {
+			a.again() // there may be somebody's, which leads around the tunnel now
+		}
+	}
+	if a.said[by] = out; len(out) == 0 {
+		delete(a.said, by)
+	}
+	var changes []routeChange
+	slices.SortFunc(a.halve, func(x, y routeSpec) int {
+		return netip.MustParsePrefix(x.prefix).Bits() - netip.MustParsePrefix(y.prefix).Bits()
+	})
+	a.halve = slices.DeleteFunc(a.halve, func(h routeSpec) bool {
+		p := netip.MustParsePrefix(h.prefix)
+		if a.leads(netip.PrefixFrom(p.Addr(), p.Bits()-1).Masked(), true) {
+			return false
+		}
+		delete(a.ours, p)
+		changes = append(changes, routeChange{h, true})
+		return true
+	})
+	a.out = slices.DeleteFunc(a.out, func(r routeSpec) bool {
+		if a.leads(netip.MustParsePrefix(r.prefix), true) {
+			return false
+		}
+		changes = append(changes, routeChange{r, false})
+		return true
+	})
+	a.mu.Unlock()
+	if len(changes) > 0 {
+		if err := a.t.write(changes); err != nil {
+			log.Printf("netcfg: %v", err)
 		}
 	}
 }
@@ -132,14 +192,15 @@ func (a *around) again() {
 }
 
 // leads is whether a route for p would lead around the tunnel, if it is by a way out: it is none of
-// ours, and the narrowest of ours about it leads into the tunnel. What is private stays the
-// network's.
+// ours nor of what is to go outside, and the narrowest of those about it leads into the tunnel. What
+// is private stays the network's.
 func (a *around) leads(p netip.Prefix, byGateway bool) bool {
-	if _, own := a.ours[p]; own || !byGateway || slices.ContainsFunc(privateNets, func(n netip.Prefix) bool { return n.Bits() <= p.Bits() && n.Contains(p.Addr()) }) {
+	if _, own := a.ours[p]; own || a.left[p] > 0 || !byGateway || slices.ContainsFunc(privateNets, func(n netip.Prefix) bool { return n.Bits() <= p.Bits() && n.Contains(p.Addr()) }) {
 		return false
 	}
 	for bits := p.Bits() - 1; bits >= 0; bits-- {
-		if inside, own := a.ours[netip.PrefixFrom(p.Addr(), bits).Masked()]; own {
+		about := netip.PrefixFrom(p.Addr(), bits).Masked()
+		if inside, own := a.ours[about]; own || a.left[about] > 0 {
 			return inside
 		}
 	}

@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
@@ -259,7 +260,7 @@ class _DevicesViewState extends State<DevicesView> with Follow {
     final k = _keys;
     final soft = TextStyle(fontSize: 12, color: context.inkSoft);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 0, 28, 28),
+      padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 28),
       children: [
         BarHeading(tr('Devices'),
             trailing: Text(
@@ -302,11 +303,11 @@ class _DevicesViewState extends State<DevicesView> with Follow {
         BarHeading(tr('A key for a device')),
         Row(children: [
           Expanded(
-            child: TextField(
+            child: Field(
               key: const ValueKey('device-name'),
               controller: _name,
               enabled: k != null,
-              onSubmitted: (_) => _make(),
+              onFieldSubmitted: (_) => _make(),
               decoration: InputDecoration(
                   isDense: true, hintText: tr('phone, tv, laptop …')),
             ),
@@ -533,11 +534,7 @@ class _DevicesViewState extends State<DevicesView> with Follow {
           Expanded(
             child: SelectableText(value,
                 key: valueKey,
-                style: TextStyle(
-                    fontSize: 13,
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Menlo', 'monospace'],
-                    color: context.ink)),
+                style: mono.copyWith(fontSize: 13, color: context.ink)),
           ),
         ]),
       );
