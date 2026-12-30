@@ -209,7 +209,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	if len(places) < 2 && c.cfg().further == nil {
 		if c.cfg().Transport == "faketcp" && !l.Silent() {
 			for _, st := range l.Paths() {
-				if st.Dead { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
+				if st.Dead && mw.stateOf(st.ID) == nil { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
 					l.PathAnew(st.ID)
 					_ = c.drawFlow(l, mw, st.ID, places[0], true)
 				}
@@ -241,6 +241,9 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	stats := slices.DeleteFunc(l.Paths(), func(st link.PathStat) bool { return l.IsApart(st.ID) }) // undertcp.go's
 	used := func(st link.PathStat) bool {
 		return st.CarriesOut() || st.CarriesIn()
+	}
+	if slices.ContainsFunc(stats, func(st link.PathStat) bool { return used(st) && mw.stateOf(st.ID).tended() }) {
+		return // one flow after another is cut: a trial would show no more than that
 	}
 	inUse, dead := 0, false
 	back, backOn := 1.0, 0.0 // the least loss on the way back among the flows the server sends on, and the packets it is of
@@ -309,7 +312,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	path, found, worst := uint8(0), false, -1.0
 	for _, st := range stats {
 		one, kept := e.kept[st.ID]
-		if st.ID == 0 || used(st) || (st.DataIn >= 0 && st.DataIn < leftFor) || kept && (!st.Dead || one) {
+		if st.ID == 0 || used(st) || (st.DataIn >= 0 && st.DataIn < leftFor) || kept && (!st.Dead || one) || mw.stateOf(st.ID).tended() {
 			continue
 		}
 		score := 2.0 // not measured: nothing is known in its favour
@@ -578,6 +581,10 @@ func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.Addr
 		return net.ErrClosed
 	}
 	l.OpenPath(path)
+	if f := mw.stateOf(path); f != nil {
+		f.begins(mw, nil)
+		return nil
+	}
 	_, err = mw.Write(l.KeepaliveOn(path))
 	return err
 }

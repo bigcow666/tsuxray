@@ -45,12 +45,11 @@ const maxMTU = 65535
 // its two copy goroutines, gVisor endpoint and bound socket forever. Live flows
 // (QUIC keepalives etc.) reset the timer on each packet.
 //
-// Five minutes, not one: long-lived UDP sessions that speak rarely (calls on
-// hold, games, push channels) were reaped at sixty seconds of silence and had
-// to reconnect. The cost is holding each silent flow longer — two goroutines,
-// a gVisor endpoint, a bound socket and two 16 KiB copy buffers — bounded by
-// how many distinct flows start inside the window; DNS churn is the bulk of
-// it and each held flow is tens of kilobytes, not megabytes.
+// Five minutes, not the official sixty seconds: long-lived UDP sessions
+// that speak rarely (calls on hold, games, push channels) were reaped at
+// sixty seconds of silence and had to reconnect. Retained from the
+// device-verified fast baseline (3872/3876). The cost is holding each
+// silent flow longer, bounded by flows started inside the window.
 const udpRelayIdle = 5 * time.Minute
 
 // Dialer opens the real outbound connection for a terminated direct flow. The
@@ -633,7 +632,7 @@ func copyIdle(dst, src net.Conn, idle time.Duration) {
 // the other direction has also been silent for idle; otherwise the
 // deadline extends to sharedActive+idle and the flow lives.
 func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.Int64) (total int64, err error, lastActive time.Time) {
-	// 16 KiB, not 64: silent flows are now held for udpRelayIdle (five
+	// 16 KiB, not 64: silent flows are held for udpRelayIdle (five
 	// minutes), and two of these buffers ride every held flow. A datagram
 	// larger than the buffer is truncated by the read; through a 1380-MTU
 	// TUN and ordinary path MTUs that does not occur in practice.

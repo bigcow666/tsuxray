@@ -167,15 +167,15 @@ type hopJSON struct {
 }
 
 type snapshot struct {
-	RTTms     float64 `json:"rtt_ms"`
-	MinRTTms  float64 `json:"min_rtt_ms"`
-	BtlBwMbps float64 `json:"btlbw_mbps"`
-	LossPct   float64 `json:"loss_pct"`
-	WindowLo  int     `json:"window_lo"`
-	WindowHi  int     `json:"window_hi"`
-	MaxWire   int     `json:"max_wire"`
-	Delivered uint64  `json:"delivered"`
-	Recovered uint64  `json:"recovered"`
+	RTTms     float64   `json:"rtt_ms"`
+	MinRTTms  float64   `json:"min_rtt_ms"`
+	BtlBwMbps float64   `json:"btlbw_mbps"`
+	LossPct   float64   `json:"loss_pct"`
+	WindowLo  int       `json:"window_lo"`
+	WindowHi  int       `json:"window_hi"`
+	MaxWire   int       `json:"max_wire"`
+	Delivered uint64    `json:"delivered"`
+	Recovered uint64    `json:"recovered"`
 	BytesUp   uint64    `json:"bytes_up"`
 	BytesDown uint64    `json:"bytes_down"`
 	Secured   bool      `json:"secured"`
@@ -212,7 +212,7 @@ func prometheus(s relay.Stats, hs []link.HopStatus) string {
 	g("rtt_ms", "last measured RTT in milliseconds", ms(s.LastRTT))
 	g("min_rtt_ms", "minimum observed RTT in milliseconds", ms(s.MinRTT))
 	g("btlbw_mbps", "estimated bottleneck bandwidth in Mbit/s", mbps(s.BtlBw))
-	g("loss_ratio", "inbound loss ratio 0..1", s.Loss)
+	g("loss_ratio", "what the line loses, 0..1, before any of it is repaired", s.Loss)
 	g("max_wire", "current max wire payload bytes", float64(s.MaxWire))
 	g("window_lo", "drop window low edge (wire bytes)", float64(s.Window.Lo))
 	g("window_hi", "drop window high edge (wire bytes)", float64(s.Window.Hi))
