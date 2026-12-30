@@ -419,11 +419,7 @@ type Decoder struct {
 
 	lmu              sync.Mutex // guards the loss counters and generation-size means (read on other goroutines)
 	lossExp, lossRcv int
-	// Downlink account (display only, formal dl graft), folded in at
-	// finalize and never decayed: expected == direct + recovered +
-	// missing for every generation counted.
-	dlExp, dlDirect, dlRecovered, dlMissing uint64
-	avgK, avgK2                             float64 // running means of the peer's generation size and of its square, learned from repairs
+	avgK, avgK2      float64 // running means of the peer's generation size and of its square, learned from repairs
 
 	rebuilt []*genState // rebuilt from repairs and not yet counted, oldest first
 }
@@ -501,12 +497,6 @@ func (d *Decoder) finalize(gs *genState) {
 		// out biased the estimate low on exactly the generations that fared worst
 		// -- when loss comes in bursts, the repair goes down with the sources --
 		// and the redundancy the peer is asked for is sized from that estimate.
-		// The downlink account (display only) does not guess with it: an
-		// unknown-k generation is not counted there at all, neither its
-		// arrived sources as direct nor the guessed shortfall as missing
-		// (3340口径) -- a small flush remnant charged at the mean size
-		// invented missing packets that never went, and counting only
-		// its direct side would dilute the loss the account shows.
 		d.lmu.Lock()
 		if k := int(d.avgK + 0.5); k > 0 {
 			charge := k
@@ -524,14 +514,6 @@ func (d *Decoder) finalize(gs *genState) {
 	d.lmu.Lock()
 	d.lossExp += gs.k
 	d.lossRcv += min(gs.arrived, gs.k)
-	direct := min(gs.arrived, gs.k)
-	d.dlExp += uint64(gs.k)
-	d.dlDirect += uint64(direct)
-	if gs.solved {
-		d.dlRecovered += uint64(gs.k - direct)
-	} else {
-		d.dlMissing += uint64(gs.k - direct)
-	}
 	d.decayLocked()
 	d.lmu.Unlock()
 }
@@ -549,14 +531,6 @@ func (d *Decoder) Loss() float64 {
 		l = 0
 	}
 	return l
-}
-
-// Account is the downlink source account over finalized generations:
-// expected, direct, recovered, missing. Display only.
-func (d *Decoder) Account() (expected, direct, recovered, missing uint64) {
-	d.lmu.Lock()
-	defer d.lmu.Unlock()
-	return d.dlExp, d.dlDirect, d.dlRecovered, d.dlMissing
 }
 
 // LossSample is Loss together with how many source symbols the estimate rests on,

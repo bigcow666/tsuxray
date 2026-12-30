@@ -97,34 +97,13 @@ func (s *Stream) SendDatagrams(ps [][]byte) error {
 	return err
 }
 
-// Datagram takes a datagram of the stream so numbered, that came by itself
-// (Config.Datagrams): as a packet of the tunnel's, not in a packet of the
-// connection's. It may be there before the stream is opened. p is the
-// connection's from here on.
-//
-// It does not enter the downlink ledger: a packet-mode datagram already
-// entered the link's source account (along/FEC) as the packet that carried
-// it, and the relay merges the two accounts, so counting it here as well
-// counted one datagram twice (3828 review). Only a datagram frame inside
-// the connection's own packets (datagramFrame) is this ledger's.
+// Datagram takes a datagram of the stream so numbered, that came by itself (Config.Datagrams) or in
+// a packet of the connection's. It may be there before the stream is opened. p is the connection's
+// from here on.
 func (c *Conn) Datagram(stream uint64, p []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s, _ := c.peerStreamLocked(stream); s != nil {
-		if c.dgRecv++; s.pushDatagram(p) {
-			c.dgOverrun++
-		}
-	}
-}
-
-// datagramFrame takes a datagram that came as a frame of the connection's
-// own packet (fDatagram): no link source account has seen it, so the
-// downlink ledger counts it here, exactly once.
-func (c *Conn) datagramFrame(stream uint64, p []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s, _ := c.peerStreamLocked(stream); s != nil {
-		c.dlOnDatagram()
 		if c.dgRecv++; s.pushDatagram(p) {
 			c.dgOverrun++
 		}
