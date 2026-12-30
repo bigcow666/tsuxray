@@ -13,13 +13,11 @@ import java.util.Locale;
 final class ViaGuard {
     private ViaGuard() {}
 
-    // 节能合并包: 直连集成隧道 TUN MTU 9000 (establish/核心
-    // tun-mtu/gVisor 同值; 线上 wire mtu 仍 1452 不变, 外层
-    // UDP 仍约 1400)。via 保持正式版 viaTunMtu (默认 1343,
-    // 跟自定义 mtu), 不跟直连放大。establish 被 OEM 拒时
-    // 单次回退 FALLBACK_TUN_MTU 并同步改核心 tun-mtu。
+    // 直连集成隧道 TUN MTU 用官方 1380 (establish/核心
+    // tun-mtu/gVisor 同值; 官方 tsubasa-tun -tun-mtu 默认
+    // 1380)。via 保持 viaTunMtu (默认 1343, 跟自定义 mtu)。
     // paths 不强制, 保持节点设置/正式版默认。
-    static final int TUN_MTU = 9000;
+    static final int TUN_MTU = 9000; // 3878: restore 3872-proven clone/main value (official 1380 labelled deviation)
     static final int FALLBACK_TUN_MTU = 1380;
 
     // 顶层键强制改写/插入 (文件头插入在顶层区)。
@@ -328,15 +326,18 @@ static String stripObfsPrefixTls(String config) {
 // 只提醒不拦截: 命中返回提醒文案, 未命中返回 null。
 static String lookNameWarning(String name) {
     if (name == null) return null;
-    String n = name.trim().toLowerCase(Locale.ROOT);
+    // 313.90 look-name 可逗号分隔多个站点, 逐个查提醒名单。
+    for (String part : name.split(",")) {
+    String n = part.trim().toLowerCase(Locale.ROOT);
     if (n.endsWith(".")) n = n.substring(0, n.length() - 1);
     if (n.startsWith("www.")) n = n.substring(4);
     if ("google.com".equals(n) || "youtube.com".equals(n)
             || "facebook.com".equals(n))
-        return "提醒: 伪装域名 " + name.trim()
+        return "提醒: 伪装域名 " + part.trim()
                 + " 官方不建议 (部分网络拦此名会全停 3 分钟), "
                 + "可换隧道外能直开的站点如 www.fastly.com; "
                 + "不换也能开";
+    }
     return null;
 }
 
@@ -463,7 +464,7 @@ static boolean isIpv6(String h) {
     // 落盘配置守卫: 开机自启/被杀恢复直接复用 config.toml,
     // 不经 MainActivity 写配置路径, 必须在这里再过一遍:
     // via 非空只能 UDP (大小写/转义/裸值归一后判), TLS 伪装
-    // 与 via 不共存。直连 tun-mtu 强制 9000 (旧落盘 1380 与
+    // 与 via 不共存。直连 tun-mtu 强制官方 1380 (旧落盘值与
     // 粘贴值都不生效, 原值记下供日志报覆盖); via 时 tun-mtu
     // 按 mtu 改写 (正式版口径)。
     static GuardResult guardConfig(String config) {

@@ -877,8 +877,7 @@ public class TunService extends VpnService {
 
     // 两模式共用 VPN 接口参数 (地址/公网路由/DNS/分应用同现有),
     // 只有 MTU 不同: hev 1500 (普通 Xray 不变), 集成核心直连
-    // 9000 与配置 tun-mtu=9000 对齐 (手机内部大包聚合, 线上
-    // UDP 仍约 1400, 核心 netstack 按 9000 建栈); via 按 mtu。
+    // 9000 与配置 tun-mtu=9000 对齐; via 按 mtu。
     private ParcelFileDescriptor establishTun(int mtu, String bypass,
                                           int appMode, boolean integrated,
                                           String tunAddr,
@@ -1259,7 +1258,7 @@ public class TunService extends VpnService {
                 // 落盘配置守卫: 开机自启/被杀恢复直接复用旧
                 // config.toml, 不经 MainActivity 写配置校验。
                 // via+非 UDP (含大小写/转义写法) 拒绝启动;
-                // 直连 tun-mtu 强制 9000, via 按 mtu 改写,
+                // 直连 tun-mtu 强制官方 1380, via 按 mtu 改写,
                 // establish 与核心同值。
                 ViaGuard.GuardResult guard =
                         ViaGuard.guardConfig(config);
@@ -1277,7 +1276,7 @@ public class TunService extends VpnService {
                 config = guard.config;
                 int tunMtu = guard.tunMtu;
                 if (!String.valueOf(tunMtu).equals(guard.origTunMtu)) {
-                    log("节能守卫: 落盘配置 tun-mtu=" + guard.origTunMtu
+                    log("配置守卫: 落盘配置 tun-mtu=" + guard.origTunMtu
                             + "->" + tunMtu + " (直连 9000/via 按 mtu)",
                             sessionToken);
                 }
@@ -1285,18 +1284,11 @@ public class TunService extends VpnService {
                     tunFd = establishTun(tunMtu, bypass, appMode, true,
                             tunAddr, ipv6Tunnel, sessionToken);
                 } catch (RuntimeException e) {
-                    // OEM 拒 MTU 9000: 只回退一次 1380, 且核心
-                    // tun-mtu 同步改 1380 (否则 gVisor 9000 写
-                    // TUN 1380 黑洞)。establish 返回 null 不回退
-                    // (权限/另一层 VPN 证据, 与 MTU 无关)。
+                    // OEM 拒 MTU 9000: 只回退一次 1380, 核心 tun-mtu 同步。
                     if (tunMtu != ViaGuard.TUN_MTU) throw e;
                     tunMtu = ViaGuard.FALLBACK_TUN_MTU;
-                    config = ViaGuard.forceTopKey(config, "tun-mtu",
-                            tunMtu);
-                    log("TUN MTU " + ViaGuard.TUN_MTU
-                            + " 建立被拒 (" + e + "), 回退 " + tunMtu
-                            + " 重试一次, 核心 tun-mtu 同步改 "
-                            + tunMtu, sessionToken);
+                    config = ViaGuard.forceTopKey(config, "tun-mtu", tunMtu);
+                    log("TUN MTU 9000 建立被拒 (" + e + "), 回退 1380 重试一次", sessionToken);
                     tunFd = establishTun(tunMtu, bypass, appMode, true,
                             tunAddr, ipv6Tunnel, sessionToken);
                 }

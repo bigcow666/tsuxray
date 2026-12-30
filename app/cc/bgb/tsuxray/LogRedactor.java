@@ -69,7 +69,7 @@ final class LogRedactor {
                 "jar", "class", "kt", "py"}) FILE_EXT.add(e);
         for (String e : new String[]{"dns", "apps", "names", "gateway",
                 "route", "android", "cc", "tun", "smart", "hello",
-                "look"}) PARAM_NS.add(e);
+                "look", "streams"}) PARAM_NS.add(e);
         for (String e : new String[]{"quic", "tls", "obfs", "off", "auto",
                 "none", "true", "false"}) LOOK_MODES.add(e);
     }
@@ -184,7 +184,7 @@ final class LogRedactor {
             String last = labels[labels.length - 1]
                     .toLowerCase(java.util.Locale.US);
             String first = labels[0].toLowerCase(java.util.Locale.US);
-            boolean keep = !last.matches("[a-z]{2,24}")
+            boolean keep = !last.matches("[a-z][a-z0-9]{1,23}")
                     || FILE_EXT.contains(last)
                     || (labels.length == 2 && PARAM_NS.contains(first))
                     || d.equals("cc.bgb.tsuxray");

@@ -3,7 +3,7 @@ package cc.bgb.tsuxray;
 // 自动生成: scripts/gen-adv-params.py 从核心 knownKeys 生成, 不要手改。
 final class AdvParams {
     static final String[][] TABLE = {
-        {"tun-mtu", "tun-mtu (直连强制 9000, via 按 mtu)", "i"},
+        {"tun-mtu", "tun-mtu (直连 9000, via 按 mtu)", "i"},
         {"mtu", "mtu 线上最大字节 (官方 1452)", "i"},
         {"window", "window 丢包窗口 auto (官方 auto)", "s"},
         {"policy", "policy auto/padup/split (官方 auto)", "s"},
@@ -23,7 +23,7 @@ final class AdvParams {
         {"fec.harq", "fec.harq true/false (官方 true, 只对312及以前服务端)", "b"},
         {"obfs.prefix", "obfs.prefix tls/none (313 默认不写, tls 每包可识别慎填)", "s"},
         {"look", "look quic/tls/none (quic配udp/fake-TCP自动, tls只配faketcp, 开则自动关 obfs)", "s"},
-        {"look-name", "look-name 伪装域名 (可空=核心自动选站, 不建议 google/youtube/facebook, 只提醒不拦截)", "s"},
+        {"look-name", "look-name 伪装域名 (可空=核心自动选站; 多个逗号分隔须两端313.90; 不建议 google/youtube/facebook, 只提醒不拦截)", "s"},
         {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
         {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
         {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},
@@ -40,6 +40,7 @@ final class AdvParams {
         {"reorder-hold", "reorder-hold 缺包等待 如 40ms (空=官方)", "s"},
         {"reorder-depth", "reorder-depth 缺包后保留包数 (空=官方)", "i"},
         {"paths", "paths 多路径流数 (空=默认 4, 官方 1)", "i"},
+        {"renew-flows", "renew-flows 连接被切后同会话换流续上 true/false (本机默认 false 防丢包线路误判, 官方 true, 须look)", "b"},
         {"names.enabled", "names.enabled true/false (官方 true) [安卓不生效-桌面参数]", "b"},
         {"names.auto", "names.auto true/false (官方 true) [安卓不生效-桌面参数]", "b"},
         {"names.domestic", "names.domestic 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},

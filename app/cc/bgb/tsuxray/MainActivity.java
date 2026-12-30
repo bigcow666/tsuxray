@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_TSUBASA = "tsubasa (313.71)";
+    private static final String VER_TSUBASA = "tsubasa (313.90)";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -556,8 +556,8 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.7 (" + Diagnostics.INTERNAL_BUILD
-                + " · 核心 313.71)");
+        LogBus.add("[版本] TsuXray 0.2.0.8 (" + Diagnostics.INTERNAL_BUILD
+                + " · 核心 313.90)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -769,7 +769,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("核心 313.71，服务端请同步升级到 313.71（313.43 及以前服务端有密码者可使其停机；旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
+        TextView coreNote = text("核心 313.90，服务端请同步升级到 313.90（313.43 及以前服务端有密码者可使其停机；旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -6508,7 +6508,7 @@ i.putExtra("integrated", tsu);
             topLines = stripTopKeyLine(topLines, dead);
             pasteTop = stripTopKeyLine(pasteTop, dead);
         }
-        // tun-mtu 钳死与 TunService establish 对齐 (直连 9000,
+        // tun-mtu 钳死与 TunService establish 对齐 (直连官方 1380,
         // via 按 mtu; 防 netstack 与 TUN 接口 MTU 不一致
         // 分片/黑洞); 表单/粘贴写了也剥掉统一写。
         if (integrated) {
@@ -10416,8 +10416,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 本版核心 313.71 须同步升级服务端到 "
-                                + "313.71 (服务器跑 s.sh 一键更新), "
+                        ? "\n\n⚠️ 本版核心 313.90 须同步升级服务端到 "
+                                + "313.90 (服务器跑 s.sh 一键更新), "
                                 + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);
