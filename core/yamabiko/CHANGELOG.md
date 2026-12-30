@@ -13,6 +13,56 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 313.90 — 2026-12-30
+
+- **Made for Russia's firewall: where each connection has a few packets and then none, yamabiko goes on by one after another**,
+  in the same session (with `look`). That is how it treats connections to many data centres abroad. yamabiko used to go from one
+  name to the next for good, with a new session every second or two: simulated by what was measured there, 0 to 24 of 399
+  requests were answered in 40 s, and now all are, as soon as with nothing between. For downloads it takes a
+  name that gets through, which you have to know: `look-name` takes several, with commas, and one that works is found and
+  remembered. The server is to be as new: with one of up to 313.71 most answers take one to three seconds.
+  [Setups](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#where-each-connection-is-cut-after-a-few-packets) says
+  what to do there. Settings, Paths and sessions has a switch for it (`renew-flows`).
+- **A lane with several exits leaves one whose connections the network cuts** for one where they go on.
+- **Names of your own network open with the tunnel up**, on every system: those under `.lan`, `.home.arpa`, `.local` and the like
+  are asked of its own resolver. A rule for them comes first.
+- **yamabiko starts on a network that has IPv6 alone**, or has it first. With networks that go direct it ended with an error, and
+  as a service was started again until there was IPv4 too.
+- **An update stays on a slow machine too.** Unless the new program is seen to work it goes back to the one before, and it had
+  a minute for that from before it began: one that took most of it to come up always went back. The minute counts from
+  when it can be asked now.
+- **An update that has stopped coming says so after 20 s.** It could be minutes, and what it said then was a page of
+  address.
+- **The first page has all of "Home country" over its field** where the system does not say which country it is in. In
+  English and in Japanese the end of it was cut off.
+
+### Faster
+
+- **On an x86 processor without AVX-512 yamabiko takes some 7 % less of the processor for a download that loses 20 %**, and with
+  a server as new it goes 9 % faster by one whose server has none either (AMD's before Zen 4, Intel's before Ice Lake).
+  Encryption takes a quarter less time where the processor has no wide AES instructions. The numbers are in tsubasa's changelog.
+- **With many connections open and at rest yamabiko takes less of the processor**: with a download, pages and datagrams
+  19 % less beside 128 of them, and 32 % less beside 512. (By PatchouliTC, tsubasa's pull requests 83 and 89.)
+- **A connection that was cut costs less** (with `look`): the longest that a request took was 1.02 s, where it was 1.14
+  (60 ms there and back, simulated).
+
+### Fixed
+
+- **An answer that stops with its first packets is asked about after a round trip or so.** Where its connection had been cut
+  and nothing else was asked for, the page stood still until the next keepalive, for 28 s in one test.
+- **Many uploads at once take less memory**: what waits to be sent is 8 MB for all of them, and not for each. Sixteen
+  take 220 MB, for 400.
+- **A first start takes a link that has an IPv6 network as well** (`ip=10.9.0.0/24,fd09::/64`), as a server with IPv6 in its
+  tunnel gives it, and IPv6 goes through the tunnel then. It said that the configuration was invalid. (Found by
+  Hy1an, issue 22.)
+- **A list that did not come is asked for again in two seconds, not in a minute.** On Windows a first start asked before the
+  system knew the tunnel's resolvers, and the rules by lists did nothing for that minute. (Found by Hy1an, issue 21.)
+- **By a link that takes shorter datagrams (a phone's network, a tunnel in another) what goes packet by packet is not
+  repaired many times over.** Simulated, 1 Mbit/s had 7 to 22 repairs to a packet for its first six seconds; it has one or
+  two. (Found by aborkun, tsubasa's pull requests 80 and 81.)
+- With `transport = "faketcp-auto"` and no WinDivert beside `yamabiko.exe` the log says so once, and not at each try. (Found by
+  Hy1an, issue 20.)
+
 ## 313.71 — 2026-12-29
 
 It works with a server of any 310, 312 or 313. **One of up to 313.43 should be updated**: whoever has a password of it

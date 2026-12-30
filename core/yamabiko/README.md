@@ -74,7 +74,8 @@ A link is `tsubasa://PASSWORD@server.example:15300?obfs=tls&ip=10.9.0.0/24#home`
 the password, with what is no letter or digit percent-encoded, the address and
 port, `obfs=tls` for the obfuscation, and a name. `ip` is the network of the
 server's clients, in which yamabiko picks itself an address, or, from a server
-without `-multi`, the one client's address (`10.9.0.2/24`). A `tsubasa-tun` before
+without `-multi`, the one client's address (`10.9.0.2/24`); from one whose tunnel
+has IPv6 as well, an IPv6 one follows it after a comma. A `tsubasa-tun` before
 310.34 has no `-link`, and the link is written by hand. The address of a
 subscription, which gives several, does as well.
 
@@ -258,7 +259,8 @@ Mac needs to be told before it opens `Yamabiko.app`.
   packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
   the flow with Chrome's TLS ClientHello. yamabiko chooses the site; where a network
   cuts one off by its name it goes on in another's, at another port of the server, and does not ask
-  for that one again for a day. `look-name = "a.site.example"` is for a site of your own. To anyone
+  for that one again for a day. `look-name = "a.site.example"` is for a site of your own, or
+  for several with commas, of which one that gets through is used. To anyone
   who probes the server it is that site; nothing is set there (one older than 312.25 needs
   `-look quic -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
   answers only a hello that no browser would send, so yamabiko sends it that one, and

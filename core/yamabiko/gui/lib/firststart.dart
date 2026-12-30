@@ -131,7 +131,11 @@ class _FirstStartState extends State<FirstStart> {
                           textCapitalization: TextCapitalization.characters,
                           style: const TextStyle(fontSize: 13),
                           decoration: InputDecoration(
-                              labelText: tr('Home country'), counterText: ''),
+                              labelText: tr('Home country'),
+                              // In the field it is too long for it.
+                              floatingLabelBehavior:
+                                  FloatingLabelBehavior.always,
+                              counterText: ''),
                         ),
                       ),
                       const SizedBox(width: 14),
