@@ -14,6 +14,7 @@ CONF_31333=$CONF_DIR/config-313.33
 CONF_31334=$CONF_DIR/config-313.34
 CONF_31343=$CONF_DIR/config-313.43
 CONF_31371=$CONF_DIR/config-313.71
+CONF_31390=$CONF_DIR/config-313.90
 CONF_310_OLD=$CONF_DIR/config-310.30
 CONF_310_OLD2=$CONF_DIR/config-310.29
 CONF_310_OLD3=$CONF_DIR/config-310.34
@@ -55,7 +56,7 @@ RELAY_UP_TRANSPORT=follow
 CARRY_ON=""
 RELAY_DROPPED=0
 RELAY_LEGACY_FORWARD=0
-MIDDLE_PROFILE=313.71
+MIDDLE_PROFILE=313.90
 RELAY_FEC=""
 RELAY_CC=""
 RELAY_FIREWALL=""
@@ -69,9 +70,9 @@ SAVE_CREATE_RELAY=0
 FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
-PROFILE=313.71
-SCRIPT_VERSION=9.7.42
-LATEST_PROFILE=313.71
+PROFILE=313.90
+SCRIPT_VERSION=9.7.43
+LATEST_PROFILE=313.90
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
 SCRIPT_API_URL="https://api.github.com/repos/bigcow666/tsuxray/contents/s.sh?ref=main"
@@ -176,8 +177,8 @@ valid_nexts() { # 出口组: 逗号分隔 host:port, 至少一个
     IFS="$oldifs"
     return 0
 }
-# 中转程序版本策略 (统一): 中转程序版本独立记录 MIDDLE_PROFILE, 默认 313.71,
-# 菜单13可改 301.01/312.25/313.05/313.33/313.34/313.43/313.71 (须与下一跳同代; 313 与 312 同 310 代互通); 装/更新/切服务端档不擅自覆盖
+# 中转程序版本策略 (统一): 中转程序版本独立记录 MIDDLE_PROFILE, 默认 313.90,
+# 菜单13可改 301.01/312.25/313.05/313.33/313.34/313.43/313.71/313.90 (须与下一跳同代; 313 与 312 同 310 代互通); 装/更新/切服务端档不擅自覆盖
 # 已装中转程序的版本, 状态页显示实际版本。链入口代次随服务端档, 切档须警告。
 # 有效版本以已装二进制实际版本为准: 记录缺失/无效/与二进制不一致时绝不默认
 # 最新版, 否则一键更新中转会静默升档 (异代下一跳连不上); 二进制没装/读不到
@@ -185,12 +186,12 @@ valid_nexts() { # 出口组: 逗号分隔 host:port, 至少一个
 middle_profile_detected_raw() {
     [ -x "$BIN_MIDDLE" ] || return 0
     local v; v=$("$BIN_MIDDLE" -version 2>/dev/null | head -n1)
-    case "$v" in *301.01*) echo 301.01;; *313.71*) echo 313.71;; *313.43*) echo 313.43;; *313.34*) echo 313.34;; *313.33*) echo 313.33;; *313.05*) echo 313.05;; *312.25*|*310.34*|*310.30*|*310.29*) echo 312.25;; *) ;; esac
+    case "$v" in *301.01*) echo 301.01;; *313.90*) echo 313.90;; *313.71*) echo 313.71;; *313.43*) echo 313.43;; *313.34*) echo 313.34;; *313.33*) echo 313.33;; *313.05*) echo 313.05;; *312.25*|*310.34*|*310.30*|*310.29*) echo 312.25;; *) ;; esac
 }
 middle_profile_eff() {
     local d; d=$(middle_profile_detected_raw)
     [ -n "$d" ] && { echo "$d"; return; }
-    case "${MIDDLE_PROFILE:-}" in 301.01|312.25|313.05|313.33|313.34|313.43|313.71) echo "$MIDDLE_PROFILE";; *) echo 313.71;; esac
+    case "${MIDDLE_PROFILE:-}" in 301.01|312.25|313.05|313.33|313.34|313.43|313.71|313.90) echo "$MIDDLE_PROFILE";; *) echo 313.90;; esac
 }
 middle_bin_version() {
     [ -x "$BIN_MIDDLE" ] || { echo "未装"; return; }
@@ -218,7 +219,7 @@ update_relay_conf_key() { # key value
 }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; FIREWALL=1; HELLO=1; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=313.71; RELAY_FEC=""; RELAY_CC=""; RELAY_FIREWALL=""; RELAY_MIGRATED=0; PROFILE=313.71
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; FIREWALL=1; HELLO=1; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=313.90; RELAY_FEC=""; RELAY_CC=""; RELAY_FIREWALL=""; RELAY_MIGRATED=0; PROFILE=313.90
     CONF_CORRUPT=0; RELAY_CONF_CORRUPT=0; PORT_RAW=""; PORT_INVALID=0; PORTS_RAW=""; PORTS_INVALID=0
     local conf_ok=0
     if [ -f "$CONF" ]; then
@@ -239,7 +240,7 @@ load_conf() {
         # 存量误填 LOOKSITE=auto:443 归一为空 (自动选站), 不带进单元/链接
         case "$(printf '%s' "${LOOKSITE%:*}" | tr 'A-Z' 'a-z')" in auto) LOOKSITE="";; esac
         FAKETCP=0
-        case "$PROFILE" in 301.01|312.25|313.05|313.33|313.34|313.43|313.71) ;; 310.29|310.30|310.34) PROFILE=312.25;; *) PROFILE=301.01;; esac
+        case "$PROFILE" in 301.01|312.25|313.05|313.33|313.34|313.43|313.71|313.90) ;; 310.29|310.30|310.34) PROFILE=312.25;; *) PROFILE=301.01;; esac
         if [ ! -f "$CONF_310" ]; then
             if [ -f "$CONF_310_OLD3" ]; then cp "$CONF_310_OLD3" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
             elif [ -f "$CONF_310_OLD" ]; then cp "$CONF_310_OLD" "$CONF_310" 2>/dev/null && chmod 600 "$CONF_310";
@@ -323,7 +324,7 @@ save_server_conf() {
     local snapdst=""
     case "$PROFILE" in
         301.01) snapdst="$CONF_301";; 312.25) snapdst="$CONF_310";;
-        313.05) snapdst="$CONF_313";; 313.33) snapdst="$CONF_31333";; 313.34) snapdst="$CONF_31334";; 313.43) snapdst="$CONF_31343";; 313.71) snapdst="$CONF_31371";;
+        313.05) snapdst="$CONF_313";; 313.33) snapdst="$CONF_31333";; 313.34) snapdst="$CONF_31334";; 313.43) snapdst="$CONF_31343";; 313.71) snapdst="$CONF_31371";; 313.90) snapdst="$CONF_31390";;
     esac
     # 快照写失败必须明说并返回失败: 吞掉会留旧快照, 以后切档/一键更新悄悄回退旧端口密码
     if [ -n "$snapdst" ] && ! { cp "$CONF" "$snapdst" && chmod 600 "$snapdst"; }; then
@@ -371,7 +372,7 @@ tx_begin() {
     middle_running && TX_WAS_MIDDLE_RUNNING=1 || TX_WAS_MIDDLE_RUNNING=0
     TX_DIR=$(mktemp -d) || { TX_DIR=""; return 1; }
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$RELAY_CONF relay-config" \
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$CONF_31390 config-313.90" "$RELAY_CONF relay-config" \
                 "$SYSTEMD_DIR/tsubasa.service unit-server-systemd" "$SYSTEMD_DIR/tsubasa-middle.service unit-middle-systemd" \
                 "$INITD_DIR/tsubasa unit-server-initd" "$INITD_DIR/tsubasa-middle unit-middle-initd" \
                 "$BIN bin-server" "$BIN_MIDDLE bin-middle"; do
@@ -386,7 +387,7 @@ tx_rollback() {
     [ -n "$TX_DIR" ] || return 0
     echo "操作失败, 回滚到操作前状态 (配置/档位/单元/二进制都恢复)..."
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$RELAY_CONF relay-config" \
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$CONF_31390 config-313.90" "$RELAY_CONF relay-config" \
                 "$SYSTEMD_DIR/tsubasa.service unit-server-systemd" "$SYSTEMD_DIR/tsubasa-middle.service unit-middle-systemd" \
                 "$INITD_DIR/tsubasa unit-server-initd" "$INITD_DIR/tsubasa-middle unit-middle-initd" \
                 "$BIN bin-server" "$BIN_MIDDLE bin-middle"; do
@@ -410,11 +411,11 @@ tx_rollback() {
     echo "已回滚: 档位/配置与二进制一致, 没留半新半旧"
 }
 
-switch_profile() { # switch_profile 301.01|312.25|313.05|313.33|313.34|313.43|313.71
+switch_profile() { # switch_profile 301.01|312.25|313.05|313.33|313.34|313.43|313.71|313.90
     local target="$1" snap tport tports
     load_conf
     [ "$PROFILE" = "$target" ] && { echo "已是 $target"; return 0; }
-    case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; 313.05) snap="$CONF_313";; 313.33) snap="$CONF_31333";; 313.34) snap="$CONF_31334";; 313.43) snap="$CONF_31343";; 313.71) snap="$CONF_31371";; *) die "未知内核 $target"; return 1;; esac
+    case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; 313.05) snap="$CONF_313";; 313.33) snap="$CONF_31333";; 313.34) snap="$CONF_31334";; 313.43) snap="$CONF_31343";; 313.71) snap="$CONF_31371";; 313.90) snap="$CONF_31390";; *) die "未知内核 $target"; return 1;; esac
     if relay_has_exit; then
         echo "警告: 链入口开着, 切到 $target 后链入口代次随服务端变; 上一级中转机须同为 $target 代才能连上, 异代连不上"
     fi
@@ -440,7 +441,7 @@ switch_profile() { # switch_profile 301.01|312.25|313.05|313.33|313.34|313.43|31
     PROFILE="$target"
     SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return 1; }
     echo "切换内核到 $PROFILE (另一档服务端配置已单独保留, 中转/链入口独立保留)"
-    case "$PROFILE" in 313.33|313.34|313.43|313.71) [ "$CLIENT2CLIENT" = "1" ] && echo "提醒: 客户端互通开着, 313.33 起客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入";; esac
+    case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90) [ "$CLIENT2CLIENT" = "1" ] && echo "提醒: 客户端互通开着, 313.33 起客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入";; esac
     echo "注意: 310 与 301 空口不互通, App 须同代版本; 服务端重启会断一下, 客户端自动重连"
     install_deps || { die "依赖安装失败"; tx_rollback; return 1; }
     download_bin || { tx_rollback; return 1; }
@@ -467,19 +468,20 @@ do_switch_profile() {
     installed || { echo "未安装, 先选 [1]"; return; }
     load_conf
     echo "----- 切换内核 -----"
-    echo " 1. 313.71 (最新, 与 310/312/313 互通, 含 313.70 安全修复: 313.43 及以前有密码者可停服务端, 建议升) $([ "$PROFILE" = 313.71 ] && echo '[当前]')"
-    echo " 2. 313.43 (与 310/312/313 互通, 首次访问站点不等DNS往返须两端同升) $([ "$PROFILE" = 313.43 ] && echo '[当前]')"
-    echo " 3. 313.34 (与 310/312/313 互通) $([ "$PROFILE" = 313.34 ] && echo '[当前]')"
-    echo " 4. 313.33 (与 310/312/313 互通, 新功能须两端同升) $([ "$PROFILE" = 313.33 ] && echo '[当前]')"
-    echo " 5. 313.05 (与 310/312 互通) $([ "$PROFILE" = 313.05 ] && echo '[当前]')"
-    echo " 6. 312.25 (与 310.29/310.30 互通) $([ "$PROFILE" = 312.25 ] && echo '[当前]')"
+    echo " 1. 313.90 (最新, 与 310/312/313 互通, 含 313.70 安全修复: 313.43 及以前有密码者可停服务端, 建议升) $([ "$PROFILE" = 313.90 ] && echo '[当前]')"
+    echo " 2. 313.71 (与 310/312/313 互通, 含 313.70 安全修复) $([ "$PROFILE" = 313.71 ] && echo '[当前]')"
+    echo " 3. 313.43 (与 310/312/313 互通, 首次访问站点不等DNS往返须两端同升) $([ "$PROFILE" = 313.43 ] && echo '[当前]')"
+    echo " 4. 313.34 (与 310/312/313 互通) $([ "$PROFILE" = 313.34 ] && echo '[当前]')"
+    echo " 5. 313.33 (与 310/312/313 互通, 新功能须两端同升) $([ "$PROFILE" = 313.33 ] && echo '[当前]')"
+    echo " 6. 313.05 (与 310/312 互通) $([ "$PROFILE" = 313.05 ] && echo '[当前]')"
+    echo " 7. 312.25 (与 310.29/310.30 互通) $([ "$PROFILE" = 312.25 ] && echo '[当前]')"
     echo "    注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须"
-    echo " 7. 301.01 (旧空口, 须 App .16 及以前) $([ "$PROFILE" = 301.01 ] && echo '[当前]')"
+    echo " 8. 301.01 (旧空口, 须 App .16 及以前) $([ "$PROFILE" = 301.01 ] && echo '[当前]')"
     echo " 0. 返回"
     ask "选择" "0"
     case "$REPLY" in
-        1|2|3|4|5|6|7)
-           local _t=313.71; [ "$REPLY" = "2" ] && _t=313.43; [ "$REPLY" = "3" ] && _t=313.34; [ "$REPLY" = "4" ] && _t=313.33; [ "$REPLY" = "5" ] && _t=313.05; [ "$REPLY" = "6" ] && _t=312.25; [ "$REPLY" = "7" ] && _t=301.01
+        1|2|3|4|5|6|7|8)
+           local _t=313.90; [ "$REPLY" = "2" ] && _t=313.71; [ "$REPLY" = "3" ] && _t=313.43; [ "$REPLY" = "4" ] && _t=313.34; [ "$REPLY" = "5" ] && _t=313.33; [ "$REPLY" = "6" ] && _t=313.05; [ "$REPLY" = "7" ] && _t=312.25; [ "$REPLY" = "8" ] && _t=301.01
            if [ "$_t" != "$PROFILE" ] && { relay_has_middle || relay_has_exit; }; then
                echo "警告: 中转/链入口开着。链入口代次随服务端档变, 上一级中转须同代; 本机中转程序版本保持 $(middle_profile_detected) 不变, 须与下一跳同代。异代连不上。"
                ask "确认切到 $_t? (y/N)" "N"
@@ -590,7 +592,7 @@ show_link() {
     fi
     # hello=browser 是官方新标识: 告诉客户端服务端较新。只在服务端档
     # 313 且开关开时写; 旧档 (312.25/301.01) 链接绝不写, 不能冒充新服务端。
-    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71) _hello_ok=1;; *) _hello_ok=0;; esac; if [ "$_hello_ok" = "1" ] && [ "$HELLO" = "1" ] && [ -n "$LOOK" ]; then add_q "hello=browser"; fi
+    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90) _hello_ok=1;; *) _hello_ok=0;; esac; if [ "$_hello_ok" = "1" ] && [ "$HELLO" = "1" ] && [ -n "$LOOK" ]; then add_q "hello=browser"; fi
     add_q "fec=$FEC"
     add_q "cc=$CC"
     add_q "streams=$STREAMS"
@@ -657,6 +659,11 @@ download_bin() { # download_bin [middle] [档位]  middle=只装中转程序; �
             case "$arch" in
                 amd64) sha=56313080c510659da7604eac8027a27171dadcd7a2dc9b107da2b96a8f2aa6d5;;
                 arm64) sha=67b82bb9e0af72118098cd2b3365ed3d33e6afbca19d6fdd33287406d8142c80;;
+            esac;;
+        313.90) repo=AFK-in-RL/tsubasa; tag=v313.90; ver=313.90
+            case "$arch" in
+                amd64) sha=eabc88cc8b18bb5f433bea66ee3cfdb7407a4e42b6ad5a643e54b42b9b81f1c2;;
+                arm64) sha=d716438dac4b2fc9b6ab05e6a4722ea3a3b2e9ab0768ab325581ac4b678ac397;;
             esac;;
         313.71) repo=AFK-in-RL/tsubasa; tag=v313.71; ver=313.71
             case "$arch" in
@@ -832,7 +839,7 @@ write_service() { # write_service [strict]
     [ "$CLIENT2CLIENT" = "1" ] && args="$args -client-to-client"
     # firewall 官方默认开: 开不传参; 关只给 313 档传 -firewall=false
     # (旧档二进制不认新参数, 不传; 设置保留, 切回 313 自动生效)
-    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71) _fw_ok=1;; *) _fw_ok=0;; esac; if [ "$FIREWALL" = "0" ] && [ "$_fw_ok" = "1" ]; then args="$args -firewall=false"; fi
+    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90) _fw_ok=1;; *) _fw_ok=0;; esac; if [ "$FIREWALL" = "0" ] && [ "$_fw_ok" = "1" ]; then args="$args -firewall=false"; fi
     local carry_esc=""
     if relay_has_exit && [ "$CARRY_OMITTED" != "1" ]; then
         if [ -z "$RELAY_CARRY_PORT" ] || [ -z "$RELAY_PASSWORD" ] || [ "$RELAY_PASSWORD" = "$PASSWORD" ]; then
@@ -850,13 +857,13 @@ write_service() { # write_service [strict]
         fi
     fi
     [ -n "$IDLE" ] && args="$args -idle $IDLE"
-    # 313.71 官方 -check 预检: 二进制确为 313.71 时先验整套启动参数, 不合格不写单元
+    # 313.71/313.90 官方 -check 预检: 二进制与档位同为 313.71/313.90 时先验整套启动参数, 不合格不写单元
     # (旧档二进制没这个开关, 绝不传; 参数与单元 ExecStart 完全一致, 密码走 env 同单元)。
-    if [ "$PROFILE" = "313.71" ] && [ -x "$BIN" ]; then
-        case "$(bin_version)" in *313.71*)
+    if { [ "$PROFILE" = "313.71" ] || [ "$PROFILE" = "313.90" ]; } && [ -x "$BIN" ]; then
+        case "$(bin_version)" in *"$PROFILE"*)
             # shellcheck disable=SC2086
             if ! TSUBASA_PASSWORD="$PASSWORD" TSUBASA_CARRY_PASSWORD="${RELAY_PASSWORD:-}" "$BIN" $args -check >/dev/null 2>&1; then
-                die "313.71 官方 -check 预检没过, 没写单元 (参数与当前二进制冲突, 看日志/菜单 [12] 切档)"
+                die "$PROFILE 官方 -check 预检没过, 没写单元 (参数与当前二进制冲突, 看日志/菜单 [12] 切档)"
                 return 1
             fi;;
         esac
@@ -879,7 +886,7 @@ write_service() { # write_service [strict]
             echo "ExecStart=$BIN $args"
             # 热升级: 313 服务端收 SIGHUP 不断连换新二进制 (官方 tsubasa-tun);
             # 只给 313 单元写, 旧档进程收 HUP 会被默认动作杀掉, 绝不写。
-            case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71) echo "ExecReload=/bin/kill -HUP \$MAINPID";; esac
+            case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90) echo "ExecReload=/bin/kill -HUP \$MAINPID";; esac
             echo "Restart=always"
             echo "[Install]"
             echo "WantedBy=multi-user.target"
@@ -1043,7 +1050,7 @@ svc_reload_wait() { # svc_reload_wait 旧PID
 # 更新后让新二进制生效: 更新前已是 313 档、参数签名未变、systemd 且在跑时
 # 优先 reload 热升级 (不断连), 判活失败回退 restart; 其余情况直接 restart。
 # 中转程序 SIGHUP 支持未证实, 不走这里 (中转仍重启, 见 restart_relay_if_on)。
-profile_rank() { case "$1" in 301.01) echo 1;; 312.25) echo 2;; 313.05) echo 3;; 313.33) echo 4;; 313.34) echo 5;; 313.43) echo 6;; 313.71) echo 7;; *) echo 0;; esac; }
+profile_rank() { case "$1" in 301.01) echo 1;; 312.25) echo 2;; 313.05) echo 3;; 313.33) echo 4;; 313.34) echo 5;; 313.43) echo 6;; 313.71) echo 7;; 313.90) echo 8;; *) echo 0;; esac; }
 svc_reload_or_restart() { # svc_reload_or_restart 更新前档位 更新前单元签名 更新前二进制版本
     local was_profile="$1" old_sig="$2" was_version="${3:-}" old_pid new_sig was313=0
     old_pid=$(tun_pid)
@@ -1051,11 +1058,11 @@ svc_reload_or_restart() { # svc_reload_or_restart 更新前档位 更新前单�
     # 正在跑的进程必须是 313 本人才收 HUP: 配置档写 313 但二进制还是旧版的
     # 半坏状态下 HUP 会杀旧进程, 这种情况直接重启换新二进制。
     # 降档 (如 313.34->313.33) 热升级未证实, 不走 reload, 直接重启 (安全)。
-    case "$was_profile" in 313.05|313.33|313.34|313.43|313.71) case "$was_version" in *313.05*|*313.33*|*313.34*|*313.43*|*313.71*) was313=1;; esac;; esac
+    case "$was_profile" in 313.05|313.33|313.34|313.43|313.71|313.90) case "$was_version" in *313.05*|*313.33*|*313.34*|*313.43*|*313.71*|*313.90*) was313=1;; esac;; esac
     local was_ver_profile=""
-    case "$was_version" in *313.71*) was_ver_profile=313.71;; *313.43*) was_ver_profile=313.43;; *313.34*) was_ver_profile=313.34;; *313.33*) was_ver_profile=313.33;; *313.05*) was_ver_profile=313.05;; *312.25*) was_ver_profile=312.25;; *301.01*) was_ver_profile=301.01;; esac
+    case "$was_version" in *313.90*) was_ver_profile=313.90;; *313.71*) was_ver_profile=313.71;; *313.43*) was_ver_profile=313.43;; *313.34*) was_ver_profile=313.34;; *313.33*) was_ver_profile=313.33;; *313.05*) was_ver_profile=313.05;; *312.25*) was_ver_profile=312.25;; *301.01*) was_ver_profile=301.01;; esac
     if [ "$(profile_rank "$PROFILE")" -lt "$(profile_rank "$was_profile")" ] || [ "$(profile_rank "$PROFILE")" -lt "$(profile_rank "$was_ver_profile")" ]; then was313=0; fi
-    if [ "$was313" = "1" ] && { [ "$PROFILE" = "313.05" ] || [ "$PROFILE" = "313.33" ] || [ "$PROFILE" = "313.34" ] || [ "$PROFILE" = "313.43" ] || [ "$PROFILE" = "313.71" ]; } && is_systemd \
+    if [ "$was313" = "1" ] && { [ "$PROFILE" = "313.05" ] || [ "$PROFILE" = "313.33" ] || [ "$PROFILE" = "313.34" ] || [ "$PROFILE" = "313.43" ] || [ "$PROFILE" = "313.71" ] || [ "$PROFILE" = "313.90" ]; } && is_systemd \
         && [ -n "$old_pid" ] && svc_running \
         && grep -qs '^ExecReload=' "$SYSTEMD_DIR/tsubasa.service" \
         && [ -n "$old_sig" ] && [ "$old_sig" = "$new_sig" ]; then
@@ -1065,7 +1072,7 @@ svc_reload_or_restart() { # svc_reload_or_restart 更新前档位 更新前单�
             return 0
         fi
         echo "热升级 reload 没判活, 回退重启 (会断一下, 客户端自动重连)..."
-    elif [ "$was313" = "1" ] && { [ "$PROFILE" = "313.05" ] || [ "$PROFILE" = "313.33" ] || [ "$PROFILE" = "313.34" ] || [ "$PROFILE" = "313.43" ] || [ "$PROFILE" = "313.71" ]; } && is_systemd && svc_running; then
+    elif [ "$was313" = "1" ] && { [ "$PROFILE" = "313.05" ] || [ "$PROFILE" = "313.33" ] || [ "$PROFILE" = "313.34" ] || [ "$PROFILE" = "313.43" ] || [ "$PROFILE" = "313.71" ] || [ "$PROFILE" = "313.90" ]; } && is_systemd && svc_running; then
         echo "启动参数已变或旧单元没 ExecReload, 热升级不适用, 改重启生效 (会断一下)..."
     fi
     svc_restart_wait
@@ -1096,58 +1103,61 @@ bin_version() { [ -x "$BIN" ] && "$BIN" -version 2>/dev/null | head -n1 || echo 
 # 313.70 安全修复提醒: 存量档不静默升, 但旧档风险必须明说 (312.25-313.43 有密码者可停服务端)
 warn_old_profile_security() {
     case "$PROFILE" in 312.25|313.05|313.33|313.34|313.43)
-        echo "安全提醒: 当前服务端档 $PROFILE 在 313.70 安全修复之前 (有密码者可停服务端), 建议菜单 [2] 一键更新到 313.71; 存量档不会被静默升级";;
+        echo "安全提醒: 当前服务端档 $PROFILE 在 313.70 安全修复之前 (有密码者可停服务端), 建议菜单 [2] 一键更新到 313.90; 存量档不会被静默升级";;
     esac
 }
 
 # 旧版迁移提示: 默认新功能全开 (多端口8等)
 do_migrate_prompt() {
     local ver; ver=$(bin_version)
-    case "$ver" in *313.71*) return 0;; esac
+    case "$ver" in *313.90*) return 0;; esac
     echo "检测到旧版服务端: ${ver:-未知版本/旧手动安装}"
-    echo "最新版 313.71: 与 310/312/313 互通; 含 313.70 安全修复 (313.43 及以前有密码者可停服务端, 官方建议升服务端) 与 313.71 省内存; 新功能须两端同升"
+    echo "最新版 313.90: 与 310/312/313 互通; 含 313.70 安全修复 (313.43 及以前有密码者可停服务端, 官方建议升服务端), 313.90 连接被限几包即断时自动续流 (须两端同升, look 客户端) 与陌生流量上限收紧 (只升服务端); 新功能须两端同升"
     echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须; 菜单 [12] 可切回 301.01。"
     echo "多端口默认8: 安全组须放行 UDP $PORT-$((PORT+7)) , 不放行则只有首端口可用。"
-    ask "是否更新至最新版 313.71? (Y/n)" "Y"
+    ask "是否更新至最新版 313.90? (Y/n)" "Y"
     case "$REPLY" in n|N) echo "已取消更新, 保持旧版"; return 1;; esac
     PORTS=8
-    echo "更新至 313.71 (菜单 [4] 可改)"
+    echo "更新至 313.90 (菜单 [4] 可改)"
     return 0
 }
 
 choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
     local def=1
-    [ "$PROFILE" = "313.43" ] && def=2
-    [ "$PROFILE" = "313.34" ] && def=3
-    [ "$PROFILE" = "313.33" ] && def=4
-    [ "$PROFILE" = "313.05" ] && def=5
-    [ "$PROFILE" = "312.25" ] && def=6
-    [ "$PROFILE" = "301.01" ] && def=7
+    [ "$PROFILE" = "313.71" ] && def=2
+    [ "$PROFILE" = "313.43" ] && def=3
+    [ "$PROFILE" = "313.34" ] && def=4
+    [ "$PROFILE" = "313.33" ] && def=5
+    [ "$PROFILE" = "313.05" ] && def=6
+    [ "$PROFILE" = "312.25" ] && def=7
+    [ "$PROFILE" = "301.01" ] && def=8
     echo "请选择内核版本 (各档配置分开存, 菜单 [12] 可切换):"
-    echo " 1. 313.71 (最新, 与 310/312/313 互通; 含 313.70 安全修复建议升服务端; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
-    echo " 2. 313.43 (与 310/312/313 互通; 首次访问站点不等DNS往返须两端同升; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
-    echo " 3. 313.34 (与 310/312/313 互通; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
-    echo " 4. 313.33 (与 310/312/313 互通; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
-    echo " 5. 313.05 (与 310/312 互通)"
-    echo " 6. 312.25 (与 310.29/310.30 互通)"
+    echo " 1. 313.90 (最新, 与 310/312/313 互通; 含 313.70 安全修复建议升服务端; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 2. 313.71 (与 310/312/313 互通; 含 313.70 安全修复; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 3. 313.43 (与 310/312/313 互通; 首次访问站点不等DNS往返须两端同升; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 4. 313.34 (与 310/312/313 互通; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 5. 313.33 (与 310/312/313 互通; look伪装站自动选+多端口8+端口跳跃10m+FEC+Streams)"
+    echo " 6. 313.05 (与 310/312 互通)"
+    echo " 7. 312.25 (与 310.29/310.30 互通)"
     echo "    注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须"
-    echo " 7. 301.01 (旧空口, 须 App .16 及以前)"
+    echo " 8. 301.01 (旧空口, 须 App .16 及以前)"
     echo " 0. 返回"
     while true; do
         ask "选择" "$def"
         case "$REPLY" in
             0) return 1;;
-            1) PROFILE=313.71;;
-            2) PROFILE=313.43;;
-            3) PROFILE=313.34;;
-            4) PROFILE=313.33;;
-            5) PROFILE=313.05;;
-            6) PROFILE=312.25;;
-            7) PROFILE=301.01;;
-            *) echo "无效选择: 填 1 / 2 / 3 / 4 / 5 / 6 / 7 / 0, 输错不会默认选"; continue;;
+            1) PROFILE=313.90;;
+            2) PROFILE=313.71;;
+            3) PROFILE=313.43;;
+            4) PROFILE=313.34;;
+            5) PROFILE=313.33;;
+            6) PROFILE=313.05;;
+            7) PROFILE=312.25;;
+            8) PROFILE=301.01;;
+            *) echo "无效选择: 填 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 / 0, 输错不会默认选"; continue;;
         esac
         if [ "${1:-}" = "fresh" ]; then
-            LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71) LOOKSITE="";; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1; FIREWALL=1; HELLO=1
+            LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90) LOOKSITE="";; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1; FIREWALL=1; HELLO=1
         fi
         echo "已选 配置 $PROFILE"
         return 0
@@ -1179,7 +1189,7 @@ choose_port_mode() {
 
 # 只下中转程序: 按记录档位包下载, 但不改本机内核档位、不写任何配置快照。
 # (旧做法临时切档+save_conf, 下载后档位/快照被改不恢复; 现在档位只作下载参数。)
-# 只下中转程序: 按记录的中转程序版本下载 (默认 313.71, 菜单13可改),
+# 只下中转程序: 按记录的中转程序版本下载 (默认 313.90, 菜单13可改),
 # 不改本机服务端档位、不写服务端快照、不建假主配置。
 download_middle_keep_profile() {
     local keep_profile="$PROFILE" rc=0
@@ -1231,7 +1241,7 @@ do_update_latest() {
     old_unit_sig=$(unit_run_signature "$SYSTEMD_DIR/tsubasa.service"); was_version=$(bin_version)
     if relay_only; then
         echo "本机只装了中转, 没装服务端: 一键更新只更新中转程序 ($(middle_profile_eff)), 重写中转单元并重启, 不装不启服务端"
-        [ "$(middle_profile_eff)" != "313.71" ] && echo "提醒: 中转程序保持 $(middle_profile_eff) 不静默升档 (须与下一跳同代); 要升 313.71 菜单 [13] 选 6 改中转程序版本, 下一跳服务端建议同升 (313.70 安全修复)"
+        [ "$(middle_profile_eff)" != "313.90" ] && echo "提醒: 中转程序保持 $(middle_profile_eff) 不静默升档 (须与下一跳同代); 要升 313.90 菜单 [13] 选 6 改中转程序版本, 下一跳服务端建议同升 (313.70 安全修复)"
         tx_begin || { die "事务快照失败, 没更新"; return; }
         install_deps || { die "依赖安装失败"; tx_rollback; return; }
         download_middle_keep_profile || { tx_rollback; return; }
@@ -1255,23 +1265,23 @@ do_update_latest() {
     fi
     load_conf
     if [ "$migrating" = "1" ]; then PORT="$LEGACY_PORT"; PASSWORD="$LEGACY_PASSWORD"; MIGRATED=1; fi
-    if [ "$PROFILE" != "313.71" ] || [ "$migrating" = "1" ]; then
+    if [ "$PROFILE" != "313.90" ] || [ "$migrating" = "1" ]; then
         echo "注意: 310.29以后服务端须配 v0.2.0.0 及以后客户端, 旧客户端用 301.01 档; 310各版互通升级非必须。"
-        echo "313.71 含 313.70 安全修复 (313.43 及以前有密码者可停服务端, 官方建议升服务端), 并含 313.43 首次访问站点不等DNS往返 (须客户端同升)"
-        [ "${CARRY_ON:-}" = "1" ] && echo "警告: 链入口开着, 更新到 313.71 后链入口代次为 310, 上一级中转须同为 310 代, 异代连不上"
+        echo "313.90 含 313.70 安全修复 (313.43 及以前有密码者可停服务端, 官方建议升服务端), 并含连接被限几包即断时自动续流 (须两端同升, look 客户端) 与陌生流量上限收紧 (只升服务端)"
+        [ "${CARRY_ON:-}" = "1" ] && echo "警告: 链入口开着, 更新到 313.90 后链入口代次为 310, 上一级中转须同为 310 代, 异代连不上"
         relay_has_middle && echo "警告: 本机中转程序版本保持 $(middle_profile_detected) 不被更新覆盖, 须与下一跳同代"
         [ -n "$LOOK" ] && echo "一键更新会把 look 伪装站改成 auto (清空自动选站, 被拦自动换名换端口; 旧档快照保留原站点, 菜单 [12] 切回即恢复)"
-        ask "确认更新到 313.71? (与 310/312/313 客户端互通, 新功能须两端同升) (y/N)" "N"
+        ask "确认更新到 313.90? (与 310/312/313 客户端互通, 新功能须两端同升) (y/N)" "N"
         case "$REPLY" in y|Y) ;; *) echo "已取消更新, 保持当前版本"; return;; esac
     fi
-    # 快照优先级: 已在 313.33/313.34/313.43/313.71 时沿用当前运行配置升到 313.71 (端口/密码不变),
+    # 快照优先级: 已在 313.33/313.34/313.43/313.71/313.90 时沿用当前运行配置升到 313.90 (端口/密码不变),
     # 绝不因本档快照缺失/损坏或有旧的 313 档快照就回退到旧快照的端口密码;
-    # 更旧档 (313.05/312.25/301.01) 才按新到旧载 313 档快照 (313.71>313.43>313.34>313.33>313.05),
+    # 更旧档 (313.05/312.25/301.01) 才按新到旧载 313 档快照 (313.90>313.71>313.43>313.34>313.33>313.05),
     # 都没有则以当前设置为初始 (首次升 313 沿用当前端口密码)。
     local snap313=""
     case "$PROFILE" in
-        313.33|313.34|313.43|313.71) snap313="";;
-        *) snap313="$CONF_31371"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31343"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31334"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31333"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_313";;
+        313.33|313.34|313.43|313.71|313.90) snap313="";;
+        *) snap313="$CONF_31390"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31371"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31343"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31334"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_31333"; { [ -f "$snap313" ] && conf_syntax_ok "$snap313"; } || snap313="$CONF_313";;
     esac
     if [ -f "$snap313" ] && conf_syntax_ok "$snap313" && { relay_has_middle || relay_has_exit; }; then
         local tport tports
@@ -1283,14 +1293,14 @@ do_update_latest() {
     fi
     tx_begin || { die "事务快照失败, 没更新"; return; }
     # 先存当前档到自己快照, 再载 313 档快照; 下载/写单元失败整体回滚,
-    # 菜单不会显示 313.71 却跑旧二进制。
+    # 菜单不会显示 313.90 却跑旧二进制。
     SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     if [ -f "$snap313" ] && conf_syntax_ok "$snap313" && [ "$migrating" != "1" ]; then
         cp "$snap313" "$CONF" && chmod 600 "$CONF" || { tx_rollback; return; }
         load_conf
     fi
-    PROFILE=313.71
-    # 一键更新到 313.71: look 开着就把伪装站改 auto (清空自动选站, 被拦自动换名换端口)。
+    PROFILE=313.90
+    # 一键更新到 313.90: look 开着就把伪装站改 auto (清空自动选站, 被拦自动换名换端口)。
     # 只此入口改; 菜单 [12] 手动切档/[1] 安装选择保留已填站点, 填 auto 才清。
     # 旧档快照已在上面 save_conf 存好原站点, 切回旧档即恢复; obfs/look 关不动。
     if [ -n "$LOOK" ] && [ -n "$LOOKSITE" ]; then
@@ -1301,18 +1311,18 @@ do_update_latest() {
     fi
     SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     [ "$CLIENT2CLIENT" = "1" ] && echo "提醒: 客户端互通开着, 313.33 起客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入"
-    echo "一键更新到最新版 313.71，沿用端口 $PORT 和密码 (旧档配置单独保留, 菜单 [12] 可切回; 中转/链入口独立保留, 中转程序版本不覆盖)"
+    echo "一键更新到最新版 313.90，沿用端口 $PORT 和密码 (旧档配置单独保留, 菜单 [12] 可切回; 中转/链入口独立保留, 中转程序版本不覆盖)"
     relay_conflict_check || { echo "没更新: 端口重叠, 先改端口 (菜单13/7)"; tx_rollback; return; }
     install_deps || { die "依赖安装失败"; tx_rollback; return; }
     download_bin || { tx_rollback; return; }
-    load_conf; PROFILE=313.71; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
+    load_conf; PROFILE=313.90; SAVE_CREATE_CONF=1; save_conf || { tx_rollback; return; }
     write_service || { tx_rollback; return; }
     if ! svc_reload_or_restart "$was_profile" "$old_unit_sig" "$was_version"; then die "服务端重启失败"; tx_rollback; return; fi
     local relay_rc=0
     restart_relay_if_on || relay_rc=1
     tx_clear
     if svc_running; then
-        [ "$relay_rc" = "0" ] && echo "已更新到 313.71，服务运行中" || echo "服务端已更新到 313.71 并运行中, 但中转单元/重启失败 (看上面), 菜单 [13] 选 4 修中转"
+        [ "$relay_rc" = "0" ] && echo "已更新到 313.90，服务运行中" || echo "服务端已更新到 313.90 并运行中, 但中转单元/重启失败 (看上面), 菜单 [13] 选 4 修中转"
     else
         echo "服务未起来，看日志菜单 [9]"
     fi
@@ -1355,7 +1365,7 @@ do_install_server() {
         if [ "$PROFILE" != "$old_profile" ]; then
             # 改档: 先存旧档到旧档快照, 再载目标档快照; 不覆盖目标档快照
             local target="$PROFILE" snap=""
-            case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; 313.05) snap="$CONF_313";; 313.33) snap="$CONF_31333";; 313.34) snap="$CONF_31334";; 313.43) snap="$CONF_31343";; 313.71) snap="$CONF_31371";; esac
+            case "$target" in 301.01) snap="$CONF_301";; 312.25) snap="$CONF_310";; 313.05) snap="$CONF_313";; 313.33) snap="$CONF_31333";; 313.34) snap="$CONF_31334";; 313.43) snap="$CONF_31343";; 313.71) snap="$CONF_31371";; 313.90) snap="$CONF_31390";; esac
             PROFILE="$old_profile"; save_conf || { tx_rollback; return; }
             if [ -n "$snap" ] && [ -f "$snap" ] && conf_syntax_ok "$snap"; then
                 cp "$snap" "$CONF" && chmod 600 "$CONF" || { tx_rollback; return; }
@@ -1422,13 +1432,13 @@ do_install_server() {
 
 
 # 只装/更新中转端: 只下中转程序, 不写服务端服务、不启服务端。
-# 中转程序按记录版本下载 (默认 313.71, 菜单13可改), 不改本机服务端档位/快照, 不覆盖已有不同版本中转。
+# 中转程序按记录版本下载 (默认 313.90, 菜单13可改), 不改本机服务端档位/快照, 不覆盖已有不同版本中转。
 # 旧手动安装机先选这里: 不建假配置, 旧密码端口迁移入口保留 (选 [1] 再选 1 迁移)。
 do_install_middle() {
     load_conf
     local legacy=0
     if [ ! -f "$CONF" ] && extract_legacy; then legacy=1; fi
-    echo "中转程序版本: $(middle_profile_eff) (统一策略: 独立记录, 默认 313.71, 须与下一跳同代; 菜单 [13] 可改版本)"
+    echo "中转程序版本: $(middle_profile_eff) (统一策略: 独立记录, 默认 313.90, 须与下一跳同代; 菜单 [13] 可改版本)"
     tx_begin || { die "事务快照失败, 没装中转端"; return 1; }
     install_deps || { die "依赖安装失败"; tx_rollback; return 1; }
     if ! download_middle_keep_profile; then
@@ -1510,11 +1520,11 @@ do_status() {
     [ -n "$LOOK" ] && warn_look_site "$LOOKSITE"
     echo "中转: $(relay_disp)"
     echo "客户端互通: $(onoff "$CLIENT2CLIENT")  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
-    echo "firewall: $(onoff "$FIREWALL")$([ "$FIREWALL" = "0" ] && case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71) ;; *) echo " (旧档不传 -firewall=false, 切回313生效)";; esac)  hello=browser链接: $(onoff "$HELLO")$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && echo " (旧档链接不写, 切到313后按开关写)")  (菜单 [4] 选 11/12 改)"
-    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71) is_systemd && echo "热升级: 已是313时菜单 [2] 更新优先 reload 不断连换新二进制, 判活失败自动回退重启";; esac
+    echo "firewall: $(onoff "$FIREWALL")$([ "$FIREWALL" = "0" ] && case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90) ;; *) echo " (旧档不传 -firewall=false, 切回313生效)";; esac)  hello=browser链接: $(onoff "$HELLO")$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && echo " (旧档链接不写, 切到313后按开关写)")  (菜单 [4] 选 11/12 改)"
+    case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90) is_systemd && echo "热升级: 已是313时菜单 [2] 更新优先 reload 不断连换新二进制, 判活失败自动回退重启";; esac
     echo "中转 FEC: $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo "(跟随服务端)")  中转 CC: $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo "(跟随服务端)")  中转 firewall: $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo "(跟随服务端)") (菜单 [13] 可单独改)"
     [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 客户端互通已开启, 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"
-    case "$PROFILE" in 313.33|313.34|313.43|313.71) [ "$CLIENT2CLIENT" = "1" ] && echo "提醒: 313.33 起客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入";; esac
+    case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90) [ "$CLIENT2CLIENT" = "1" ] && echo "提醒: 313.33 起客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入";; esac
     if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
         systemctl --no-pager -l status tsubasa 2>/dev/null | head -n 5
     elif is_alpine && [ -f "$INITD_DIR/tsubasa" ]; then
@@ -1642,7 +1652,7 @@ do_settings_menu() {
         echo "----- 功能设置 (服务端) -----"
         echo " 1. 多端口范围 (当前 $PORT-$(seg_end "$PORT" "$PORTS"), 可改任意范围, 例如 30000-30007 或单个 30000, 最多64个; 首端口为主端口, 安全组放行 UDP 范围 + TCP 首端口)"
         echo " 2. max-rate 限速 (当前 ${MAXRATE:-不限}, 如 100M, off=不限/清空)"
-        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK ${LOOKSITE:-自动选站}" || echo "关"), 已填站点固定不变不随机换, 菜单3填auto清空或一键更新到313.71改auto才启用自动选/被拦换名换端口, 新装默认留空自动选, off关, 与 obfs 不共用, 须 App 同开 look)"
+        echo " 3. look QUIC伪装 (当前 $([ -n "$LOOK" ] && echo "开 $LOOK ${LOOKSITE:-自动选站}" || echo "关"), 已填站点固定不变不随机换, 菜单3填auto清空或一键更新到313.90改auto才启用自动选/被拦换名换端口, 新装默认留空自动选, off关, 与 obfs 不共用, 须 App 同开 look)"
         echo " 4. 端口跳跃时间 (当前 $(hop_disp), 默认开10m, 客户端功能经链接下发, off=关)"
         echo " 5. tail-repair 尾修补 (当前 $(onoff "$TAILREPAIR"), 官方默认开)"
         echo " 6. FEC (当前 $(onoff "$FEC"))"
@@ -1650,8 +1660,8 @@ do_settings_menu() {
         echo " 8. cc Copa (当前 $(onoff "$CC"))"
         echo " 9. idle 空闲断开 (当前 ${IDLE:-官方2m}, 如 5m, off=官方/清空)"
         echo " 10. 客户端互通 (当前 $(onoff "$CLIENT2CLIENT"), 同一服务器的客户端互通; 313.33 起客户端还须 let-in=true 才允许连入, App 高级TOML填)"
-        echo " 11. firewall 官方防火墙 (当前 $(onoff "$FIREWALL"), 官方默认开; 关只在313.05/313.33/313.34/313.43/313.71传 -firewall=false, 旧档不传防旧二进制不认参数; 中转默认跟随此开关, 菜单13选9可单独改)"
-        echo " 12. hello=browser 链接标识 (当前 $(onoff "$HELLO"), 默认开; 仅313.05/313.33/313.34/313.43/313.71生成的链接写, 告诉客户端服务端较新, 旧档链接不写; 只改链接不重启服务端)"
+        echo " 11. firewall 官方防火墙 (当前 $(onoff "$FIREWALL"), 官方默认开; 关只在313.05/313.33/313.34/313.43/313.71/313.90传 -firewall=false, 旧档不传防旧二进制不认参数; 中转默认跟随此开关, 菜单13选9可单独改)"
+        echo " 12. hello=browser 链接标识 (当前 $(onoff "$HELLO"), 默认开; 仅313.05/313.33/313.34/313.43/313.71/313.90生成的链接写, 告诉客户端服务端较新, 旧档链接不写; 只改链接不重启服务端)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
@@ -1674,10 +1684,10 @@ do_settings_menu() {
                case "$REPLY" in off|0) MAXRATE=""; echo "max-rate 已清空 (不限)";;
                    *) if [[ "$REPLY" =~ ^[0-9]+[kMG]?$ ]]; then MAXRATE="$REPLY"; else die "格式无效, 如 100M 或 off"; continue; fi;; esac
                apply_settings;;
-            3) ask "look-site 真站点 host:port (已填=固定不随机换; auto=清空启用自动选[313.33/313.34/313.43/313.71], off=关, 回车保持)" "${LOOKSITE:-auto}"
+            3) ask "look-site 真站点 host:port (已填=固定不随机换; auto=清空启用自动选[313.33/313.34/313.43/313.71/313.90], off=关, 回车保持)" "${LOOKSITE:-auto}"
                case "$REPLY" in
                    off|0) LOOK=""; OBFS=1; echo "look 已关, obfs 已自动开 (站点已记住, 不共用)";;
-                   auto) LOOK=quic; LOOKSITE=""; OBFS=0; echo "look 已开, 站点留空自动选 (313.33/313.34/313.43/313.71 服务端被拦自动换名换端口; 旧档服务端请填站点), obfs 已自动关";;
+                   auto) LOOK=quic; LOOKSITE=""; OBFS=0; echo "look 已开, 站点留空自动选 (313.33/313.34/313.43/313.71/313.90 服务端被拦自动换名换端口; 旧档服务端请填站点), obfs 已自动关";;
                    *) if valid_host_port "$REPLY"; then
                           LOOK=quic; LOOKSITE="${REPLY%:*}:$(norm_num "${REPLY##*:}")"; OBFS=0; echo "look 已开 $LOOKSITE, obfs 已自动关 (不共用)"; warn_look_site "$LOOKSITE"
                       else die "look 站点须 host:port, 主机名/IP + 端口 1-65535 (如 www.bing.com:443) 或 off"; continue; fi;;
@@ -1687,7 +1697,7 @@ do_settings_menu() {
                apply_settings;;
             5) [ "$TAILREPAIR" = "1" ] && TAILREPAIR=0 || TAILREPAIR=1; apply_settings;;
             6) [ "$FEC" = "1" ] && FEC=0 || FEC=1; apply_settings;;
-            7) if [ -z "$LOOK" ] && [ "$OBFS" = "1" ]; then OBFS=0; LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71) ;; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; echo "obfs 已关, look 已自动开 ${LOOKSITE:-自动选站} (不共用)"
+            7) if [ -z "$LOOK" ] && [ "$OBFS" = "1" ]; then OBFS=0; LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90) ;; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; echo "obfs 已关, look 已自动开 ${LOOKSITE:-自动选站} (不共用)"
                else OBFS=1; if [ -n "$LOOK" ]; then LOOK=""; echo "obfs 已开, look 已自动关 (站点已记住, 不共用)"; else echo "obfs 已开"; fi; fi
                apply_settings;;
             8) [ "$CC" = "1" ] && CC=0 || CC=1; apply_settings;;
@@ -1697,11 +1707,11 @@ do_settings_menu() {
                apply_settings;;
             10) [ "$CLIENT2CLIENT" = "1" ] && CLIENT2CLIENT=0 || CLIENT2CLIENT=1; echo "客户端互通已$(onoff "$CLIENT2CLIENT")"; [ "$CLIENT2CLIENT" = "1" ] && echo "313.33 起: 客户端须 let-in=true 才允许别人连入 (App 高级TOML), 不填默认不放行连入"; [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"; apply_settings;;
             11) [ "$FIREWALL" = "1" ] && FIREWALL=0 || FIREWALL=1
-               echo "firewall 已$(onoff "$FIREWALL"): $([ "$FIREWALL" = "0" ] && echo "313.05/313.33/313.34/313.43/313.71 传 -firewall=false 关官方防火墙, 旧档不传 (切回313自动生效)" || echo "官方默认开, 不传参数"); 中转跟随此开关时一并同步, 菜单13单独设过的中转不动"
+               echo "firewall 已$(onoff "$FIREWALL"): $([ "$FIREWALL" = "0" ] && echo "313.05/313.33/313.34/313.43/313.71/313.90 传 -firewall=false 关官方防火墙, 旧档不传 (切回313自动生效)" || echo "官方默认开, 不传参数"); 中转跟随此开关时一并同步, 菜单13单独设过的中转不动"
                apply_settings middle-follow;;
             12) [ "$HELLO" = "1" ] && HELLO=0 || HELLO=1
                save_conf || { echo "hello 设置保存失败, 没改"; continue; }
-               echo "hello=browser 链接标识已$(onoff "$HELLO"): 仅313.05/313.33/313.34/313.43/313.71生成的链接写 (当前档 $PROFILE$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && echo ", 当前旧档链接不写, 切到313后按此开关写")); 只改链接不用重启服务端, 重新复制下面链接导入"
+               echo "hello=browser 链接标识已$(onoff "$HELLO"): 仅313.05/313.33/313.34/313.43/313.71/313.90生成的链接写 (当前档 $PROFILE$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && echo ", 当前旧档链接不写, 切到313后按此开关写")); 只改链接不用重启服务端, 重新复制下面链接导入"
                show_link;;
             0) return;;
             *) echo "无效选择";;
@@ -1996,7 +2006,7 @@ relay_tx_begin() {
     PREV_RELAY_TRANSPORT="$RELAY_TRANSPORT"; PREV_RELAY_UP_TRANSPORT="$RELAY_UP_TRANSPORT"; PREV_RELAY_FEC="${RELAY_FEC:-}"; PREV_RELAY_CC="${RELAY_CC:-}"; PREV_RELAY_FIREWALL="${RELAY_FIREWALL:-}"
     RELAY_TX_DIR=$(mktemp -d) || { RELAY_TX_DIR=""; return 1; }
     local pair src dst
-    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$RELAY_CONF relay-config"; do
+    for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$CONF_31390 config-313.90" "$RELAY_CONF relay-config"; do
         src=${pair% *}; dst=${pair##* }
         if [ -f "$src" ]; then cp "$src" "$RELAY_TX_DIR/$dst" || { rm -rf "$RELAY_TX_DIR"; RELAY_TX_DIR=""; return 1; }
         else : > "$RELAY_TX_DIR/$dst.absent"; fi
@@ -2047,7 +2057,7 @@ relay_tx_rollback() { # relay_tx_rollback [middle|carry|both]
             ;;
         *)
             local pair src dst
-            for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$RELAY_CONF relay-config"; do
+            for pair in "$CONF config" "$CONF_301 config-301.01" "$CONF_310 config-312.25" "$CONF_313 config-313.05" "$CONF_31333 config-313.33" "$CONF_31334 config-313.34" "$CONF_31343 config-313.43" "$CONF_31371 config-313.71" "$CONF_31390 config-313.90" "$RELAY_CONF relay-config"; do
                 src=${pair% *}; dst=${pair##* }
                 if [ -f "$RELAY_TX_DIR/$dst.absent" ]; then rm -f "$src"
                 elif [ -f "$RELAY_TX_DIR/$dst" ]; then mkdir -p "$CONF_DIR"; cp "$RELAY_TX_DIR/$dst" "$src"; chmod 600 "$src"; fi
@@ -2303,7 +2313,7 @@ write_middle_service() {
     # firewall 同服务端口径: 开不传参, 关只给 313 档中转程序传 -firewall=false
     # (旧版中转不认新参数不传; 设置保留, 中转升到313后自动生效)。
     # 中转程序 SIGHUP 热升级未证实: 中转单元不写 ExecReload, 防 HUP 默认杀进程。
-    if [ "$(relay_firewall_eff)" = "0" ] && { [ "$(middle_profile_detected)" = "313.05" ] || [ "$(middle_profile_detected)" = "313.33" ] || [ "$(middle_profile_detected)" = "313.34" ] || [ "$(middle_profile_detected)" = "313.43" ] || [ "$(middle_profile_detected)" = "313.71" ]; }; then args="$args -firewall=false"; fi
+    if [ "$(relay_firewall_eff)" = "0" ] && { [ "$(middle_profile_detected)" = "313.05" ] || [ "$(middle_profile_detected)" = "313.33" ] || [ "$(middle_profile_detected)" = "313.34" ] || [ "$(middle_profile_detected)" = "313.43" ] || [ "$(middle_profile_detected)" = "313.71" ] || [ "$(middle_profile_detected)" = "313.90" ]; }; then args="$args -firewall=false"; fi
     local pw_esc=${RELAY_PASSWORD//\\/\\\\}; pw_esc=${pw_esc//\"/\\\"}; pw_esc=${pw_esc//\$/\\$}; pw_esc=${pw_esc//\`/\\\`}
     local tmpunit bakunit="" dst mode
     tmpunit=$(mktemp) || return 1
@@ -2757,19 +2767,20 @@ change_middle_profile() {
     load_conf
     echo "----- 中转程序版本 -----"
     echo "当前记录 $(middle_profile_eff), 实际 $(middle_bin_version); 中转程序须与下一跳同代 (310 与 301 空口不互通)"
-    echo " 1. 313.71 (默认, 配 310 落地/下一跳, 与 312/313 互通)"
-    echo " 2. 313.43 (配 310 落地/下一跳, 与 312/313 互通)"
-    echo " 3. 313.34 (配 310 落地/下一跳, 与 312/313 互通)"
-    echo " 4. 313.33 (配 310 落地/下一跳, 与 312/313 互通)"
-    echo " 5. 313.05 (配 310 落地/下一跳, 与 312 互通)"
-    echo " 6. 312.25 (配 310 落地/下一跳)"
-    echo " 7. 301.01 (配 301 落地/下一跳)"
+    echo " 1. 313.90 (默认, 配 310 落地/下一跳, 与 312/313 互通)"
+    echo " 2. 313.71 (配 310 落地/下一跳, 与 312/313 互通)"
+    echo " 3. 313.43 (配 310 落地/下一跳, 与 312/313 互通)"
+    echo " 4. 313.34 (配 310 落地/下一跳, 与 312/313 互通)"
+    echo " 5. 313.33 (配 310 落地/下一跳, 与 312/313 互通)"
+    echo " 6. 313.05 (配 310 落地/下一跳, 与 312 互通)"
+    echo " 7. 312.25 (配 310 落地/下一跳)"
+    echo " 8. 301.01 (配 301 落地/下一跳)"
     echo " 0. 返回"
     ask "选择" "0"
     local target=""
     case "$REPLY" in
-        1) target=313.71;; 2) target=313.43;; 3) target=313.34;; 4) target=313.33;; 5) target=313.05;; 6) target=312.25;; 7) target=301.01;; 0) return 0;;
-        *) echo "无效选择: 填 1 / 2 / 3 / 4 / 5 / 6 / 7 / 0, 输错不默认"; return 1;;
+        1) target=313.90;; 2) target=313.71;; 3) target=313.43;; 4) target=313.34;; 5) target=313.33;; 6) target=313.05;; 7) target=312.25;; 8) target=301.01;; 0) return 0;;
+        *) echo "无效选择: 填 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 / 0, 输错不默认"; return 1;;
     esac
     if [ "$target" = "$(middle_profile_detected)" ] && [ -x "$BIN_MIDDLE" ]; then
         # 记录与实际不一致时顺手把记录修回实际版本, 防以后一键更新按错记录静默升/降档
@@ -2807,7 +2818,7 @@ toggle_relay_fec_cc() { # fec|cc|firewall
     if [ "$which" = "fec" ]; then RELAY_FEC="$new"; elif [ "$which" = "firewall" ]; then RELAY_FIREWALL="$new"; else RELAY_CC="$new"; fi
     SAVE_CREATE_RELAY=1; save_relay_conf || { relay_tx_rollback middle; return 1; }
     echo "中转 $(echo "$which" | tr a-z A-Z) 已设为 $(onoff "$new") (单独记录, 不再跟随服务端; 改回跟随需手动删 relay-config 里对应行)"
-    [ "$which" = "firewall" ] && echo "firewall 关只给313.05/313.33/313.34/313.43/313.71中转程序传 -firewall=false (当前中转 $(middle_profile_detected)); 旧版不传, 升到313后自动生效"
+    [ "$which" = "firewall" ] && echo "firewall 关只给313.05/313.33/313.34/313.43/313.71/313.90中转程序传 -firewall=false (当前中转 $(middle_profile_detected)); 旧版不传, 升到313后自动生效"
     if relay_has_middle; then
         apply_relay middle
     else
@@ -2847,10 +2858,10 @@ do_relay_menu() {
         fi
         echo " 4. 应用/重启中转 (中转机和链入口各自独立应用, 一边失败不连坐另一边)"
         echo " 5. 改链密码 (链入口/中转开着也能改, 改完同步本机单元; 其它机器/App 须同步改)"
-        echo " 6. 中转程序版本 (当前 $(middle_profile_eff); 313.71/313.43/313.34/313.33/313.05/312.25/301.01, 须与下一跳同代)"
+        echo " 6. 中转程序版本 (当前 $(middle_profile_eff); 313.90/313.71/313.43/313.34/313.33/313.05/312.25/301.01, 须与下一跳同代)"
         echo " 7. 中转 FEC (当前 $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
         echo " 8. 中转 CC (当前 $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo ", 跟随服务端"); 只装中转也能改)"
-        echo " 9. 中转 firewall 官方防火墙 (当前 $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo ", 跟随服务端"); 官方默认开, 关只给313.05/313.33/313.34/313.43/313.71中转程序传 -firewall=false; 只装中转也能改)"
+        echo " 9. 中转 firewall 官方防火墙 (当前 $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo ", 跟随服务端"); 官方默认开, 关只给313.05/313.33/313.34/313.43/313.71/313.90中转程序传 -firewall=false; 只装中转也能改)"
         echo " 0. 返回"
         echo "说明: 已装的服务端/中转监听/链入口三段端口不能重叠; 没装服务端就不占服务端段。"
         echo "出口组填多个=官方故障转移 (主出口挂了切备选, 不分流)。"
@@ -3082,7 +3093,7 @@ menu() {
         echo " 9. 日志 (服务端/中转可选)"
         echo " 10. 卸载"
         if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
-        echo " 12. 切换内核 $LATEST_PROFILE/313.43/313.34/313.33/313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
+        echo " 12. 切换内核 $LATEST_PROFILE/313.71/313.43/313.34/313.33/313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
         echo " 13. 中转设置 (中转机/链入口/链密码/中转版本, 当前 $(relay_disp), 中转程序 $(middle_profile_eff))"
         echo " 0. 退出"
         ask "选择" "0"
