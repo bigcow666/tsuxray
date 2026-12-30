@@ -14,7 +14,7 @@ func TestFlowDeviceFdDirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev := &flowDevice{in: make(chan []byte, 1), wait: time.NewTimer(time.Hour), attach: make(chan struct{}, 1)}
+	dev := &flowDevice{in: make(chan *[]byte, 1), wait: time.NewTimer(time.Hour), attach: make(chan struct{}, 1)}
 	dev.wait.Stop()
 	// Write before attach queues; attach flushes in order.
 	early := []byte{0x45, 1, 2, 3}
@@ -57,7 +57,7 @@ func TestFlowDeviceFdReadOwnedAndCloseUnblocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev := &flowDevice{in: make(chan []byte, 1), wait: time.NewTimer(time.Hour), attach: make(chan struct{}, 1)}
+	dev := &flowDevice{in: make(chan *[]byte, 1), wait: time.NewTimer(time.Hour), attach: make(chan struct{}, 1)}
 	dev.wait.Stop()
 	if err := dev.attachFd(int(r.Fd())); err != nil {
 		t.Fatal(err)

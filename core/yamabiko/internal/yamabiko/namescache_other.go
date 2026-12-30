@@ -24,3 +24,13 @@ func cacheDir() string {
 // 0700: the system's permissions are what guard it.
 func protectKey(key []byte) ([]byte, error)      { return append([]byte(nil), key...), nil }
 func unprotectKey(sealed []byte) ([]byte, error) { return append([]byte(nil), sealed...), nil }
+
+// syncDirPrivate makes a rename in dir durable across a sudden power loss.
+func syncDirPrivate(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}

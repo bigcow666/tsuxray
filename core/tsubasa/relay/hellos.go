@@ -17,9 +17,10 @@ type Hellos struct {
 	// and whether each takes a browser's hello, when that has changed.
 	Save func(takes map[string]bool)
 
-	mu    sync.Mutex
-	known map[string]hello
-	save  sync.Mutex
+	mu      sync.Mutex
+	known   map[string]hello
+	save    sync.Mutex
+	pending sync.WaitGroup // saves changed has started and Flush waits for
 }
 
 type hello struct {
@@ -82,12 +83,26 @@ func (h *Hellos) unanswered(server string) {
 	}
 }
 
+// Flush waits for every save changed has started to finish, so a caller
+// stopping the clients (Android TUN stop, desktop run return) leaves what
+// was learned on disk instead of in a goroutine process exit abandons.
+// Call it once no client is learning any more: a change racing Flush may
+// start a save Flush does not wait for.
+func (h *Hellos) Flush() {
+	if h == nil {
+		return
+	}
+	h.pending.Wait()
+}
+
 // changed saves the servers, beside whoever is at a handshake. h.mu is held.
 func (h *Hellos) changed() {
 	if h.Save == nil {
 		return
 	}
+	h.pending.Add(1)
 	go func() {
+		defer h.pending.Done()
 		h.save.Lock()
 		defer h.save.Unlock()
 		h.mu.Lock()

@@ -8,9 +8,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sync"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
@@ -85,4 +85,13 @@ func keepAndroidHelloState() bool {
 		helloState.kept = true
 	}
 	return true
+}
+
+// flushHelloState waits for the asynchronous hello/site saves to land
+// (each writePrivate is fsynced and atomic). Callers stopping a run --
+// Android TUN return, desktop run return -- defer it so the last thing
+// learned is on disk for the next start, not abandoned with the process.
+func flushHelloState() {
+	hellos.Flush()
+	sites.Flush()
 }

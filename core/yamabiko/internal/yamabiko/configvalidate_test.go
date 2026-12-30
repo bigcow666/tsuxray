@@ -4,13 +4,11 @@ package yamabiko
 
 import (
 	"net/http"
-	"net/netip"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
-	"github.com/AFK-in-RL/yamabiko/internal/approute"
 )
 
 func TestValidateYamabikoDoc(t *testing.T) {
@@ -183,8 +181,8 @@ func TestExampleConfigsValidate(t *testing.T) {
 				t.Fatalf("semantic validation: %v", err)
 			}
 			if path == "../../yamabiko.example.toml" { // copied on every system, some of which have no routing by application
-				addrRules, _ := splitRules(d.Strs("route.rules"))
-				if p, err := appPolicy(d, addrRules); err != nil || !p.Empty() {
+				rs, err := readRules(d, "", false)
+				if err != nil || rs.each {
 					t.Fatalf("it asks for routing by application (%v)", err)
 				}
 			}
@@ -194,20 +192,17 @@ func TestExampleConfigsValidate(t *testing.T) {
 
 // [apps] turned off is off, also beside an address rule, which needs no [apps].
 func TestAppsTurnedOffHaveNoSay(t *testing.T) {
-	for on, want := range map[string]approute.Bucket{"true": approute.Direct, "false": approute.Proxy} {
-		d, err := conf.Parse([]byte("[apps]\nenabled = " + on + "\ndirect = [\"game.exe\"]\n"))
+	for on, want := range map[string]bool{"true": true, "false": false} {
+		d, err := conf.Parse([]byte("[apps]\nenabled = " + on + "\ndirect = [\"game.exe\"]\n[route]\nrules = [\"cidr,203.0.113.0/24,direct\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := appPolicy(d, []string{"cidr,203.0.113.0/24,direct"})
+		rs, err := readRules(d, "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := p.Lookup("game.exe"); got != want {
-			t.Errorf("enabled = %s: game.exe goes %v, want %v", on, got, want)
-		}
-		if got, ok := p.MatchIP(netip.MustParseAddr("203.0.113.9")); !ok || got != approute.Direct {
-			t.Errorf("enabled = %s: the address rule sends its network %v", on, got)
+		if rs.each != want {
+			t.Errorf("enabled = %s: per-connection routing = %v, want %v (lines %q)", on, rs.each, want, ruleLines(d))
 		}
 	}
 }

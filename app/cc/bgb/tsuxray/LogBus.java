@@ -100,7 +100,8 @@ public final class LogBus {
                 boolean hadHistory = logFile.exists() && logFile.length() > 0;
                 if (hadHistory && LINES.isEmpty()) {
                     for (String line : readTail(logFile)) {
-                        LINES.add(line);
+                        // 旧版落盘行未脱敏, 载回内存先脱敏。
+                        LINES.add(LogRedactor.redact(line));
                         while (LINES.size() > MAX_LINES) LINES.removeFirst();
                     }
                 }
@@ -175,6 +176,8 @@ public final class LogBus {
             try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(
                     new FileOutputStream(logFile, false), StandardCharsets.UTF_8))) {
                 for (String line : tail) {
+                    // 滚动重写顺带脱敏旧版未脱敏行。
+                    line = LogRedactor.redact(line);
                     w.write(line);
                     w.write('\n');
                     bytes += line.getBytes(StandardCharsets.UTF_8).length + 1;
@@ -219,13 +222,15 @@ public final class LogBus {
                             && (n = in.read(data, off, data.length - off)) > 0) {
                         off += n;
                     }
-                    return new String(data, 0, off, StandardCharsets.UTF_8);
+                    // 导出再脱敏一遍: 文件里可能有旧版未脱敏行。
+                    return LogRedactor.redact(new String(
+                            data, 0, off, StandardCharsets.UTF_8));
                 }
             } catch (Exception ignored) {}
         }
         StringBuilder sb = new StringBuilder();
         for (String line : LINES) sb.append(line).append('\n');
-        return sb.toString();
+        return LogRedactor.redact(sb.toString());
     }
 
     // 连接行分类: 0=普通日志照常, 1=普通连接行限流, 2=异常连接行
@@ -319,6 +324,10 @@ public final class LogBus {
 
     private static void appendLocked(List<String> emit, String stamped,
                                      boolean urgent) {
+        // 脱敏在落内存/落盘/上屏之前统一做 (分类与 IPv6 判定
+        // 已在 add() 用原文完成): 节点名/地址、look 站点、
+        // 连接域名/IP、分应用包名、密码/token 不进日志。
+        stamped = LogRedactor.redact(stamped);
         LINES.add(stamped);
         while (LINES.size() > MAX_LINES) LINES.removeFirst();
         emit.add(stamped);
@@ -370,7 +379,7 @@ public final class LogBus {
                 if (peerHi < myLo) {
                     return "服务端旧版 (空口 v" + peerHi + "), 本 App 空口 v"
                             + myLo + ": 旧服务端可连但速度/新功能需两端"
-                            + "同升, 请把服务端同步升级到 313.43"
+                            + "同升, 请把服务端同步升级到 313.71"
                             + " (s.sh 一键更新)";
                 }
                 if (peerLo > myHi) {
@@ -379,9 +388,9 @@ public final class LogBus {
                 }
             }
         } catch (Exception ignored) {}
-        return "服务端与 App 空口版本不符 (本 App 核心 313.43,"
+        return "服务端与 App 空口版本不符 (本 App 核心 313.71,"
                 + " 旧服务端可连但速度/新功能需两端同升,"
-                + " 请把服务端同步升级到 313.43)";
+                + " 请把服务端同步升级到 313.71)";
     }
 
     public static void add(String line) {

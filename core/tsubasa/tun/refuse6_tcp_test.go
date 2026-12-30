@@ -5,6 +5,7 @@ package tun
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"testing"
 )
 
@@ -21,8 +22,7 @@ func tcp6(src, dst string, seq, ack uint32, flags byte, payload []byte) []byte {
 }
 
 func tcpChecksumVerifies(r []byte) bool {
-	sum := sum16(r[8:40], 0) + uint32(len(r)-40) + 6
-	return fold(sum16(r[40:], sum)) == 0
+	return checksum.Of(6+uint32(len(r)-40), r[8:40], r[40:]) == 0
 }
 
 // A connection attempt is answered as a host with nothing listening answers it:

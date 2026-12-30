@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"github.com/AFK-in-RL/yamabiko/internal/nat"
 )
@@ -336,7 +337,7 @@ func parseManualRules(raw []string) (*manualRules, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		kind := strings.ToLower(ruleKind(line))
+		kind, _, _, _ := approute.Fields(line)
 		switch kind {
 		case "suffix", "domain-suffix", "domain", "full", "keyword", "domain-keyword":
 			if err := m.names.Add(line, ""); err != nil {
@@ -838,7 +839,7 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 		r.nDNSTunnel.Add(1)
 		return true, true
 	}
-	if k, _, ok := tcpFlow(pkt); ok && k.dst.Port() == 53 {
+	if k, _, ok := tcpFlow(pkt); ok && k.Dst.Port() == 53 {
 		if r.mode == androidDirect {
 			return false, false
 		}
@@ -1060,7 +1061,7 @@ func (r *androidRouter) trackDNS(pkt []byte, origDst netip.Addr, tunnel bool) {
 		if r.streams == nil {
 			return
 		}
-		if _, ok := r.streams.askOpener(flowKey{src: src, dst: dst, udp: true}, pkt); !ok {
+		if _, ok := r.streams.askOpener(flowKey{Src: src, Dst: dst, UDP: true}, pkt); !ok {
 			return
 		}
 	} else if r.direct == nil {
@@ -1463,8 +1464,8 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 			if flags&(tcpFIN|tcpRST) != 0 {
 				f.closing = true
 			}
-			r.maybeSweepLocked(now, ok && !k.udp && flags&tcpSYN != 0)
-			if ok && !k.udp && f.verdict == names.Proxy {
+			r.maybeSweepLocked(now, ok && !k.UDP && flags&tcpSYN != 0)
+			if ok && !k.UDP && f.verdict == names.Proxy {
 				r.fastKey, r.fastAt, r.fastValid = k, now, true
 			}
 			return f.verdict
@@ -1480,7 +1481,7 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 			r.flows[k] = f
 		}
 	}
-	r.maybeSweepLocked(now, ok && !k.udp && flags&tcpSYN != 0)
+	r.maybeSweepLocked(now, ok && !k.UDP && flags&tcpSYN != 0)
 	return verdict
 }
 
@@ -1560,7 +1561,7 @@ func (r *androidRouter) sweepLocked(now time.Time) {
 	r.sweep = now
 	for k, f := range r.flows {
 		idle := now.Sub(f.last)
-		if idle > flowIdle || (f.closing && idle > flowClosing) || (k.udp && idle > udpIdle) {
+		if idle > flowIdle || (f.closing && idle > flowClosing) || (k.UDP && idle > udpIdle) {
 			delete(r.flows, k)
 		}
 	}
@@ -1926,7 +1927,7 @@ func udpPayload(pkt []byte) (src, dst netip.AddrPort, payload []byte, ok bool) {
 	if len(pkt) < off+8 {
 		return src, dst, nil, false
 	}
-	return k.src, k.dst, pkt[off+8:], true
+	return k.Src, k.Dst, pkt[off+8:], true
 }
 
 // ---- the DNS wire, as much of it as the sniffing reads ----

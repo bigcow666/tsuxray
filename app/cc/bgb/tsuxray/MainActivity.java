@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_TSUBASA = "tsubasa (313.43)";
+    private static final String VER_TSUBASA = "tsubasa (313.71)";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -556,8 +556,8 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.6 (" + Diagnostics.INTERNAL_BUILD
-                + " · 核心 313.43)");
+        LogBus.add("[版本] TsuXray 0.2.0.7 (" + Diagnostics.INTERNAL_BUILD
+                + " · 核心 313.71)");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -769,7 +769,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("核心 313.43，服务端需用户自行同步升级到 313.43（旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
+        TextView coreNote = text("核心 313.71，服务端请同步升级到 313.71（313.43 及以前服务端有密码者可使其停机；旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -2564,10 +2564,25 @@ public class MainActivity extends Activity {
     // ---------- nodes ----------
 
     private void loadNodes() {
+        String rawNodes = prefs.getString("nodes", "");
         try {
-            String s = prefs.getString("nodes", "");
-            if (s != null && !s.isEmpty()) nodes = new JSONArray(s);
-        } catch (Exception ignored) { nodes = new JSONArray(); }
+            if (rawNodes != null && !rawNodes.isEmpty()) {
+                nodes = new JSONArray(rawNodes);
+            }
+        } catch (Exception e) {
+            // 损坏不静默清空: 原始数据先备份再置空, 日志明说
+            // (只报长度不报内容)。之后 saveNodes 覆盖 nodes
+            // 也不动备份, 可人工找回。
+            nodes = new JSONArray();
+            prefs.edit()
+                    .putString("nodesCorruptBackup", rawNodes)
+                    .putLong("nodesCorruptBackupAt",
+                            System.currentTimeMillis())
+                    .apply();
+            LogBus.add("节点数据损坏无法解析, 原始数据已备份"
+                    + " (nodesCorruptBackup, " + rawNodes.length()
+                    + " 字符), 节点列表暂为空, 请重新导入节点");
+        }
         if (nodes.length() == 0) {
             String server = prefs.getString("server", "");
             String password = prefs.getString("password", "");
@@ -3342,7 +3357,7 @@ public class MainActivity extends Activity {
         styleEditSpinner(nodeDisguiseSpinner);
         editRow(tunnelForm, "握手伪装", nodeDisguiseSpinner);
         EditText nodeLookNameEdit = input(old == null ? ""
-                : nodeLookName(old), "可空，空=核心自动选站（313.33 服务端）");
+                : nodeLookName(old), "可空，空=核心自动选站（313.33+ 服务端）");
         styleEditInput(nodeLookNameEdit);
         LinearLayout disguiseNameBox = editRow(tunnelForm,
                 "伪装域名", nodeLookNameEdit);
@@ -4092,7 +4107,7 @@ public class MainActivity extends Activity {
                                     advTomlText, "look-name");
                             if (lookName.isEmpty()) lookName =
                                     adv.optString("look-name", "").trim();
-                            // 313.33: look-name 可空, 空=核心从16个
+                            // 313.33: look-name 可空, 空=核心从29个
                             // 站点自动选, 被拦自动换名+端口
                             // (服务端须 Linux+313.33); 填了照旧。
                             if (!"quic".equals(look)
@@ -5818,40 +5833,29 @@ public class MainActivity extends Activity {
         prepareAndStart(false);
     }
 
-    // 手动开启连接前自动清旧缓存: 只清程序自己生成/学到的东西,
-    // 节点、手动规则、设置一律保留。智能 DNS 学习表与旧连接在
-    // 核心进程内存里, 新核心启动即空 (旧连接由核心重启 RST);
-    // 这里清落盘部分: cache 目录、smart-domains.txt (核心启动
-    // 前 ensure 按 geosite 重新生成)、旧配置文件、tun.pid、
-    // runtime 运行时残留 (端口/token 等, runtimeDesired 保留
-    // 给开机恢复)。自动重启不走这里, 只手动开启清。
+    // 手动开启连接前清缓存 (CacheClearPolicy 口径): 只删
+    // cache 目录 (后台, 完成时报实际数) 与陈旧 tun.pid。
+    // 旧配置/runtime* 恢复状态不删: 本函数在校验前跑, 恢复栈
+    // (runtimeDesired+loadPersistedStack) 还指着 config/xray
+    // 文件, 删了则启动失败/被杀后恢复指向不存在的文件;
+    // 配置启动时原子重写, 删旧无收益。hello/site 学习
+    // servers/sites 与 smart-domains.txt 保留由新核心恢复,
+    // 日志如实说保留不说已清。智能 DNS 学习表与旧连接在核心
+    // 进程内存, 新核心启动即空。自动重启不走这里。
     private void clearRuntimeCaches() {
         int cleared = 0;
         try {
-            // cache 目录递归删除放后台, 不堵点按开启的主线程;
-            // smart-domains.txt 保留, 免每次开启同步重解析 geosite。
             final java.io.File cacheDir = getCacheDir();
-            new Thread(() -> deleteRecursive(cacheDir),
-                    "clear-cache").start();
-            String[] stale = {"config.toml",
-                    "config-next.toml", "xray.json", "xray-next.json",
-                    "forwarder.json", "hev.yml", "tun.pid"};
-            for (String name : stale) {
+            new Thread(() -> {
+                int n = deleteRecursive(cacheDir);
+                LogBus.add("cache 目录清理完成: 实际删除 " + n + " 项");
+            }, "clear-cache").start();
+            for (String name : CacheClearPolicy.staleFiles()) {
                 File f = new File(getFilesDir(), name);
                 if (f.isFile() && f.delete()) cleared++;
             }
-            android.content.SharedPreferences.Editor ed = prefs.edit();
-            for (String key : prefs.getAll().keySet()) {
-                if (key.startsWith("runtime")
-                        && !"runtimeDesired".equals(key)) {
-                    ed.remove(key);
-                    cleared++;
-                }
-            }
-            ed.apply();
         } catch (Exception ignored) {}
-        LogBus.add("手动开启: 已自动清旧缓存 " + cleared
-                + " 项 (智能学习表/旧连接随新核心清空, 节点/规则/设置保留)");
+        LogBus.add(CacheClearPolicy.logLine(cleared));
     }
 
     private int deleteRecursive(File f) {
@@ -6864,11 +6868,10 @@ i.putExtra("integrated", tsu);
         writeFile(file, cfg);
     }
 
+    // 原子写: 临时文件+fsync+rename, 不原地截断。配置含节点
+    // 密码且恢复栈可能还指着旧文件, 写一半被杀/失败须留旧版。
     private void writeFile(String name, String content) throws Exception {
-        File f = new File(getFilesDir(), name);
-        try (FileOutputStream out = new FileOutputStream(f)) {
-            out.write(content.getBytes(StandardCharsets.UTF_8));
-        }
+        AtomicFile.write(new File(getFilesDir(), name), content);
     }
 
 
@@ -10413,8 +10416,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 本版核心 313.43 须同步升级服务端到 "
-                                + "313.43 (服务器跑 s.sh 一键更新), "
+                        ? "\n\n⚠️ 本版核心 313.71 须同步升级服务端到 "
+                                + "313.71 (服务器跑 s.sh 一键更新), "
                                 + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);

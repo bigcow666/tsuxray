@@ -12,7 +12,7 @@ import (
 //  2. the chunks reassemble to exactly the original app payload.
 func checkPlan(t *testing.T, p Params, app int) {
 	t.Helper()
-	chunks, err := p.Plan(app)
+	chunks, err := p.Plan(nil, app)
 	if err != nil {
 		t.Fatalf("Plan(%d): %v", app, err)
 	}
@@ -103,7 +103,7 @@ func TestValidateRejectsOversizedWireMTU(t *testing.T) {
 func TestPadsUpOutOfWindow(t *testing.T) {
 	p := Params{Overhead: 28, DataHdr: 3, FragHdr: 9, MaxWire: 1452, Win: Window{312, 532}, Policy: Auto}
 	// app=500 -> natural wire 28+3+500 = 531, smack in [312,532].
-	chunks, err := p.Plan(500)
+	chunks, err := p.Plan(nil, 500)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestPadsUpOutOfWindow(t *testing.T) {
 // split the frame down below the window instead.
 func TestWindowAtMTUSplitsDown(t *testing.T) {
 	p := Params{Overhead: 28, DataHdr: 3, FragHdr: 9, MaxWire: 1452, Win: Window{1200, 1452}, Policy: Auto}
-	chunks, err := p.Plan(4000)
+	chunks, err := p.Plan(nil, 4000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestWindowAtMTUSplitsDown(t *testing.T) {
 func ExampleParams_Plan() {
 	p := Params{Overhead: 28, DataHdr: 3, FragHdr: 9, MaxWire: 1452, Win: Window{312, 532}, Policy: Auto}
 	for _, app := range []int{100, 500, 2000} {
-		chunks, _ := p.Plan(app)
+		chunks, _ := p.Plan(nil, app)
 		fmt.Printf("app=%-5d -> %d datagram(s), wire:", app, len(chunks))
 		for _, c := range chunks {
 			fmt.Printf(" %d", p.Wire(c.PadTo))

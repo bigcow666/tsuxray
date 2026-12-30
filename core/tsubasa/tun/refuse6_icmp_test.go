@@ -4,6 +4,7 @@ package tun
 
 import (
 	"bytes"
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"net/netip"
 	"testing"
 )
@@ -41,8 +42,7 @@ func TestUnreachable6AnswersTheSenderWithAValidError(t *testing.T) {
 	}
 	// A receiver verifies the checksum over the pseudo-header and the message:
 	// with the checksum field in place the sum must fold to zero.
-	sum := sum16(r[8:40], 0) + uint32(len(r)-40) + 58
-	if fold(sum16(r[40:], sum)) != 0 {
+	if checksum.Of(58+uint32(len(r)-40), r[8:40], r[40:]) != 0 {
 		t.Fatal("the ICMPv6 checksum does not verify")
 	}
 }
@@ -53,8 +53,7 @@ func TestUnreachable6StaysWithinTheMinimumMTU(t *testing.T) {
 	if len(r) != maxUnreachable6 {
 		t.Fatalf("reply is %d bytes, want %d", len(r), maxUnreachable6)
 	}
-	sum := sum16(r[8:40], 0) + uint32(len(r)-40) + 58
-	if fold(sum16(r[40:], sum)) != 0 {
+	if checksum.Of(58+uint32(len(r)-40), r[8:40], r[40:]) != 0 {
 		t.Fatal("the checksum of a truncated quote does not verify")
 	}
 }
@@ -86,8 +85,7 @@ func TestUnreachable6CodeByProtocol(t *testing.T) {
 		if r == nil || r[40] != 1 || r[41] != want {
 			t.Errorf("protocol %d: type %d code %d, want destination unreachable code %d", proto, r[40], r[41], want)
 		}
-		sum := sum16(r[8:40], 0) + uint32(len(r)-40) + 58
-		if fold(sum16(r[40:], sum)) != 0 {
+		if checksum.Of(58+uint32(len(r)-40), r[8:40], r[40:]) != 0 {
 			t.Errorf("protocol %d: the checksum does not verify", proto)
 		}
 	}

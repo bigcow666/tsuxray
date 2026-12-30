@@ -108,6 +108,8 @@ type recordingInjector struct{ pkts [][]byte }
 
 func (f *recordingInjector) Inject(pkt []byte) { f.pkts = append(f.pkts, append([]byte(nil), pkt...)) }
 
+func (f *recordingInjector) Has(src, dst netip.AddrPort) bool { return false }
+
 func testRouter(mode androidMode, blockIPv6 bool) (*androidRouter, *recordingInjector, *[][]byte) {
 	ipv6 := routeIPv6Direct
 	if blockIPv6 {
@@ -1329,6 +1331,8 @@ func (f *dnsCountInjector) Inject(pkt []byte) {
 	f.mu.Unlock()
 }
 
+func (f *dnsCountInjector) Has(src, dst netip.AddrPort) bool { return false }
+
 func (f *dnsCountInjector) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1384,7 +1388,7 @@ func TestAndroidDNSRetryAndCoalesce(t *testing.T) {
 func TestAndroidSweepRunsInBackground(t *testing.T) {
 	r, _, _ := testRouter(androidSplit, true)
 	now := time.Now()
-	key := flowKey{src: netip.MustParseAddrPort("172.19.0.1:40000"), dst: netip.MustParseAddrPort("198.51.100.9:443")}
+	key := flowKey{Src: netip.MustParseAddrPort("172.19.0.1:40000"), Dst: netip.MustParseAddrPort("198.51.100.9:443")}
 	r.mu.Lock()
 	r.flows[key] = &flowState{verdict: 1, last: now.Add(-2 * flowIdle)}
 	r.sweep = now.Add(-flowSweep)

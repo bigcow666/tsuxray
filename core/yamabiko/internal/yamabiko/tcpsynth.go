@@ -314,7 +314,7 @@ func synthKey(pkt []byte) (flowKey, bool) {
 	dst := netip.AddrFrom4([4]byte(pkt[16:20]))
 	sp := binary.BigEndian.Uint16(pkt[ihl : ihl+2])
 	dp := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
-	return flowKey{src: netip.AddrPortFrom(src, sp), dst: netip.AddrPortFrom(dst, dp)}, true
+	return flowKey{Src: netip.AddrPortFrom(src, sp), Dst: netip.AddrPortFrom(dst, dp)}, true
 }
 
 // parseSynthPkt strictly validates an IPv4 TCP packet. syn selects the
@@ -350,7 +350,7 @@ func parseSynthPkt(pkt []byte, syn bool) (*synthPkt, bool) {
 		return nil, false // header length, reserved bits and NS must be clean
 	}
 	p := &synthPkt{
-		key:   flowKey{src: netip.AddrPortFrom(src, sp), dst: netip.AddrPortFrom(dst, dp)},
+		key:   flowKey{Src: netip.AddrPortFrom(src, sp), Dst: netip.AddrPortFrom(dst, dp)},
 		seq:   binary.BigEndian.Uint32(tcp[4:8]),
 		ack:   binary.BigEndian.Uint32(tcp[8:12]),
 		flags: tcp[13],
@@ -700,7 +700,7 @@ func newSynthFlow(s *tcpSynth, key flowKey, syn *synthPkt) *synthFlow {
 	f := &synthFlow{
 		s: s, key: key, cfg: s.cfg,
 		appISN: syn.seq, synWnd: syn.wnd, peerTS: syn.tsval,
-		dialAddr: key.dst.String(),
+		dialAddr: key.Dst.String(),
 		events:   make(chan *synthPkt, 16),
 		cancel:   make(chan struct{}),
 		done:     make(chan struct{}),
@@ -2153,16 +2153,16 @@ func (f *synthFlow) emitRaw(flags byte, seq, ack uint32, wnd uint16, opts, paylo
 	binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
 	pkt[8] = 64
 	pkt[9] = 6
-	dst := f.key.dst.Addr().As4()
-	src := f.key.src.Addr().As4()
+	dst := f.key.Dst.Addr().As4()
+	src := f.key.Src.Addr().As4()
 	copy(pkt[12:16], dst[:])
 	copy(pkt[16:20], src[:])
 	pkt[10], pkt[11] = 0, 0
 	binary.BigEndian.PutUint16(pkt[10:12], synthChecksum(pkt[:20]))
 
 	tcp := pkt[20:hdrLen]
-	binary.BigEndian.PutUint16(tcp[0:2], f.key.dst.Port())
-	binary.BigEndian.PutUint16(tcp[2:4], f.key.src.Port())
+	binary.BigEndian.PutUint16(tcp[0:2], f.key.Dst.Port())
+	binary.BigEndian.PutUint16(tcp[2:4], f.key.Src.Port())
 	binary.BigEndian.PutUint32(tcp[4:8], seq)
 	binary.BigEndian.PutUint32(tcp[8:12], ack)
 	tcp[12] = byte(tcpLen/4) << 4

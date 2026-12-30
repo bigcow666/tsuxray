@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/memory"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/yamabiko/internal/yamabiko"
 )
@@ -42,6 +43,9 @@ type PacketFlow interface {
 	// place, or without one the machines of the owner's network are others. It is to
 	// return soon.
 	ChangeSettings(settings string)
+	// MemoryLeft is how many more bytes the system lets this process have, 0 where it does not say.
+	// It is asked often, and is to return at once.
+	MemoryLeft() int64
 }
 
 // Limit Go parallelism: the data plane is a few hot goroutines;
@@ -53,7 +57,7 @@ var tunnel struct {
 	sync.Mutex
 	cancel  context.CancelFunc
 	done    chan struct{}
-	in      chan []byte
+	in      chan *[]byte
 	run     *yamabiko.Tunnel
 	dev     *flowDevice
 	lastErr string
@@ -65,7 +69,8 @@ var tunnel struct {
 // attachment, writes queue briefly and reads wait, as the adapter is
 // established from StartTunnel's settings.
 type flowDevice struct {
-	in   chan []byte
+	in   chan *[]byte // the skid buffer of what the system hands over, each from packets
+	last *[]byte      // what ReadPacket gave, its caller's until it reads again
 	flow PacketFlow
 	wait *time.Timer
 
@@ -201,9 +206,10 @@ func (d *flowDevice) ReadPacketOwned() (*[]byte, error) {
 		select {
 		case p := <-d.in:
 			bp := d.getBuf()
-			*bp = append((*bp)[:0], p...)
+			*bp = append((*bp)[:0], (*p)...)
 			d.inPkts.Add(1)
-			d.inBytes.Add(uint64(len(p)))
+			d.inBytes.Add(uint64(len(*p)))
+			packets.Put(p)
 			return bp, nil
 		default:
 		}
@@ -212,9 +218,10 @@ func (d *flowDevice) ReadPacketOwned() (*[]byte, error) {
 		case p := <-d.in:
 			d.wait.Stop()
 			bp := d.getBuf()
-			*bp = append((*bp)[:0], p...)
+			*bp = append((*bp)[:0], (*p)...)
 			d.inPkts.Add(1)
-			d.inBytes.Add(uint64(len(p)))
+			d.inBytes.Add(uint64(len(*p)))
+			packets.Put(p)
 			return bp, nil
 		case <-d.attach:
 			d.wait.Stop()
@@ -359,7 +366,7 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	in := make(chan []byte, 512)
+	in := make(chan *[]byte, 512)
 	tunnel.cancel, tunnel.done, tunnel.in, tunnel.run, tunnel.lastErr = cancel, done, in, nil, ""
 	tunnel.Unlock()
 
@@ -371,6 +378,14 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 		tunnel.dev = dev
 	}
 	tunnel.Unlock()
+	last := leaveWord(stateDir)
+	// The memory watch is the phone VPN's (flow reports what the system
+	// leaves it). With no flow the caller attaches a TUN fd instead and
+	// sets its own limit (SetMemoryLimit); do not impose the untold cap.
+	stopWatching := func() {}
+	if flow != nil {
+		stopWatching = watchMemory(flow.MemoryLeft, last.tell)
+	}
 	type up struct {
 		settings yamabiko.TunnelSettings
 		run      *yamabiko.Tunnel
@@ -379,8 +394,10 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 	failed := make(chan error, 1)
 	go func() {
 		err := yamabiko.RunTunnel(ctx, []byte(config), dev, yamabiko.TunnelOptions{StateDir: stateDir, Changed: func(s yamabiko.TunnelSettings) {
-			if b, err := json.Marshal(s); err == nil {
-				flow.ChangeSettings(string(b))
+			if flow != nil {
+				if b, err := json.Marshal(s); err == nil {
+					flow.ChangeSettings(string(b))
+				}
 			}
 		}}, func(s yamabiko.TunnelSettings, t *yamabiko.Tunnel) { ready <- up{s, t} })
 		tunnel.Lock()
@@ -391,6 +408,8 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 			}
 		}
 		tunnel.Unlock()
+		stopWatching()
+		last.ended()
 		failed <- err
 		close(done)
 	}()
@@ -430,14 +449,22 @@ func InputPacket(packet []byte) {
 	tunnel.Lock()
 	in := tunnel.in
 	tunnel.Unlock()
-	if in == nil {
+	if in == nil || len(packet) > brief && !memory.Take(len(packet)) {
 		return
 	}
+	b := packets.Get().(*[]byte)
+	*b = append((*b)[:0], packet...) // the caller's bytes are its own again after the call
 	select {
-	case in <- append([]byte(nil), packet...): // the caller's bytes are its own again after the call
+	case in <- b:
 	default:
+		packets.Put(b)
 	}
 }
+
+const brief = 256 // an acknowledgement, say, that lets go of more than it takes
+
+// packets is room for those of the applications.
+var packets = sync.Pool{New: func() any { b := make([]byte, 0, 1600); return &b }}
 
 // StopTunnel ends the tunnel and returns when it has ended. It does nothing
 // when none is running.

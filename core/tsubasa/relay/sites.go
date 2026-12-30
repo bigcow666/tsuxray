@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -29,12 +30,17 @@ import (
 
 // siteNames is what a client asks for that was given no name. Each serves HTTP/3, answers as the
 // look's server does, takes a request behind the hello of one who comes again, and opened from
-// where names are read (2026-12).
+// where names are read (2026-12). All are served by one company, whose machines stand in the networks
+// of a thousand others and whose datagrams grow as the look's server's do (link.GrowsFrom).
 var siteNames = []string{
-	"developer.mozilla.org", "getbootstrap.com", "www.canva.com", "www.decathlon.com",
-	"www.deepl.com", "www.dell.com", "www.evernote.com", "www.fastly.com",
-	"www.hubspot.com", "www.jsdelivr.com", "www.kayak.com", "www.mozilla.org",
-	"www.shopify.com", "www.w3.org", "www.wireshark.org", "www.wix.com",
+	"www.balenciaga.com", "www.beneteau.com", "www.bottegaveneta.com", "www.choicehotels.com",
+	"www.concur.com", "www.dell.com", "www.etam.com", "www.frenchbee.com",
+	"www.fullertonhotels.com", "www.hansgrohe.com", "www.hitachi-hightech.com", "www.intervalworld.com",
+	"www.keurigdrpepper.com", "www.lacoste.com", "www.loewe.com", "www.maersk.com",
+	"www.maxongroup.com", "www.moet.com", "www.parkhotelgroup.com", "www.repsol.com",
+	"www.scalemates.com", "www.sephora.fr", "www.siriusxm.com", "www.statsperform.com",
+	"www.swarovski.com", "www.trivago.com", "www.trivago.hk", "www.trivago.jp",
+	"www.weatherford.com",
 }
 
 const (
@@ -46,24 +52,28 @@ const (
 
 var siteLong = time.Minute / 2 // a silence behind an answered hello that lasts so long is no accident (tests shorten it)
 
-// Sites is what is known of the names that hellos ask for and of the servers' further ports, for
-// the clients and probes that share it.
+// Sites is the scoreboard of the names that hellos ask for, of the servers' further ports, and of which
+// takes a handshake in thirds, for the clients and probes that share it.
 type Sites struct {
 	// Save, if set before the first client starts, is given what the next run should Know, when
 	// that has changed.
 	Save func(SitesKnown)
 
-	mu     sync.Mutex
-	known  SitesKnown
-	doubt  string               // a name that may be cut off: not asked for meanwhile
-	once   map[string]time.Time // names that were in doubt before, with no more to be said against them (again)
-	hellos []siteHello
-	save   sync.Mutex
+	mu      sync.Mutex
+	known   SitesKnown
+	doubt   string               // a name that may be cut off: not asked for meanwhile
+	once    map[string]time.Time // names that were in doubt before, with no more to be said against them (again)
+	hellos  []siteHello
+	save    sync.Mutex
+	pending sync.WaitGroup // saves changed has started and Flush waits for
 }
 
 type SitesKnown struct {
 	Cut   map[string]time.Time `json:"cut,omitempty"`   // names, and when each was cut off
 	Ports map[string][]uint16  `json:"ports,omitempty"` // by server: its ports, the one that last answered first
+	// Thirds is, by the address of a server that reads a handshake in thirds (crypto.CapThirds), the one
+	// that this machine sent from when datagrams as long as those last passed both ways.
+	Thirds map[string]string `json:"thirds,omitempty"`
 }
 
 type siteHello struct {
@@ -77,7 +87,7 @@ type siteHello struct {
 func (s *Sites) Know(k SitesKnown) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.known = SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports)}
+	s.known = SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports), Thirds: maps.Clone(k.Thirds)}
 }
 
 // Cut is the names that are cut off, and when they were.
@@ -252,16 +262,65 @@ func (s *Sites) keep(server netip.AddrPort, ports []uint16) {
 	s.changed()
 }
 
+// thirds says whether a handshake with server in thirds passes both ways from this machine at from, for
+// all that is known. It is another network where it sends from elsewhere.
+func (s *Sites) thirds(server netip.Addr, from net.IP) bool {
+	if s == nil || from == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.known.Thirds[server.String()] == from.String()
+}
+
+// passes notes that it does; from nil: that it does not.
+func (s *Sites) passes(server netip.Addr, from net.IP) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, is := server.String(), ""
+	if from != nil {
+		is = from.String()
+	}
+	switch {
+	case s.known.Thirds[at] == is:
+		return
+	case is == "":
+		delete(s.known.Thirds, at)
+	case s.known.Thirds == nil || len(s.known.Thirds) > 256:
+		s.known.Thirds = map[string]string{at: is}
+	default:
+		s.known.Thirds[at] = is
+	}
+	s.changed()
+}
+
+// Flush waits for every save changed has started to finish, so a caller
+// stopping the clients (Android TUN stop, desktop run return) leaves what
+// was learned on disk instead of in a goroutine process exit abandons.
+// Call it once no client is learning any more: a change racing Flush may
+// start a save Flush does not wait for.
+func (s *Sites) Flush() {
+	if s == nil {
+		return
+	}
+	s.pending.Wait()
+}
+
 // changed saves what is known, beside whoever waits. s.mu is held.
 func (s *Sites) changed() {
 	if s.Save == nil {
 		return
 	}
+	s.pending.Add(1)
 	go func() {
+		defer s.pending.Done()
 		s.save.Lock()
 		defer s.save.Unlock()
 		s.mu.Lock()
-		k := SitesKnown{Cut: maps.Clone(s.known.Cut), Ports: maps.Clone(s.known.Ports)}
+		k := SitesKnown{Cut: maps.Clone(s.known.Cut), Ports: maps.Clone(s.known.Ports), Thirds: maps.Clone(s.known.Thirds)}
 		s.mu.Unlock()
 		s.Save(k)
 	}()

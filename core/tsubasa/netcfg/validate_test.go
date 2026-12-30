@@ -38,13 +38,13 @@ func TestNormalizeIPv4CIDRsRejectsUnsafeInput(t *testing.T) {
 
 func TestValidateMTU(t *testing.T) {
 	for _, mtu := range []int{1, 1380, maxMTU} {
-		if err := validateMTU(mtu); err != nil {
-			t.Fatalf("validateMTU(%d): %v", mtu, err)
+		if err := ValidateMTU(mtu); err != nil {
+			t.Fatalf("ValidateMTU(%d): %v", mtu, err)
 		}
 	}
 	for _, mtu := range []int{0, -1, maxMTU + 1} {
-		if err := validateMTU(mtu); err == nil {
-			t.Fatalf("validateMTU(%d) should fail", mtu)
+		if err := ValidateMTU(mtu); err == nil {
+			t.Fatalf("ValidateMTU(%d) should fail", mtu)
 		}
 	}
 }

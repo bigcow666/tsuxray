@@ -27,6 +27,7 @@ final class AdvParams {
         {"route.china-direct", "route.china-direct true/false (官方 true)", "b"},
         {"route.direct", "route.direct 直连 CIDR 逗号分隔", "l"},
         {"route.rules", "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]", "r"},
+        {"route.geosite", "route.geosite geosite 文件/地址 (空=官方社区列表) [安卓不生效-桌面参数]", "s"},
         {"route.ipv6", "route.ipv6 block/direct/tunnel (空=按 App 设置)", "s"},
         {"route.split", "route.split system/client (官方 system, 慎改) [安卓不生效-桌面参数]", "s"},
         {"dns", "dns 列表 逗号分隔 (官方 1.1.1.1,8.8.8.8) [安卓不生效-桌面参数]", "l"},

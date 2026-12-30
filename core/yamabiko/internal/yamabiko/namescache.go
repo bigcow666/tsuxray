@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -105,16 +104,49 @@ func cacheKey(path string) ([]byte, error) {
 }
 
 // writePrivate writes data to path in one step, in a directory and a file only
-// the owner can read where the system has such modes (Linux).
-func writePrivate(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// the owner can read where the system has such modes (Linux). The write is
+// durable and atomic: a uniquely named temporary in the same directory
+// (concurrent writers never share one), flushed to disk before the rename
+// that replaces path whole, and the directory flushed after it, so a kill
+// or power loss leaves the old file or the new one, never a torn or empty
+// one. This is the seam hello/site Save and the names cache persist through.
+func writePrivate(path string, data []byte) (err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		closed = true
+		return err
+	}
+	closed = true
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDirPrivate(dir)
 }
 
 // sealCache compresses and encrypts plain under key: magic, nonce, sealed.
@@ -203,9 +235,7 @@ func (c *namesCache) where() string {
 
 // startExits is exitsOf as a run of d begins.
 func startExits(d *conf.Doc, exits []string) string {
-	lanes, _ := lanesFromDoc(d)
-	at := map[string]string{}
-	maps.Copy(at, lanes)
+	at, _ := lanesFromDoc(d) // validated
 	if nodes, err := nodesFromDoc(d); err == nil && len(nodes) > 0 {
 		n, _ := pickNode(nodes, configActive(d))
 		exits = []string{n.Name}
@@ -214,16 +244,16 @@ func startExits(d *conf.Doc, exits []string) string {
 		exits = []string{start}
 	}
 	if len(exits) > 0 {
-		at[defaultLane] = exits[0]
+		at[defaultLane] = exits[:1]
 	}
 	return exitsOf(at)
 }
 
-// exitsOf says which exit each lane is set to, the default one's under "".
-func exitsOf(lanes map[string]string) string {
+// exitsOf says which exits each lane is set to, the default one's under "".
+func exitsOf(lanes map[string]laneExits) string {
 	var out []string
-	for lane, exit := range lanes {
-		out = append(out, lane+"="+exit)
+	for lane, exits := range lanes {
+		out = append(out, lane+"="+strings.Join(exits, "|"))
 	}
 	sort.Strings(out)
 	return strings.Join(out, "\n")

@@ -237,7 +237,7 @@ func TestStreamRouterSynthFailureLatch(t *testing.T) {
 	}
 	// Streams flip on: available re-arms and clears suppression.
 	opener.avail = true
-	if !r.available(false, netip.MustParseAddr("93.184.216.34")) {
+	if !r.available(flowKey{Dst: netip.AddrPortFrom(netip.MustParseAddr("93.184.216.34"), 443)}, false) {
 		t.Fatal("available false with streams on")
 	}
 	if r.synthSuppressUntil.Load() != 0 || !r.everStreams.Load() {
@@ -272,7 +272,7 @@ func TestAvailableWakesEvenWhenEverStreams(t *testing.T) {
 	r.setOpener(&synthRouteOpener{})
 	r.everStreams.Store(true)
 	wake := r.wakeChan()
-	if !r.available(false, netip.MustParseAddr("93.184.216.34")) {
+	if !r.available(flowKey{Dst: netip.AddrPortFrom(netip.MustParseAddr("93.184.216.34"), 443)}, false) {
 		t.Fatal("available false with streams on")
 	}
 	select {

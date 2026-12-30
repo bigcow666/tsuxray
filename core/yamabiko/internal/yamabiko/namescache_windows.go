@@ -47,3 +47,8 @@ func unprotectKey(sealed []byte) ([]byte, error) {
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
 	return append([]byte(nil), unsafe.Slice(out.Data, out.Size)...), nil
 }
+
+// Windows does not expose portable directory fsync through os.File.Sync.
+// The file itself is flushed before the atomic replacement, which is the
+// strongest portable guarantee available here (as conf.Replace).
+func syncDirPrivate(string) error { return nil }

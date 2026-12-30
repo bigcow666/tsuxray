@@ -145,31 +145,13 @@ type PathStat struct {
 	// Unanswered is how long ago the first datagram went on it that no
 	// report has followed; 0 when none waits.
 	Unanswered time.Duration
-	Loss       float64 // of what this end sent on it; meaningful when Known
-	On         float64 // the packets Loss rests on, as its decay counts them
-	Known      bool    // enough has been sent to say
-	Judged     bool    // and enough, once, to judge it by
-	// RecvLoss is the inbound wire loss on the path: of what the peer sealed
-	// toward this end on it, stream packets included, the fraction that has
-	// not arrived; meaningful when RecvKnown. (LossIn is the same arrival
-	// counted for choosing paths; this is the figure shown. Grafted from
-	// the formal 3340 core for the phone panel, 3823.)
-	RecvLoss              float64
-	RecvKnown             bool
-	RecvExpected, RecvGot uint64        // cumulative identity counts
-	// SrcExpected/SrcGot is the real source account on the path
-	// (3836, display only): SrcGot data that arrived as itself,
-	// SrcExpected that plus data rebuilt by repairs arriving on the
-	// path, so 1-SrcGot/SrcExpected is the non-direct share in the
-	// same units as the homepage dl account -- not the wire-gap
-	// LossIn, which counts repairs/reports/sealed-unsent numbers.
-	// The relay adds the stream ledger's per-path split; link alone
-	// counts packet-mode sources. Missing (given up) is not split
-	// by path: which path a hole was sent on is not known here.
-	SrcExpected, SrcGot uint64
-	MinRTT                time.Duration // shortest round trip seen; 0 before the first report
-	Sent                  uint64        // datagrams this end sent on it, not counting its reports
-	Recv                  uint64        // and received
+	Loss       float64       // of what this end sent on it; meaningful when Known
+	On         float64       // the packets Loss rests on, as its decay counts them
+	Known      bool          // enough has been sent to say
+	Judged     bool          // and enough, once, to judge it by
+	MinRTT     time.Duration // shortest round trip seen; 0 before the first report
+	Sent       uint64        // datagrams this end sent on it, not counting its reports
+	Recv       uint64        // and received
 
 	// The way back, as this end sees it arrive: what the peer chooses by.
 	LossIn   float64 // of what the peer sent on it; meaningful when InKnown
@@ -735,6 +717,7 @@ func (l *Link) pathHeard(path uint8) {
 	l.ps.mu.Unlock()
 	if l.responder {
 		l.greet.Or(1 << path)
+		l.begins(path)
 	}
 	if l.viaRoom > 0 {
 		l.ps.toTime.Or(1 << path)
@@ -1518,10 +1501,6 @@ func (l *Link) Paths() []PathStat {
 		p := l.paths[out[i].ID]
 		out[i].Recv, out[i].Came = p.pkts, p.bytes
 		out[i].LossIn, out[i].InOn, out[i].InKnown = p.in.Loss()
-		out[i].RecvLoss, out[i].RecvKnown = p.recvLoss(now)
-		out[i].RecvExpected, out[i].RecvGot = p.recvCum()
-		out[i].SrcGot = p.srcDirect
-		out[i].SrcExpected = p.srcDirect + p.srcRecovered
 		out[i].InJudged = p.in.Counted() >= l.ps.judge()
 		out[i].DataIn = -1
 		if !p.dataAt.IsZero() {
@@ -1604,6 +1583,7 @@ func (l *Link) PathMoved(path uint8) {
 	l.ps.mu.Lock()
 	l.resetPathLocked(path)
 	l.ps.mu.Unlock()
+	l.begins(path)
 	l.By(time.Now())
 }
 
@@ -1618,6 +1598,7 @@ func (l *Link) PathAnew(path uint8) {
 	l.resetPathLocked(path)
 	s.mute = mute
 	l.ps.mu.Unlock()
+	l.begins(path)
 	l.By(time.Now())
 }
 
@@ -1670,7 +1651,10 @@ func (ps *pathSet) goingOn(paths []uint8) []uint8 {
 // PathBack says that a path goes on by another flow after a rest that ended the last (the
 // QUIC look). It goes the same way through the network for all anybody knows, as a flow that
 // has rested does: what was measured stands. The flow begins with a greeting.
-func (l *Link) PathBack(path uint8) { l.greet.Or(1 << path) }
+func (l *Link) PathBack(path uint8) {
+	l.greet.Or(1 << path)
+	l.begins(path)
+}
 
 // Leave says that another session has this one's place: what is on its way on this still comes, and
 // no flow is opened for it any more.
@@ -1701,11 +1685,6 @@ func (l *Link) resetPathLocked(path uint8) {
 	p := l.paths[path]
 	p.in.Reset()
 	p.dataAt = time.Time{}
-	// Display grafts forget with the flow (3855): a moved/reopened
-	// path must not keep showing the old flow's recv/src accounts.
-	p.recv = [2]recvPhaseState{}
-	p.recvAt = time.Time{}
-	p.srcDirect, p.srcRecovered = 0, 0
 	l.rmu.Unlock()
 	ps.timed.And(^(uint32(1) << path))
 	if cur := *ps.active.Load(); isActive(cur, path) && len(cur) > 1 {

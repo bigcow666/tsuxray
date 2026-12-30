@@ -56,17 +56,17 @@ var (
 		"cc_enabled", "reorder", "reorder_hold", "reorder_depth", "max_rate", "streams_tcp"}
 	served = []string{"nodes", "exits", "password", "active"}
 
-	ofApps    = []string{"apps_enabled", "apps_smart_dns", "apps_direct", "apps_smart", "apps_proxy", "route_rules", "lanes"}
-	ofRules   = []string{"route_rules", "lanes", "route_refresh"} // reloadNames
-	ofDesk    = []string{"names_auto", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once", "domestic", "direct", "dns", "apps_smart_dns"}
-	ofRoutes  = []string{"domestic", "direct", "dns", "names_probe", "apps_smart_dns"}
-	ofStreams = []string{"streams_tcp", "streams_udp", "streams_http3", "gateway_enabled"}
+	ofRules   = []string{"route_rules", "lanes", "route_refresh", "route_geosite"} // takeRules
+	ofDesk    = []string{"names_auto", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once", "domestic", "direct", "dns", homeIn}
+	ofRoutes  = []string{"domestic", "direct", "dns", "names_probe", homeIn}
+	ofStreams = []string{"streams_tcp", "streams_udp", "streams_http3", "gateway_enabled", "let_in"}
 	ofGateway = []string{"gateway_enabled", "gateway_lan", "dns"}
 	ofMesh    = []string{"mesh_dir", "mesh_find"}
 	ofAccess  = []string{"socks_allow", "socks_no_key", "socks_keys"} // watchSocksAccess
+	ofProxy   = append([]string{"apps_smart_dns"}, ofAccess...)       // of a proxy alone
 
 	// what a proxy, which has no adapter, does not go by
-	ofNoProxy = []string{"tun", "let_in", "domestic", "direct", "dns", "route_rules", "route_refresh", "lanes", "apps_enabled", "apps_direct", "apps_smart", "apps_proxy",
+	ofNoProxy = []string{"tun", "let_in", "domestic", "direct", "dns", "route_rules", "route_refresh", "route_geosite", "lanes",
 		"names_enabled", "names_auto", "names_remember", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once",
 		"streams_http3", "gateway_enabled", "gateway_lan", "mesh_dir", "mesh_find"}
 
@@ -75,6 +75,9 @@ var (
 	// what nothing in a run goes by
 	idle = []string{"defaults", "has_password", "node_specs", "look_cut", "route_split", "sub_url", "sub_updated", "sub_nodes"}
 )
+
+// homeIn is no setting, but what the rules come to for the networks that go direct (homeComesIn).
+const homeIn = "home_in"
 
 // unsaid are the defaults of those that the form leaves out where the file does.
 var unsaid = map[string]string{
@@ -102,9 +105,10 @@ func comesTo(d *conf.Doc) map[string]string {
 		delete(out, k)
 	}
 	if proxy == "" {
-		for _, k := range ofAccess {
+		for _, k := range ofProxy {
 			delete(out, k)
 		}
+		out[homeIn] = fmt.Sprint(homeComesIn(d))
 	}
 	return out
 }
@@ -166,7 +170,9 @@ func (e *effect) take(d *conf.Doc) *remains {
 		}
 		if p.err = p.set(now); p.err == nil {
 			p.by = e.saved
-			log.Printf("yamabiko: in effect as saved: %s", strings.Join(others, ", "))
+			if others = slices.DeleteFunc(others, func(k string) bool { return k == homeIn }); len(others) > 0 {
+				log.Printf("yamabiko: in effect as saved: %s", strings.Join(others, ", "))
+			}
 		} else if !errors.Is(p.err, errAtStart) {
 			log.Printf("yamabiko: %s: not as saved, but as before: %v", strings.Join(others, ", "), p.err)
 		}

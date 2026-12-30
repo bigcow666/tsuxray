@@ -361,9 +361,10 @@ rules = ["suffix,example.com,direct"]
 ipv6 = "direct"
 split = "client"
 refresh = "6h"
+geosite = "geosite.dat"
 [apps]
 enabled = true
-smart-dns = "1.1.1.1"
+smart-dns = "9.9.9.9"
 direct = ["a.exe"]
 smart = ["b.exe"]
 proxy = ["c.exe"]
@@ -430,6 +431,17 @@ look-name = "www.example.org"
 		for _, k := range doc.Keys() {
 			if k == "cc.compete" || strings.HasPrefix(k, "tcp-") {
 				continue // read from the files that have it and not used: no longer written
+			}
+			if k == "apps.enabled" || k == "apps.direct" || k == "apps.smart" || k == "apps.proxy" {
+				// 313.70 takes [apps] over as rules: direct becomes an
+				// app rule, smart/proxy go as whatever has no rule.
+				continue
+			}
+			if k == "route.rules" && doc.Has("apps.direct") {
+				if got := again.Strs(k); len(got) != 2 || got[0] != "app,a.exe,direct" || got[1] != "suffix,example.com,direct" {
+					t.Errorf("route.rules after [apps] takeover = %q", got)
+				}
+				continue
 			}
 			if !again.Has(k) {
 				t.Errorf("%s was dropped", k)
@@ -519,7 +531,7 @@ func TestFieldsNodesAsFieldsAndThePassword(t *testing.T) {
 		t.Errorf("the countries a form may choose: %d of them", len(codes))
 	}
 	delete(defaults, "countries")
-	if got, _ := json.Marshal(defaults); string(got) != `{"dns":["1.1.1.1","8.8.8.8"],"names_domestic":["223.5.5.5","119.29.29.29"],"names_probe":["8.8.8.8","8.8.4.4"],"names_serve_stale":"1h0m0s","names_subnet":"101.80.0.0/24","route_refresh":"24h0m0s"}` {
+	if got, _ := json.Marshal(defaults); string(got) != `{"dns":["1.1.1.1","8.8.8.8"],"kinds":["suffix","domain","keyword","list","geosite","cidr","country","port","tcp","udp","lua","app","tree","device"],"names_domestic":["223.5.5.5","119.29.29.29"],"names_probe":["8.8.8.8","8.8.4.4"],"names_serve_stale":"1h0m0s","names_subnet":"101.80.0.0/24","route_geosite":"https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat","route_refresh":"24h0m0s","ways":["direct","proxy","block","ask"]}` {
 		t.Errorf("defaults = %s", got)
 	}
 

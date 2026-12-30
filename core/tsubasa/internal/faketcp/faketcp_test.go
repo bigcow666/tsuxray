@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"net/netip"
 	"slices"
 	"testing"
@@ -400,7 +401,7 @@ func TestChecksumIsTheSumOfPairs(t *testing.T) {
 		rand.Read(b)
 		full := bytes.Repeat([]byte{0xff}, n)
 		for _, b := range [][]byte{b, full} {
-			if got, want := checksum(b), pairs(b); got != want {
+			if got, want := checksum.Of(0, b), pairs(b); got != want {
 				t.Fatalf("%d bytes %x: %#04x, want %#04x", n, b, got, want)
 			}
 		}
@@ -436,7 +437,7 @@ func joinedAsACardDoes(t *testing.T, pkts [][]byte) []byte {
 		} else {
 			binary.BigEndian.PutUint16(all[4:], uint16(len(all)-tcp))
 		}
-		binary.BigEndian.PutUint16(all[tcp+16:], ^finish(pseudo(prev.srcIP, prev.dstIP, len(all)-tcp)))
+		binary.BigEndian.PutUint16(all[tcp+16:], ^checksum.Fold(pseudo(prev.srcIP, prev.dstIP, len(all)-tcp)))
 	}
 	return all
 }

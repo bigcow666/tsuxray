@@ -95,6 +95,10 @@
   "label": "route.rules 规则 type,value,bucket 分号分隔多条 [安卓不生效-桌面参数]",
   "type": "r"
  },
+ "route.geosite": {
+  "label": "route.geosite geosite 文件/地址 (空=官方社区列表) [安卓不生效-桌面参数]",
+  "type": "s"
+ },
  "route.ipv6": {
   "label": "route.ipv6 block/direct/tunnel (空=按 App 设置)",
   "type": "s"

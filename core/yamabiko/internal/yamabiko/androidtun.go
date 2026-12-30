@@ -178,6 +178,9 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	} else {
 		log.Printf("yamabiko: hello/site persistence off (no config path told)")
 	}
+	// On the way out (cleanup has stopped the client first), wait for
+	// the last asynchronous hello/site save to reach disk.
+	defer flushHelloState()
 	pre, err := prepareResolving(doc, false, protectedResolve(protect))
 	if err != nil {
 		return err
