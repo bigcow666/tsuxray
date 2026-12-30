@@ -22,7 +22,6 @@ const (
 	keepFor  = 400 * time.Millisecond // and no fewer than came in so long
 	lackMost = 1 << 9                 // how many missing packets are waited for at once
 	newest   = 32                     // so many are in every repair
-	tombMost = 1 << 12                // recovered numbers remembered for a late original (Came.tomb)
 )
 
 // how says what a repair is of, counted back from its last packet, and with which coefficients:
@@ -188,10 +187,13 @@ func (s *Sent) Repair(last uint64, k int, share, reads float64) (_ uint16, coded
 	return uint16(h), coded
 }
 
+// Pass has no repair be of the packets up to number n any more.
+func (s *Sent) Pass(n uint64) { s.first = max(s.first, n+1) }
+
 // Forget lets go of the packets, if none has gone after t.
 func (s *Sent) Forget(t time.Time) {
 	if s.ring != nil && !s.ring[(s.next-1)%uint64(len(s.ring))].at.After(t) {
-		s.ring = nil
+		s.ring, s.src = nil, nil
 	}
 }
 
@@ -203,33 +205,6 @@ type Came struct {
 	ring []camePacket
 	lack []lacking  // what is missing and waited for, the oldest first
 	rows []*unknown // what the repairs say of it
-
-	// Downlink account (display only, formal dl graft): every source
-	// number known to have gone is expected; it then arrives itself
-	// (direct, however late), is rebuilt from repairs (recovered), or
-	// is given up (missing). A rebuilt packet is not recovered at
-	// once: it sits in pending for lateGrace (as a rebuilt FEC
-	// generation does, fec.go), because its original may still be on
-	// its way behind the repair -- if it lands within the grace it
-	// was late, not lost, and counts direct; only when the grace
-	// runs out with no original is it recovered. That is not the
-	// end of it: an original landing after the grace still proves
-	// the packet was late, not lost, so the recovered number is
-	// tombstoned (tomb) and a late original takes the count back --
-	// recovered--, direct++, expected unchanged, and the packet is
-	// not delivered a second time. The tombstone is bounded
-	// (tombMost, oldest out first); an original later than that
-	// leaves the recovered count standing, as before.
-	// expected == direct + recovered + missing + len(lack)
-	// + len(pending) at all times; recovered alone may fall, by a
-	// tombstone flip, and direct rises by the same one.
-	exp, direct, recovered, missing uint64
-	pending                         map[uint64]time.Time // rebuilt, awaiting a possible late original: number -> deadline
-	pendingQ                        []camePending        // the same, in deadline order, for sweeping
-	pendingHead                     int                  // first unswept entry of pendingQ
-	tomb                            map[uint64]bool      // recovered numbers a late original may still flip: true while recovered stands, false once flipped (a further copy then counts and delivers nothing)
-	tombQ                           []uint64             // tomb numbers in the order they were counted recovered, for bounding
-	tombHead                        int                  // first live entry of tombQ
 
 	of  picks
 	src [][]byte
@@ -245,13 +220,6 @@ type camePacket struct {
 type lacking struct {
 	n     uint64
 	since time.Time
-}
-
-// camePending is one rebuilt packet awaiting classification: if its
-// original arrives before deadline it counts direct, else recovered.
-type camePending struct {
-	n        uint64
-	deadline time.Time
 }
 
 func (l lacking) is(n uint64) int { return cmp.Compare(l.n, n) }
@@ -300,7 +268,6 @@ func (c *Came) upTo(n uint64, now time.Time) {
 	}
 	for i := first; i <= n; i++ {
 		c.next(i, now)
-		c.exp++
 		c.lack = append(c.lack, lacking{i, now})
 	}
 	if over := len(c.lack) - lackMost; over > 0 {
@@ -311,9 +278,7 @@ func (c *Came) upTo(n uint64, now time.Time) {
 // settle gives up what is missing before number n.
 func (c *Came) settle(n uint64) {
 	c.low = max(c.low, n)
-	before := len(c.lack)
 	c.lack = slices.DeleteFunc(c.lack, func(l lacking) bool { return l.n < n })
-	c.missing += uint64(before - len(c.lack))
 	c.rows = slices.DeleteFunc(c.rows, func(r *unknown) bool { return r.of[0] < n })
 }
 
@@ -336,60 +301,6 @@ func (c *Came) Lacks() (since time.Time, short int) {
 	return since, len(c.lack) - len(c.rows)
 }
 
-// tombAdd remembers n as counted recovered, so an original arriving
-// late can still flip it to direct (Source). Bounded to tombMost
-// numbers, oldest evicted first: an original later than the bound
-// leaves the recovered count standing.
-func (c *Came) tombAdd(n uint64) {
-	if c.tomb == nil {
-		c.tomb = make(map[uint64]bool)
-	}
-	if _, ok := c.tomb[n]; ok {
-		return
-	}
-	for len(c.tomb) >= tombMost && c.tombHead < len(c.tombQ) {
-		delete(c.tomb, c.tombQ[c.tombHead])
-		c.tombHead++
-	}
-	c.tomb[n] = true
-	c.tombQ = append(c.tombQ, n)
-	if c.tombHead > 1024 && c.tombHead*2 > len(c.tombQ) {
-		c.tombQ = append(c.tombQ[:0], c.tombQ[c.tombHead:]...)
-		c.tombHead = 0
-	}
-}
-
-// sweepPending settles the rebuilt packets whose lateGrace has run
-// out by now as recovered: their originals have not come yet (a
-// later one flips the count back, by the tombstone). Entries whose
-// original did come (and so left pending as direct) are skipped.
-func (c *Came) sweepPending(now time.Time) {
-	for c.pendingHead < len(c.pendingQ) && !c.pendingQ[c.pendingHead].deadline.After(now) {
-		e := c.pendingQ[c.pendingHead]
-		c.pendingHead++
-		if deadline, ok := c.pending[e.n]; ok && deadline.Equal(e.deadline) {
-			delete(c.pending, e.n)
-			c.recovered++
-			c.tombAdd(e.n)
-		}
-	}
-	if c.pendingHead == len(c.pendingQ) {
-		c.pendingQ, c.pendingHead = c.pendingQ[:0], 0
-	} else if c.pendingHead > 1024 && c.pendingHead*2 > len(c.pendingQ) {
-		c.pendingQ = append(c.pendingQ[:0], c.pendingQ[c.pendingHead:]...)
-		c.pendingHead = 0
-	}
-}
-
-// Account is the downlink source account: expected, direct, recovered,
-// missing (see Came). Reading it settles any pending rebuilt packet
-// whose grace has run out by now as recovered. Display only; nothing
-// in repair reads it.
-func (c *Came) Account(now time.Time) (expected, direct, recovered, missing uint64) {
-	c.sweepPending(now)
-	return c.exp, c.direct, c.recovered, c.missing
-}
-
 // Wanted is the first of the missing packets, as many as it is short of: with those the repairs
 // that came find the rest. What has been asked for already is on its way, up to the number after;
 // and what is missing only since a time later than until may come yet.
@@ -409,65 +320,22 @@ func (c *Came) Wanted(after uint64, until time.Time, most int) (ns []uint64) {
 func (c *Came) Source(n uint32, p []byte, now time.Time) (first bool, late time.Duration, more [][]byte) {
 	c.begin()
 	at := c.near(n, 24)
-	if at <= c.top {
-		if _, ok := c.pending[at]; ok {
-			// Already rebuilt from repairs and handed up: this
-			// original is not delivered a second time. Whenever
-			// it lands it was late, not lost, so it counts
-			// direct -- within the grace, or past it but before
-			// the sweep settled it recovered.
-			delete(c.pending, at)
-			c.direct++
-			return false, 0, nil
-		}
-		if standing, ok := c.tomb[at]; ok {
-			// Rebuilt, handed up, and already counted recovered;
-			// the original has now landed after all. Take the
-			// recovered count back (recovered--, direct++,
-			// expected unchanged), deliver nothing again, and
-			// keep the tombstone flipped so a further copy --
-			// even after the ring has forgotten the packet --
-			// counts and delivers nothing either.
-			if standing {
-				c.tomb[at] = false
-				if c.recovered > 0 {
-					c.recovered--
-				}
-				c.direct++
-			}
-			return false, 0, nil
-		}
-	}
 	if at > c.top {
 		c.upTo(at-1, now)
 		c.next(at, now)
-		c.exp++
-		c.direct++
 		c.keep(at, p)
 		return true, 0, nil
 	}
 	if x := c.at(at); x.n != at {
-		// So late that nothing is known of it any more: it was
-		// counted missing when given up, and has arrived itself.
-		if c.missing > 0 {
-			c.missing--
-			c.direct++
-		}
-		return true, 0, nil
+		return true, 0, nil // so late that nothing is known of it any more
 	} else if x.has {
 		return false, 0, nil
 	}
 	c.keep(at, p)
 	i, waited := slices.BinarySearchFunc(c.lack, at, lacking.is)
 	if !waited {
-		// It had been given up (counted missing) and arrived itself.
-		if c.missing > 0 {
-			c.missing--
-		}
-		c.direct++
-		return true, 0, nil
+		return true, 0, nil // it had been given up
 	}
-	c.direct++
 	late = now.Sub(c.lack[i].since)
 	c.lack = slices.Delete(c.lack, i, i+1)
 	var loose *unknown
@@ -487,7 +355,7 @@ func (c *Came) Source(n uint32, p []byte, now time.Time) (first bool, late time.
 	if loose != nil {
 		c.put(loose)
 	}
-	return true, late, c.found(now)
+	return true, late, c.found()
 }
 
 // keep has packet p in the place of number n, if that is there.
@@ -537,7 +405,7 @@ func (c *Came) Repair(last, made uint16, coded []byte, now time.Time) [][]byte {
 	copy(r.b, coded)
 	combine(r.b, c.src, in)
 	c.put(r)
-	return c.found(now)
+	return c.found()
 }
 
 func longer(b []byte, n int) []byte {
@@ -594,10 +462,7 @@ func (c *Came) put(r *unknown) {
 }
 
 // found is the packets that the rows leave no doubt of, in the order they went.
-// For the account each is pending, not yet recovered (see Came): its
-// original may still arrive within lateGrace and count direct instead.
-func (c *Came) found(now time.Time) (out [][]byte) {
-	c.sweepPending(now) // bound pending even if Account is never read
+func (c *Came) found() (out [][]byte) {
 	var sure []*unknown
 	c.rows = slices.DeleteFunc(c.rows, func(r *unknown) bool {
 		if len(r.of) == 1 {
@@ -612,16 +477,8 @@ func (c *Came) found(now time.Time) (out [][]byte) {
 			c.lack = slices.Delete(c.lack, i, i+1)
 		}
 		if l+symLenHdr <= len(r.b) { // else its sender's mistake
-			if c.pending == nil {
-				c.pending = make(map[uint64]time.Time)
-			}
-			deadline := now.Add(lateGrace)
-			c.pending[n] = deadline
-			c.pendingQ = append(c.pendingQ, camePending{n, deadline})
 			c.keep(n, r.b[symLenHdr:symLenHdr+l])
 			out = append(out, r.b[symLenHdr:symLenHdr+l])
-		} else {
-			c.missing++
 		}
 	}
 	return out
@@ -631,7 +488,7 @@ func (c *Came) found(now time.Time) (out [][]byte) {
 // these.
 func (c *Came) Forget() {
 	if len(c.lack) == 0 {
-		c.ring = nil
+		c.ring, c.src = nil, nil
 	}
 }
 
