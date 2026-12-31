@@ -73,7 +73,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=314.03
-SCRIPT_VERSION=9.7.46
+SCRIPT_VERSION=9.7.47
 LATEST_PROFILE=314.03
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
@@ -2957,23 +2957,32 @@ do_restart() {
 LOG_KEY_PATTERN='tsub0 up, addr|dual server:|server \[udp\]:|server: listening on|addresses have a socket of their own|clients of this server are kept apart|what strangers send to|netcfg: gateway on|session [0-9]+ up for|session [0-9]+ (reaped|replaced|takes the place)|session id collision|handshake[(]s[)] did not complete|refused [0-9]+ handshake[(]s[)]|flight[(]s[)] were not handshakes|warning:|WARNING|stream connection[(]s[)] failed|who is no client is carried|answers a QUIC handshake|strangers cannot be carried|memory (is|was) short|nothing (longer than|of about) [0-9]+ bytes arrives|dropped [0-9]+ (inner packet|packet)|datagrams between nodes were not taken|under TCP headers were not clients|inner address[(]es[)] declared|at rest given up|has ended the session|does not go on:|would not start|calibrat'
 
 show_server_log_filtered() {
-    echo "----- 服务端日志过滤版 (详细日志 -v: $(onoff "$VERBOSE"); 只显示关键行, paths/fec 刷屏已过滤, 原日志不动, 完整日志选 2) -----"
-    local _out=""
+    # 只显示最近30行关键行 (最新在最下面, 一屏内看得到; 旧版显示100行,
+    # 最新行沉在第101行, 首屏全是旧行)。页脚同时报最新关键行时间与
+    # 原始日志最新行时间: 关键事件稀疏时 (只有 paths/fec 活动) 也能
+    # 一眼分清是日志停了还是只是没新关键事件。扫描仍是最近2000行原始
+    # (paths/fec 刷屏约8行/分钟, 覆盖约4小时), 过滤只改显示不改原日志。
+    echo "----- 服务端日志过滤版 (最近30行关键行, 最新在最下面; 详细日志 -v: $(onoff "$VERBOSE"); paths/fec 刷屏已过滤, 原日志不动, 完整日志选 2) -----"
+    local _raw="" _key="" _out="" _raw_latest="" _key_latest=""
     if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
-        _out=$(journalctl -u tsubasa --no-pager -n 2000 2>/dev/null | grep -E "$LOG_KEY_PATTERN" | tail -n 100)
+        _raw=$(journalctl -u tsubasa --no-pager -n 2000 2>/dev/null)
     elif [ -f "$LOG" ]; then
-        _out=$(tail -n 2000 "$LOG" | grep -E "$LOG_KEY_PATTERN" | tail -n 100)
+        _raw=$(tail -n 2000 "$LOG" 2>/dev/null)
     else
         echo "无服务端日志"; return
     fi
-    if [ -n "$_out" ]; then
-        printf '%s
-' "$_out"
+    _raw_latest=$(printf '%s\n' "$_raw" | tail -n 1 | sed -n 's/^\([0-9]\{4\}\/[0-9]\{2\}\/[0-9]\{2\} [0-9:]\{8\}\).*/\1/p')
+    _key=$(printf '%s\n' "$_raw" | grep -E "$LOG_KEY_PATTERN" || true)
+    _out=$(printf '%s\n' "$_key" | tail -n 30)
+    [ -n "$_key" ] && _key_latest=$(printf '%s\n' "$_key" | tail -n 1 | sed -n 's/^\([0-9]\{4\}\/[0-9]\{2\}\/[0-9]\{2\} [0-9:]\{8\}\).*/\1/p')
+    if [ -n "$_key" ]; then
+        printf '%s\n' "$_out"
     elif [ "$VERBOSE" != "1" ]; then
         echo "暂无关键行: 详细日志 -v 没开, 握手/session 详情不会打进日志。选 4 开详细日志 (服务端自动重启), 再重试连接, 回来选 1 看; 原完整日志选 2。"
     else
         echo "暂无关键行: 详细日志已开但最近日志里没有握手/session/监听等关键行, 可能握手包没到服务端, 或还没重试连接。重试连接后再选 1 看; 原完整日志选 2。"
     fi
+    echo "----- 最新关键行: ${_key_latest:-无}; 原始日志最新行: ${_raw_latest:-无} (原始比关键新 = 之后只有 paths/fec 类活动, 没有新 session/握手/重启; 完整日志选 2) -----"
 }
 
 show_server_log_full() {
@@ -3003,7 +3012,7 @@ do_log() {
         { relay_has_middle || [ -x "$BIN_MIDDLE" ]; } && has_mid=1
         echo
         echo "----- 日志 -----"
-        echo " 1. 服务端日志 (过滤版, 只看握手/session/监听/警告等关键行, paths/fec 刷屏不显示; 原日志不动)"
+        echo " 1. 服务端日志 (过滤版, 最近30行关键行最新在最下面, 只看握手/session/监听/警告, paths/fec 刷屏不显示; 原日志不动)"
         echo " 2. 服务端完整日志 (原样最近 $([ "$VERBOSE" = "1" ] && echo 200 || echo 50) 行, 含 paths/fec)"
         echo " 3. 中转日志"
         echo " 4. 详细日志 -v 开关 (当前 $(onoff "$VERBOSE"), 默认关; 切换自动重启服务端, 开时打握手到达/拒绝/session up/监听 socket, 排查连不上时开, 查完关掉免刷屏)"
