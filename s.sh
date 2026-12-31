@@ -45,6 +45,7 @@ FAKETCP=0
 CLIENT2CLIENT=0
 FIREWALL=1
 HELLO=1
+VERBOSE=0
 RELAY_MODE=none
 RELAY_NEXT=""
 RELAY_PASSWORD=""
@@ -72,7 +73,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=314.03
-SCRIPT_VERSION=9.7.44
+SCRIPT_VERSION=9.7.45
 LATEST_PROFILE=314.03
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
@@ -220,7 +221,7 @@ update_relay_conf_key() { # key value
 }
 
 load_conf() {
-    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; FIREWALL=1; HELLO=1; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=314.03; RELAY_FEC=""; RELAY_CC=""; RELAY_FIREWALL=""; RELAY_MIGRATED=0; PROFILE=314.03
+    PORT=20000; PASSWORD=""; MIGRATED=""; STREAMS=1; PORTS=8; LAST_PORTS=8; MAXRATE=""; LOOK=""; LOOKSITE=""; HOP=10m; TAILREPAIR=1; FEC=1; OBFS=1; CC=0; IDLE=""; FAKETCP=0; CLIENT2CLIENT=0; FIREWALL=1; HELLO=1; VERBOSE=0; RELAY_MODE=none; RELAY_NEXT=""; RELAY_PASSWORD=""; RELAY_CARRY_PORT=""; RELAY_PORT=""; RELAY_COUNT=""; RELAY_DISG=""; RELAY_TRANSPORT=udp; RELAY_UP_TRANSPORT=follow; CARRY_ON=""; RELAY_DROPPED=0; RELAY_LEGACY_FORWARD=0; MIDDLE_PROFILE=314.03; RELAY_FEC=""; RELAY_CC=""; RELAY_FIREWALL=""; RELAY_MIGRATED=0; PROFILE=314.03
     CONF_CORRUPT=0; RELAY_CONF_CORRUPT=0; PORT_RAW=""; PORT_INVALID=0; PORTS_RAW=""; PORTS_INVALID=0
     local conf_ok=0
     if [ -f "$CONF" ]; then
@@ -296,6 +297,7 @@ load_conf() {
     #  中转 firewall 空=跟随服务端)。手改成无效值也归一回默认, 不带进单元。
     case "${FIREWALL:-}" in 0|1) ;; *) FIREWALL=1;; esac
     case "${HELLO:-}" in 0|1) ;; *) HELLO=1;; esac
+    case "${VERBOSE:-}" in 0|1) ;; *) VERBOSE=0;; esac
     case "${RELAY_FIREWALL:-}" in ''|0|1) ;; *) RELAY_FIREWALL="";; esac
     case "${RELAY_MIGRATED:-}" in 1) RELAY_MIGRATED=1;; *) RELAY_MIGRATED=0;; esac
     if [ "$CONF_CORRUPT" != "1" ] && [ "$RELAY_CONF_CORRUPT" != "1" ]; then
@@ -318,9 +320,9 @@ save_server_conf() {
     [ "$PORTS_INVALID" = "1" ] && [ "$PORTS" = "1" ] && wports="$PORTS_RAW"
     mkdir -p "$CONF_DIR" || return 1
     {
-        printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nFIREWALL=%s\nHELLO=%s\nPROFILE=%s\nLAST_PORTS=%s\n' "$wport" "$PASSWORD" "$STREAMS" "$wports" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO" "$PROFILE" "$LAST_PORTS"
+        printf 'PORT=%s\nPASSWORD=%q\nSTREAMS=%s\nPORTS=%s\nMAXRATE=%q\nLOOK=%q\nLOOKSITE=%q\nHOP=%q\nTAILREPAIR=%s\nFEC=%s\nOBFS=%s\nCC=%s\nIDLE=%q\nFAKETCP=%s\nCLIENT2CLIENT=%s\nFIREWALL=%s\nHELLO=%s\nVERBOSE=%s\nPROFILE=%s\nLAST_PORTS=%s\n' "$wport" "$PASSWORD" "$STREAMS" "$wports" "$MAXRATE" "$LOOK" "$LOOKSITE" "$HOP" "$TAILREPAIR" "$FEC" "$OBFS" "$CC" "$IDLE" "$FAKETCP" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO" "$VERBOSE" "$PROFILE" "$LAST_PORTS"
         [ -n "$MIGRATED" ] && printf 'MIGRATED=%s\n' "$MIGRATED"
-        unknown_conf_lines "$CONF" 'PORT|PASSWORD|STREAMS|PORTS|MAXRATE|LOOK|LOOKSITE|HOP|TAILREPAIR|FEC|OBFS|CC|IDLE|FAKETCP|CLIENT2CLIENT|FIREWALL|HELLO|PROFILE|LAST_PORTS|MIGRATED|RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_FIREWALL|RELAY_MIGRATED'
+        unknown_conf_lines "$CONF" 'PORT|PASSWORD|STREAMS|PORTS|MAXRATE|LOOK|LOOKSITE|HOP|TAILREPAIR|FEC|OBFS|CC|IDLE|FAKETCP|CLIENT2CLIENT|FIREWALL|HELLO|VERBOSE|PROFILE|LAST_PORTS|MIGRATED|RELAY_MODE|RELAY_NEXT|RELAY_PASSWORD|RELAY_CARRY_PORT|RELAY_PORT|RELAY_COUNT|RELAY_DISG|RELAY_TRANSPORT|RELAY_UP_TRANSPORT|CARRY_ON|RELAY_DROPPED|RELAY_LEGACY_FORWARD|MIDDLE_PROFILE|RELAY_FEC|RELAY_CC|RELAY_FIREWALL|RELAY_MIGRATED'
     } | atomic_write "$CONF" 600 || { die "主配置保存失败"; return 1; }
     local snapdst=""
     case "$PROFILE" in
@@ -808,7 +810,7 @@ write_service() { # write_service [strict]
         die "look 站点须 host:port 且端口 1-65535 ($LOOKSITE), 没写单元"; return 1
     fi
     local v
-    for v in "$FEC" "$OBFS" "$CC" "$STREAMS" "$TAILREPAIR" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO"; do
+    for v in "$FEC" "$OBFS" "$CC" "$STREAMS" "$TAILREPAIR" "$CLIENT2CLIENT" "$FIREWALL" "$HELLO" "$VERBOSE"; do
         case "$v" in 0|1) ;; *) die "开关值无效 ($v), 没写单元"; return 1;; esac
     done
     # 只查服务端 vs 链入口 (中转监听传 - 跳过, 中转坏不连坐服务端)
@@ -864,6 +866,9 @@ write_service() { # write_service [strict]
         fi
     fi
     [ -n "$IDLE" ] && args="$args -idle $IDLE"
+    # 详细日志官方 -v: 默认关; 开时服务端日志多打握手到达/拒绝/session up/监听 socket,
+    # 排查 v6 握手无应答时开, 查完关掉免日志刷屏。全部档位二进制都认 -v。
+    [ "$VERBOSE" = "1" ] && args="$args -v"
     # 313.71/313.90/314.03 官方 -check 预检: 二进制与档位同为其一 时先验整套启动参数, 不合格不写单元
     # (旧档二进制没这个开关, 绝不传; 参数与单元 ExecStart 完全一致, 密码走 env 同单元)。
     if { [ "$PROFILE" = "313.71" ] || [ "$PROFILE" = "313.90" ] || [ "$PROFILE" = "314.03" ]; } && [ -x "$BIN" ]; then
@@ -1167,7 +1172,7 @@ choose_profile() { # choose_profile [fresh]  输错重问, 不默认 310
             *) echo "无效选择: 填 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 / 9 / 0, 输错不会默认选"; continue;;
         esac
         if [ "${1:-}" = "fresh" ]; then
-            LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90|314.03) LOOKSITE="";; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1; FIREWALL=1; HELLO=1
+            LOOK=quic; case "$PROFILE" in 313.33|313.34|313.43|313.71|313.90|314.03) LOOKSITE="";; *) LOOKSITE=${LOOKSITE:-www.bing.com:443};; esac; OBFS=0; PORTS=8; HOP=10m; STREAMS=1; FEC=1; CC=0; TAILREPAIR=1; FIREWALL=1; HELLO=1; VERBOSE=0
         fi
         echo "已选 配置 $PROFILE"
         return 0
@@ -1531,6 +1536,7 @@ do_status() {
     echo "中转: $(relay_disp)"
     echo "客户端互通: $(onoff "$CLIENT2CLIENT")  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
     echo "firewall: $(onoff "$FIREWALL")$([ "$FIREWALL" = "0" ] && case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90|314.03) ;; *) echo " (旧档不传 -firewall=false, 切回313生效)";; esac)  hello=browser链接: $(onoff "$HELLO")$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && [ "$PROFILE" != "314.03" ] && echo " (旧档链接不写, 切到313后按开关写)")  (菜单 [4] 选 11/12 改)"
+    echo "详细日志 -v: $(onoff "$VERBOSE") (菜单 [4] 选 13 改; 开时日志打握手/session/监听详情, 查完建议关)"
     case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90|314.03) is_systemd && echo "热升级: 已是313时菜单 [2] 更新优先 reload 不断连换新二进制, 判活失败自动回退重启";; esac
     echo "中转 FEC: $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo "(跟随服务端)")  中转 CC: $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo "(跟随服务端)")  中转 firewall: $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo "(跟随服务端)") (菜单 [13] 可单独改)"
     [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 客户端互通已开启, 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"
@@ -1672,6 +1678,7 @@ do_settings_menu() {
         echo " 10. 客户端互通 (当前 $(onoff "$CLIENT2CLIENT"), 同一服务器的客户端互通; 313.33 起客户端还须 let-in=true 才允许连入, App 高级TOML填)"
         echo " 11. firewall 官方防火墙 (当前 $(onoff "$FIREWALL"), 官方默认开; 关只在313.05/313.33/313.34/313.43/313.71/313.90/314.03传 -firewall=false, 旧档不传防旧二进制不认参数; 中转默认跟随此开关, 菜单13选9可单独改)"
         echo " 12. hello=browser 链接标识 (当前 $(onoff "$HELLO"), 默认开; 仅313.05/313.33/313.34/313.43/313.71/313.90/314.03生成的链接写, 告诉客户端服务端较新, 旧档链接不写; 只改链接不重启服务端)"
+        echo " 13. 详细日志 -v (当前 $(onoff "$VERBOSE"), 默认关; 开时服务端重启并在日志打握手到达/拒绝/session up/监听 socket, 排查连不上时开, 查完关掉免刷屏)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
@@ -1723,6 +1730,9 @@ do_settings_menu() {
                save_conf || { echo "hello 设置保存失败, 没改"; continue; }
                echo "hello=browser 链接标识已$(onoff "$HELLO"): 仅313.05/313.33/313.34/313.43/313.71/313.90/314.03生成的链接写 (当前档 $PROFILE$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && [ "$PROFILE" != "314.03" ] && echo ", 当前旧档链接不写, 切到313后按此开关写")); 只改链接不用重启服务端, 重新复制下面链接导入"
                show_link;;
+            13) [ "$VERBOSE" = "1" ] && VERBOSE=0 || VERBOSE=1
+               echo "详细日志 -v 已$(onoff "$VERBOSE"): $([ "$VERBOSE" = "1" ] && echo "服务端重启后日志打握手/session/监听详情, 菜单 [9] 看服务端日志; 查完回来关掉" || echo "恢复普通日志")"
+               apply_settings;;
             0) return;;
             *) echo "无效选择";;
         esac
@@ -2963,11 +2973,12 @@ do_log() {
     fi
     case "$choice" in 0) return;; 1|2|3) ;; *) echo "无效选择"; return;; esac
     if [ "$choice" = "1" ] || [ "$choice" = "3" ]; then
-        echo "----- 服务端日志 -----"
+        local _logn=50; [ "$VERBOSE" = "1" ] && _logn=200
+        echo "----- 服务端日志 (详细日志 -v: $(onoff "$VERBOSE"), 最近 $_logn 行$([ "$VERBOSE" != "1" ] && echo "; 握手详情没打时菜单 [4] 选 13 开 -v 后重试连接再看")) -----"
         if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
-            journalctl -u tsubasa --no-pager -n 50
+            journalctl -u tsubasa --no-pager -n "$_logn"
         elif [ -f "$LOG" ]; then
-            tail -n 50 "$LOG"
+            tail -n "$_logn" "$LOG"
         else
             echo "无服务端日志"
         fi
