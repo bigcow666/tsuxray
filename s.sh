@@ -73,7 +73,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=314.03
-SCRIPT_VERSION=9.7.47
+SCRIPT_VERSION=9.7.49
 LATEST_PROFILE=314.03
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
@@ -2957,12 +2957,12 @@ do_restart() {
 LOG_KEY_PATTERN='tsub0 up, addr|dual server:|server \[udp\]:|server: listening on|addresses have a socket of their own|clients of this server are kept apart|what strangers send to|netcfg: gateway on|session [0-9]+ up for|session [0-9]+ (reaped|replaced|takes the place)|session id collision|handshake[(]s[)] did not complete|refused [0-9]+ handshake[(]s[)]|flight[(]s[)] were not handshakes|warning:|WARNING|stream connection[(]s[)] failed|who is no client is carried|answers a QUIC handshake|strangers cannot be carried|memory (is|was) short|nothing (longer than|of about) [0-9]+ bytes arrives|dropped [0-9]+ (inner packet|packet)|datagrams between nodes were not taken|under TCP headers were not clients|inner address[(]es[)] declared|at rest given up|has ended the session|does not go on:|would not start|calibrat'
 
 show_server_log_filtered() {
-    # 只显示最近30行关键行 (最新在最下面, 一屏内看得到; 旧版显示100行,
-    # 最新行沉在第101行, 首屏全是旧行)。页脚同时报最新关键行时间与
-    # 原始日志最新行时间: 关键事件稀疏时 (只有 paths/fec 活动) 也能
-    # 一眼分清是日志停了还是只是没新关键事件。扫描仍是最近2000行原始
-    # (paths/fec 刷屏约8行/分钟, 覆盖约4小时), 过滤只改显示不改原日志。
-    echo "----- 服务端日志过滤版 (最近30行关键行, 最新在最下面; 详细日志 -v: $(onoff "$VERBOSE"); paths/fec 刷屏已过滤, 原日志不动, 完整日志选 2) -----"
+    # 详细日志开时不过滤 (li 选定): 显示完整原始日志最近30行, 最新在最
+    # 下面, paths/fec 原样保留, 页脚报原始日志最新行时间。详细日志关时
+    # 保持过滤版: 只显示最近30行关键行 (最新在最下面, 一屏内看得到;
+    # 旧版显示100行, 最新行沉在第101行, 首屏全是旧行), 页脚同时报最新
+    # 关键行时间与原始日志最新行时间。扫描仍是最近2000行原始 (paths/fec
+    # 刷屏约8行/分钟, 覆盖约4小时), 显示层处理不改原日志。
     local _raw="" _key="" _out="" _raw_latest="" _key_latest=""
     if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
         _raw=$(journalctl -u tsubasa --no-pager -n 2000 2>/dev/null)
@@ -2972,6 +2972,17 @@ show_server_log_filtered() {
         echo "无服务端日志"; return
     fi
     _raw_latest=$(printf '%s\n' "$_raw" | tail -n 1 | sed -n 's/^\([0-9]\{4\}\/[0-9]\{2\}\/[0-9]\{2\} [0-9:]\{8\}\).*/\1/p')
+    if [ "$VERBOSE" = "1" ]; then
+        echo "----- 服务端日志完整版 (详细日志 -v: 开; 最近30行原始日志, 不过滤, 最新在最下面, 含 paths/fec; 原日志不动, 更多行完整日志选 2) -----"
+        if [ -n "$_raw" ]; then
+            printf '%s\n' "$_raw" | tail -n 30
+        else
+            echo "暂无日志行: 详细日志已开但原始日志为空, 重试连接后再选 1 看。"
+        fi
+        echo "----- 原始日志最新行: ${_raw_latest:-无} -----"
+        return
+    fi
+    echo "----- 服务端日志过滤版 (最近30行关键行, 最新在最下面; 详细日志 -v: $(onoff "$VERBOSE"); paths/fec 刷屏已过滤, 原日志不动, 完整日志选 2) -----"
     _key=$(printf '%s\n' "$_raw" | grep -E "$LOG_KEY_PATTERN" || true)
     _out=$(printf '%s\n' "$_key" | tail -n 30)
     [ -n "$_key" ] && _key_latest=$(printf '%s\n' "$_key" | tail -n 1 | sed -n 's/^\([0-9]\{4\}\/[0-9]\{2\}\/[0-9]\{2\} [0-9:]\{8\}\).*/\1/p')
@@ -3001,7 +3012,7 @@ toggle_verbose_log() {
     server_configured || { echo "未安装服务端，先选 [1]"; return; }
     load_conf
     [ "$VERBOSE" = "1" ] && VERBOSE=0 || VERBOSE=1
-    echo "详细日志 -v 已$(onoff "$VERBOSE"): $([ "$VERBOSE" = "1" ] && echo "服务端重启后日志打握手/session/监听详情, 回菜单 [9] 选 1 看过滤版; 查完选 4 关掉" || echo "恢复普通日志")"
+    echo "详细日志 -v 已$(onoff "$VERBOSE"): $([ "$VERBOSE" = "1" ] && echo "服务端重启后日志打握手/session/监听详情, 回菜单 [9] 选 1 看完整版最近30行 (不过滤); 查完选 4 关掉" || echo "恢复普通日志, [9] 选 1 回过滤版关键行")"
     apply_settings
 }
 
@@ -3012,7 +3023,11 @@ do_log() {
         { relay_has_middle || [ -x "$BIN_MIDDLE" ]; } && has_mid=1
         echo
         echo "----- 日志 -----"
-        echo " 1. 服务端日志 (过滤版, 最近30行关键行最新在最下面, 只看握手/session/监听/警告, paths/fec 刷屏不显示; 原日志不动)"
+        if [ "$VERBOSE" = "1" ]; then
+            echo " 1. 服务端日志 (完整版, 详细日志开时不过滤, 最近30行原始日志最新在最下面, 含 paths/fec; 原日志不动)"
+        else
+            echo " 1. 服务端日志 (过滤版, 最近30行关键行最新在最下面, 只看握手/session/监听/警告, paths/fec 刷屏不显示; 原日志不动)"
+        fi
         echo " 2. 服务端完整日志 (原样最近 $([ "$VERBOSE" = "1" ] && echo 200 || echo 50) 行, 含 paths/fec)"
         echo " 3. 中转日志"
         echo " 4. 详细日志 -v 开关 (当前 $(onoff "$VERBOSE"), 默认关; 切换自动重启服务端, 开时打握手到达/拒绝/session up/监听 socket, 排查连不上时开, 查完关掉免刷屏)"
@@ -3157,7 +3172,7 @@ menu() {
         echo " 6. 换密码"
         echo " 7. 换端口"
         echo " 8. 重启 (服务端/中转可选)"
-        echo " 9. 日志 (服务端过滤/完整/中转/详细日志开关)"
+        echo " 9. 日志 (服务端日志/完整/中转/详细日志开关)"
         echo " 10. 卸载"
         if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
         echo " 12. 切换内核 $LATEST_PROFILE/313.71/313.43/313.34/313.33/313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
