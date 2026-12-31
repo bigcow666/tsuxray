@@ -73,7 +73,7 @@ FORCE_SAVE_CONF=0
 FORCE_SAVE_RELAY=0
 CARRY_OMITTED=0
 PROFILE=314.03
-SCRIPT_VERSION=9.7.45
+SCRIPT_VERSION=9.7.46
 LATEST_PROFILE=314.03
 SCRIPT_URL=https://raw.githubusercontent.com/bigcow666/tsuxray/main/s.sh
 # 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒, 加时间戳也常拉旧版)
@@ -1536,7 +1536,7 @@ do_status() {
     echo "中转: $(relay_disp)"
     echo "客户端互通: $(onoff "$CLIENT2CLIENT")  tail-repair: $(onoff "$TAILREPAIR")  fec: $(onoff "$FEC")  obfs: $(obfs_eff)  cc: $(onoff "$CC")  idle: ${IDLE:-官方2m}"
     echo "firewall: $(onoff "$FIREWALL")$([ "$FIREWALL" = "0" ] && case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90|314.03) ;; *) echo " (旧档不传 -firewall=false, 切回313生效)";; esac)  hello=browser链接: $(onoff "$HELLO")$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && [ "$PROFILE" != "314.03" ] && echo " (旧档链接不写, 切到313后按开关写)")  (菜单 [4] 选 11/12 改)"
-    echo "详细日志 -v: $(onoff "$VERBOSE") (菜单 [4] 选 13 改; 开时日志打握手/session/监听详情, 查完建议关)"
+    echo "详细日志 -v: $(onoff "$VERBOSE") (菜单 [9] 选 4 改; 开时日志打握手/session/监听详情, 查完建议关)"
     case "$PROFILE" in 313.05|313.33|313.34|313.43|313.71|313.90|314.03) is_systemd && echo "热升级: 已是313时菜单 [2] 更新优先 reload 不断连换新二进制, 判活失败自动回退重启";; esac
     echo "中转 FEC: $(onoff "$(relay_fec_eff)")$([ -z "${RELAY_FEC:-}" ] && echo "(跟随服务端)")  中转 CC: $(onoff "$(relay_cc_eff)")$([ -z "${RELAY_CC:-}" ] && echo "(跟随服务端)")  中转 firewall: $(onoff "$(relay_firewall_eff)")$([ -z "${RELAY_FIREWALL:-}" ] && echo "(跟随服务端)") (菜单 [13] 可单独改)"
     [ "$CLIENT2CLIENT" = "1" ] && echo "风险提示: 客户端互通已开启, 连入同一服务器的设备可互相访问, 请勿分享节点, 以免被他人利用; 不用时请关闭"
@@ -1678,7 +1678,6 @@ do_settings_menu() {
         echo " 10. 客户端互通 (当前 $(onoff "$CLIENT2CLIENT"), 同一服务器的客户端互通; 313.33 起客户端还须 let-in=true 才允许连入, App 高级TOML填)"
         echo " 11. firewall 官方防火墙 (当前 $(onoff "$FIREWALL"), 官方默认开; 关只在313.05/313.33/313.34/313.43/313.71/313.90/314.03传 -firewall=false, 旧档不传防旧二进制不认参数; 中转默认跟随此开关, 菜单13选9可单独改)"
         echo " 12. hello=browser 链接标识 (当前 $(onoff "$HELLO"), 默认开; 仅313.05/313.33/313.34/313.43/313.71/313.90/314.03生成的链接写, 告诉客户端服务端较新, 旧档链接不写; 只改链接不重启服务端)"
-        echo " 13. 详细日志 -v (当前 $(onoff "$VERBOSE"), 默认关; 开时服务端重启并在日志打握手到达/拒绝/session up/监听 socket, 排查连不上时开, 查完关掉免刷屏)"
         echo " 0. 返回"
         ask "选择" "0"
         case "$REPLY" in
@@ -1730,9 +1729,6 @@ do_settings_menu() {
                save_conf || { echo "hello 设置保存失败, 没改"; continue; }
                echo "hello=browser 链接标识已$(onoff "$HELLO"): 仅313.05/313.33/313.34/313.43/313.71/313.90/314.03生成的链接写 (当前档 $PROFILE$([ "$PROFILE" != "313.05" ] && [ "$PROFILE" != "313.33" ] && [ "$PROFILE" != "313.34" ] && [ "$PROFILE" != "313.43" ] && [ "$PROFILE" != "313.71" ] && [ "$PROFILE" != "313.90" ] && [ "$PROFILE" != "314.03" ] && echo ", 当前旧档链接不写, 切到313后按此开关写")); 只改链接不用重启服务端, 重新复制下面链接导入"
                show_link;;
-            13) [ "$VERBOSE" = "1" ] && VERBOSE=0 || VERBOSE=1
-               echo "详细日志 -v 已$(onoff "$VERBOSE"): $([ "$VERBOSE" = "1" ] && echo "服务端重启后日志打握手/session/监听详情, 菜单 [9] 看服务端日志; 查完回来关掉" || echo "恢复普通日志")"
-               apply_settings;;
             0) return;;
             *) echo "无效选择";;
         esac
@@ -2954,45 +2950,85 @@ do_restart() {
     fi
 }
 
-do_log() {
-    load_conf
-    local has_mid=0
-    { relay_has_middle || [ -x "$BIN_MIDDLE" ]; } && has_mid=1
-    local choice=3
-    if [ "$has_mid" = "1" ] && server_configured; then
-        echo "看哪个日志?"
-        echo " 1. 服务端日志"
-        echo " 2. 中转日志"
-        echo " 3. 都看"
-        echo " 0. 返回"
-        ask "选择" "3"; choice="$REPLY"
-    elif [ "$has_mid" = "1" ]; then
-        choice=2
+# 日志过滤只作用于显示层: 读 journal/日志文件后 grep 关键行, 绝不删除/截断/改写
+# 原日志; 完整日志入口保留原样查看。关键词对照官方 -v 真实文案 (relay/look.go
+# 握手未完成/非本版 flight, relay/peers.go 拒绝握手, relay/relay.go session up/
+# listening/地址 socket, warning, stream failed), paths/fec/stream trace 刷屏不入选。
+LOG_KEY_PATTERN='tsub0 up, addr|dual server:|server \[udp\]:|server: listening on|addresses have a socket of their own|clients of this server are kept apart|what strangers send to|netcfg: gateway on|session [0-9]+ up for|session [0-9]+ (reaped|replaced|takes the place)|session id collision|handshake[(]s[)] did not complete|refused [0-9]+ handshake[(]s[)]|flight[(]s[)] were not handshakes|warning:|WARNING|stream connection[(]s[)] failed|who is no client is carried|answers a QUIC handshake|strangers cannot be carried|memory (is|was) short|nothing (longer than|of about) [0-9]+ bytes arrives|dropped [0-9]+ (inner packet|packet)|datagrams between nodes were not taken|under TCP headers were not clients|inner address[(]es[)] declared|at rest given up|has ended the session|does not go on:|would not start|calibrat'
+
+show_server_log_filtered() {
+    echo "----- 服务端日志过滤版 (详细日志 -v: $(onoff "$VERBOSE"); 只显示关键行, paths/fec 刷屏已过滤, 原日志不动, 完整日志选 2) -----"
+    local _out=""
+    if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
+        _out=$(journalctl -u tsubasa --no-pager -n 2000 2>/dev/null | grep -E "$LOG_KEY_PATTERN" | tail -n 100)
+    elif [ -f "$LOG" ]; then
+        _out=$(tail -n 2000 "$LOG" | grep -E "$LOG_KEY_PATTERN" | tail -n 100)
     else
-        choice=1
+        echo "无服务端日志"; return
     fi
-    case "$choice" in 0) return;; 1|2|3) ;; *) echo "无效选择"; return;; esac
-    if [ "$choice" = "1" ] || [ "$choice" = "3" ]; then
-        local _logn=50; [ "$VERBOSE" = "1" ] && _logn=200
-        echo "----- 服务端日志 (详细日志 -v: $(onoff "$VERBOSE"), 最近 $_logn 行$([ "$VERBOSE" != "1" ] && echo "; 握手详情没打时菜单 [4] 选 13 开 -v 后重试连接再看")) -----"
-        if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
-            journalctl -u tsubasa --no-pager -n "$_logn"
-        elif [ -f "$LOG" ]; then
-            tail -n "$_logn" "$LOG"
-        else
-            echo "无服务端日志"
-        fi
+    if [ -n "$_out" ]; then
+        printf '%s
+' "$_out"
+    elif [ "$VERBOSE" != "1" ]; then
+        echo "暂无关键行: 详细日志 -v 没开, 握手/session 详情不会打进日志。选 4 开详细日志 (服务端自动重启), 再重试连接, 回来选 1 看; 原完整日志选 2。"
+    else
+        echo "暂无关键行: 详细日志已开但最近日志里没有握手/session/监听等关键行, 可能握手包没到服务端, 或还没重试连接。重试连接后再选 1 看; 原完整日志选 2。"
     fi
-    if [ "$choice" = "2" ] || [ "$choice" = "3" ]; then
-        echo "----- 中转日志 -----"
-        if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa-middle.service" ]; then
-            journalctl -u tsubasa-middle --no-pager -n 50
-        elif [ -f "$LOG" ]; then
-            tail -n 50 "$LOG"
-        else
-            echo "无中转日志 (中转单元缺失时菜单 [13] 选 4 重写应用)"
-        fi
+}
+
+show_server_log_full() {
+    local _logn=50; [ "$VERBOSE" = "1" ] && _logn=200
+    echo "----- 服务端完整日志 (详细日志 -v: $(onoff "$VERBOSE"), 原样最近 $_logn 行, 含 paths/fec$([ "$VERBOSE" != "1" ] && echo "; 握手详情没打时选 4 开 -v 后重试连接再看")) -----"
+    if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa.service" ]; then
+        journalctl -u tsubasa --no-pager -n "$_logn"
+    elif [ -f "$LOG" ]; then
+        tail -n "$_logn" "$LOG"
+    else
+        echo "无服务端日志"
     fi
+}
+
+toggle_verbose_log() {
+    server_configured || { echo "未安装服务端，先选 [1]"; return; }
+    load_conf
+    [ "$VERBOSE" = "1" ] && VERBOSE=0 || VERBOSE=1
+    echo "详细日志 -v 已$(onoff "$VERBOSE"): $([ "$VERBOSE" = "1" ] && echo "服务端重启后日志打握手/session/监听详情, 回菜单 [9] 选 1 看过滤版; 查完选 4 关掉" || echo "恢复普通日志")"
+    apply_settings
+}
+
+do_log() {
+    while true; do
+        load_conf
+        local has_mid=0
+        { relay_has_middle || [ -x "$BIN_MIDDLE" ]; } && has_mid=1
+        echo
+        echo "----- 日志 -----"
+        echo " 1. 服务端日志 (过滤版, 只看握手/session/监听/警告等关键行, paths/fec 刷屏不显示; 原日志不动)"
+        echo " 2. 服务端完整日志 (原样最近 $([ "$VERBOSE" = "1" ] && echo 200 || echo 50) 行, 含 paths/fec)"
+        echo " 3. 中转日志"
+        echo " 4. 详细日志 -v 开关 (当前 $(onoff "$VERBOSE"), 默认关; 切换自动重启服务端, 开时打握手到达/拒绝/session up/监听 socket, 排查连不上时开, 查完关掉免刷屏)"
+        echo " 0. 返回"
+        ask "选择" "1"
+        case "$REPLY" in
+            1) show_server_log_filtered;;
+            2) show_server_log_full;;
+            3) if [ "$has_mid" = "1" ]; then
+                   echo "----- 中转日志 -----"
+                   if is_systemd && [ -f "$SYSTEMD_DIR/tsubasa-middle.service" ]; then
+                       journalctl -u tsubasa-middle --no-pager -n 50
+                   elif [ -f "$LOG" ]; then
+                       tail -n 50 "$LOG"
+                   else
+                       echo "无中转日志 (中转单元缺失时菜单 [13] 选 4 重写应用)"
+                   fi
+               else
+                   echo "没装中转, 无中转日志"
+               fi;;
+            4) toggle_verbose_log;;
+            0) return;;
+            *) echo "无效选择";;
+        esac
+    done
 }
 
 do_uninstall() {
@@ -3112,7 +3148,7 @@ menu() {
         echo " 6. 换密码"
         echo " 7. 换端口"
         echo " 8. 重启 (服务端/中转可选)"
-        echo " 9. 日志 (服务端/中转可选)"
+        echo " 9. 日志 (服务端过滤/完整/中转/详细日志开关)"
         echo " 10. 卸载"
         if [ "$PORTS" = "1" ]; then echo " 11. 一键切换多端口/单端口 (当前单端口, 选后选数量切多端口, 默认上次 $LAST_PORTS 个)"; else echo " 11. 一键切换多端口/单端口 (当前多端口 $PORTS 个, 选后切单端口)"; fi
         echo " 12. 切换内核 $LATEST_PROFILE/313.71/313.43/313.34/313.33/313.05/312.25/301.01 (当前 $PROFILE, 服务端各档分开存, 中转/链入口不丢)"
