@@ -261,7 +261,7 @@ public class TunService extends VpnService {
     //   心侧事后才看得到, 触发了也救不回当前会话。
     // - 同用户另一 VPN App establish 时会被系统顶掉不共
     //   存, 扫到它绑一次也无害, 下次重建重新判定。
-    // 3903 身份地址 (去掉钉网只 protect) (基线 3891, 不叠 3895-3897): 内层地址
+    // 3902 身份地址 (去掉钉网只 protect) (基线 3894, 不叠 3895-3897): 内层地址
     // 按身份 (包名 x userId) 定, 不按启动顺序。userId =
     // uid / 100000 (分身/工作资料是第二个用户, 包名相同
     // appId 相同)。正式主 .2/分身 .3/共存主 .4/共存分身
@@ -281,7 +281,7 @@ public class TunService extends VpnService {
         }
     }
 
-    // 3903 去掉钉网只 protect (li 判): 双开/单开/集成/hev
+    // 3902 去掉钉网只 protect (li 判): 双开/单开/集成/hev
     // 全不 bindProcess/setUnderlying/bindSocket 钉物理网,
     // 核心 socket 只 protect() 绕本 VPN 跟随系统默认网,
     // 对齐 v2rayNG 双开不钉。旧后启钉网切空间回来仍连接
