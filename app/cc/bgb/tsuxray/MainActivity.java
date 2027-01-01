@@ -6049,6 +6049,16 @@ public class MainActivity extends Activity {
                     + ", App档位=" + IPV6_MODES[ipv6Mode]
                     + ", 服务端地址族=" + family6
                     + ", 纯IPv6标记=" + (nodePureV6(n) ? "开" : "关")
+                    // 3908 AAAA 按节点: 纯 v6 节点保留, 非纯
+                    // 节点 block 档本地 NODATA 不走 v6 腿 churn;
+                    // 预取关 (3894)。手动允许/粘贴 tunnel 是
+                    // 用户显式档位, AAAA 按 route 保留明说。
+                    + ", AAAA=" + (nodePureV6(n)
+                            ? "保留(纯IPv6节点)"
+                            : "block".equals(eff6[0])
+                                    ? "本地NODATA(非纯IPv6节点)"
+                                    : "按route保留(显式档位)")
+                    + ", 预取=关"
                     + ")"
                     + ("direct".equals(eff6[0])
                             ? " direct 仅高级参数可写, IPv6 走物理直连"

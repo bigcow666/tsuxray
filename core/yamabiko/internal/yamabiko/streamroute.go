@@ -288,40 +288,6 @@ func (r *streamRouter) asks(k flowKey, pkt []byte) bool {
 	return true
 }
 
-// askRaw asks one question by the same datagram ask and
-// returns the answer, for the android router's proxy-name
-// sibling prefetch (3887A): pkt is a synthetic question packet
-// naming the resolver, so lane/opener selection is the same
-// one an application's question would get, and dnsAskAddr
-// overrides the resolver as in asks.
-func (r *streamRouter) askRaw(pkt, question []byte) ([]byte, error) {
-	k, _, kok := flowIn(pkt)
-	if !kok {
-		return nil, relay.ErrNoStreams
-	}
-	d, ok := r.askOpener(k, pkt)
-	if !ok {
-		return nil, relay.ErrNoStreams
-	}
-	askAddr := netip.AddrPortFrom(dnsTunnelResolver, 53)
-	if k, _, kok := flowIn(pkt); kok {
-		askAddr = k.Dst
-	}
-	if r.dnsAskAddr.IsValid() {
-		askAddr = r.dnsAskAddr
-	}
-	f, err := d.OpenUDP(askAddr.String())
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	_ = f.SetReadDeadline(time.Now().Add(askedFor))
-	if err := f.SendDatagram(question); err != nil {
-		return nil, err
-	}
-	return f.ReadDatagram()
-}
-
 // unreached says whether the exit that k goes by has had no session yet.
 func (r *streamRouter) unreached(k flowKey) bool {
 	b := r.opener.Load()
