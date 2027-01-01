@@ -112,6 +112,7 @@ public class CoreService extends Service {
         int appMode = 0;
         String tunAddr = "10.9.0.2";
         boolean ipv6Tunnel = false;
+        String ipv6Effective = "block";
         volatile Process process;
         volatile Process xrayProcess;
         volatile boolean listening;
@@ -1141,6 +1142,9 @@ public class CoreService extends Service {
         String ta = intent.getStringExtra("tunAddr");
         s.tunAddr = ta == null || ta.isEmpty() ? "10.9.0.2" : ta;
         s.ipv6Tunnel = intent.getBooleanExtra("ipv6Tunnel", false);
+        String ie = intent.getStringExtra("ipv6Effective");
+        s.ipv6Effective = ie == null || ie.isEmpty()
+                ? (s.ipv6Tunnel ? "tunnel" : "block") : ie;
         return s;
     }
 
@@ -1159,6 +1163,7 @@ public class CoreService extends Service {
                 .putInt("runtimeAppMode", s.appMode)
                 .putString("runtimeTunAddr", s.tunAddr)
                 .putBoolean("runtimeIpv6Tunnel", s.ipv6Tunnel)
+                .putString("runtimeIpv6Effective", s.ipv6Effective)
                 .putBoolean("runtimeNoYamabiko", s.noYamabiko)
                 .putBoolean("runtimeIntegrated", s.integrated)
                 .putInt("activePortSet", s.set)
@@ -1192,6 +1197,8 @@ public class CoreService extends Service {
         String rta = prefs.getString("runtimeTunAddr", "10.9.0.2");
         s.tunAddr = rta == null || rta.isEmpty() ? "10.9.0.2" : rta;
         s.ipv6Tunnel = prefs.getBoolean("runtimeIpv6Tunnel", false);
+        s.ipv6Effective = prefs.getString("runtimeIpv6Effective",
+                s.ipv6Tunnel ? "tunnel" : "block");
         return s;
     }
 
@@ -2532,6 +2539,7 @@ public class CoreService extends Service {
         ti.putExtra("appMode", s.appMode);
         ti.putExtra("tunAddr", s.tunAddr);
         ti.putExtra("ipv6Tunnel", s.ipv6Tunnel);
+        ti.putExtra("ipv6Effective", s.ipv6Effective);
         LogBus.add("CoreService 拉 TUN: appMode=" + s.appMode
                 + ", 名单 " + (s.bypass == null || s.bypass.isEmpty()
                         ? 0 : s.bypass.split(",").length) + " 个");
@@ -2664,9 +2672,17 @@ public class CoreService extends Service {
         }
     }
 
-    // 杀 TUN 子进程清 hev native 状态, 等进程真没了再返回。
-    // 当前 VPN 网络集合 (杀 TUN 前快照, 等拆除只等这几个消失,
-    // 分身/别的 VPN 在场不误等满)。
+    // 旧 TUN 拆除顺序 (3904/3905, 对齐 v2rayNG 切节点):
+    // 先发停止意图让 :tun 优雅停核心->关旧 fd->stopSelf,
+    // 等进程退出; 超时才杀进程兜底; 再等本 uid 旧 VPN
+    // 网络被 netd 拆除, 才返回建新 TUN (establish)。
+    // 旧快照含分身 VPN: 分身那层永远不消失, 每次等满
+    // 1 秒就带病建新 TUN, 切节点必连接中。只等本 uid。
+    static boolean isOwnVpnOwner(int ownerUid, int myUid, int sdk) {
+        if (sdk < 29 || ownerUid <= 0) return true;
+        return ownerUid == myUid;
+    }
+
     private java.util.Set<Network> vpnNetworks() {
         java.util.Set<Network> out = new java.util.HashSet<>();
         try {
@@ -2675,12 +2691,26 @@ public class CoreService extends Service {
             if (cm == null) return out;
             for (Network n : cm.getAllNetworks()) {
                 NetworkCapabilities caps = cm.getNetworkCapabilities(n);
-                if (caps != null && caps.hasTransport(
+                if (caps == null || !caps.hasTransport(
                         NetworkCapabilities.TRANSPORT_VPN))
+                    continue;
+                int owner = Build.VERSION.SDK_INT >= 29
+                        ? caps.getOwnerUid() : -1;
+                if (isOwnVpnOwner(owner, android.os.Process.myUid(),
+                        Build.VERSION.SDK_INT))
                     out.add(n);
             }
         } catch (Exception ignored) {}
         return out;
+    }
+
+    private boolean waitTunProcessExit(int pid, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (processNameOf(pid) != null
+                && System.currentTimeMillis() < deadline) {
+            try { Thread.sleep(50); } catch (Exception ignored) {}
+        }
+        return processNameOf(pid) == null;
     }
 
     private void killTunProcess() {
@@ -2689,30 +2719,36 @@ public class CoreService extends Service {
         int pid = tunPid > 0 ? tunPid : readTunPidFile();
         long t0 = System.currentTimeMillis();
         if (pid > 0 && pidAlive(pid) && pidIsTun(pid)) {
-            LogBus.add("杀 TUN 子进程清 native 状态 (pid=" + pid + ")");
-            android.os.Process.killProcess(pid);
-            // 等退出只查进程列表: 心跳时间戳刚杀完仍新鲜, 不能用。
-            long deadline = System.currentTimeMillis() + 2000;
-            while (processNameOf(pid) != null
-                    && System.currentTimeMillis() < deadline) {
-                try { Thread.sleep(50); } catch (Exception ignored) {}
+            // 优雅停在先: stopTun 先停核心再关 fd, 顺序对了
+            // netd 才干净拆除。等退出只查进程列表, 心跳刚停
+            // 仍新鲜不能用。3 秒未退才杀进程兜底清 native。
+            LogBus.add("停旧 TUN: 发停止意图等核心停+fd 关闭 (pid="
+                    + pid + ")");
+            sendTunStop();
+            if (!waitTunProcessExit(pid, 3000)) {
+                LogBus.add("警告: TUN 子进程 " + pid
+                        + " 优雅停 3 秒未退出, 杀进程兜底");
+                android.os.Process.killProcess(pid);
+                if (!waitTunProcessExit(pid, 2000)) {
+                    LogBus.add("警告: TUN 子进程 " + pid
+                            + " 杀后 2 秒仍在, 继续等 VPN 拆除");
+                }
             }
-            if (processNameOf(pid) != null) {
-                LogBus.add("警告: TUN 子进程 " + pid + " 2 秒未退出, 发停止意图");
-                sendTunStop();
-            } else {
-                LogBus.add("TUN 子进程已杀确认 (pid=" + pid + ", 耗时 "
+            if (processNameOf(pid) == null) {
+                LogBus.add("旧 TUN 子进程已退出确认 (pid=" + pid
+                        + ", 耗时 "
                         + (System.currentTimeMillis() - t0) + "ms)");
             }
         } else {
             sendTunStop();
         }
-        // 等旧 VPN 网络拆除再返回建新 TUN: 杀进程只等进程消失
-        // 约 100ms, netd 侧 uid 路由规则未拆完就建新 VPN 会
-        // EPERM 拒写 (连续两轮重建实测)。轮询最多 1 秒。
+        // 等本 uid 旧 VPN 网络拆除再返回建新 TUN: fd 关闭后
+        // netd 侧 uid 路由规则未拆完就 establish 会 EPERM
+        // 拒写/旧路由截流。轮询最多 5 秒, 分身 VPN 不在
+        // 快照里不误等。超时仍在才警告继续 (不无限挂死)。
         if (!vpnBefore.isEmpty()) {
             long w0 = System.currentTimeMillis();
-            long deadline = w0 + 1000;
+            long deadline = w0 + 5000;
             while (System.currentTimeMillis() < deadline) {
                 java.util.Set<Network> now = vpnNetworks();
                 now.retainAll(vpnBefore);
@@ -2724,7 +2760,7 @@ public class CoreService extends Service {
             LogBus.add(left.isEmpty()
                     ? "旧 VPN 网络已拆除 (等了 "
                             + (System.currentTimeMillis() - w0) + "ms)"
-                    : "警告: 旧 VPN 网络 1 秒未拆除, 继续建新 TUN");
+                    : "警告: 旧 VPN 网络 5 秒未拆除, 继续建新 TUN");
         }
         tunPid = 0;
         setTunState("stopped");

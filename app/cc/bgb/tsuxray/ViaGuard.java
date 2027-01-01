@@ -13,11 +13,11 @@ import java.util.Locale;
 final class ViaGuard {
     private ViaGuard() {}
 
-    // 直连集成隧道 TUN MTU 用官方 1380 (establish/核心
-    // tun-mtu/gVisor 同值; 官方 tsubasa-tun -tun-mtu 默认
-    // 1380)。via 保持 viaTunMtu (默认 1343, 跟自定义 mtu)。
-    // paths 不强制, 保持节点设置/正式版默认。
-    static final int TUN_MTU = 9000; // 3878: restore 3872-proven clone/main value (official 1380 labelled deviation)
+    // 直连集成隧道 TUN MTU 9000 (3878 恢复 3872 真机验证值;
+    // 官方 tsubasa-tun 默认 1380, 这是已标注偏离, 3886
+    // 不回退不改参数; OEM 拒 9000 时单次回退 1380 并同步
+    // 核心 tun-mtu)。via 保持 viaTunMtu (默认 1343)。
+    static final int TUN_MTU = 9000;
     static final int FALLBACK_TUN_MTU = 1380;
 
     // 顶层键强制改写/插入 (文件头插入在顶层区)。

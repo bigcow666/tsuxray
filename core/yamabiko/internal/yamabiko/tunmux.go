@@ -378,7 +378,7 @@ func (m *tunMux) write(pkt []byte) error {
 
 // refuse has pkt answered as by a machine that has nothing there.
 func (m *tunMux) refuse(pkt []byte) {
-	if no := refusal(pkt); no != nil {
+	if no := Refusal(pkt); no != nil {
 		_ = m.write(no)
 	}
 }

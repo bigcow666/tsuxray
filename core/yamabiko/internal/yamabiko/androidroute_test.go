@@ -4,6 +4,9 @@ package yamabiko
 
 import (
 	"encoding/binary"
+	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1439,5 +1442,276 @@ func TestQuicOfficialVNOnly(t *testing.T) {
 	r.logRefusal("VN", netip.MustParseAddr("198.51.100.9"))
 	if r.refuseHeldVN != 1 {
 		t.Errorf("held VN=%d, want 1 (first of burst logs at once)", r.refuseHeldVN)
+	}
+}
+
+// ---- 3886 DNS local layer / AAAA convergence / pure-v6 ----
+
+func dnsAnswer6(id uint16, name string, ttl uint32, addrs ...string) []byte {
+	msg := androidDNSQuestion(id, name, 28)
+	binary.BigEndian.PutUint16(msg[2:], 0x8180)
+	binary.BigEndian.PutUint16(msg[6:], uint16(len(addrs)))
+	for _, a := range addrs {
+		msg = append(msg, 0xC0, 0x0C)
+		msg = binary.BigEndian.AppendUint16(msg, 28)
+		msg = binary.BigEndian.AppendUint16(msg, 1)
+		msg = binary.BigEndian.AppendUint32(msg, ttl)
+		msg = binary.BigEndian.AppendUint16(msg, 16)
+		ip := netip.MustParseAddr(a).As16()
+		msg = append(msg, ip[:]...)
+	}
+	return msg
+}
+
+type fakeDatagramFlow struct {
+	mu      sync.Mutex
+	sent    [][]byte
+	answers [][]byte
+}
+
+func (f *fakeDatagramFlow) SendDatagram(p []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, append([]byte(nil), p...))
+	return nil
+}
+func (f *fakeDatagramFlow) ReadDatagram() ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.answers) == 0 {
+		return nil, errFakeNoAnswer
+	}
+	a := f.answers[0]
+	f.answers = f.answers[1:]
+	return a, nil
+}
+func (f *fakeDatagramFlow) SetReadDeadline(time.Time) error { return nil }
+func (f *fakeDatagramFlow) Close() error                    { return nil }
+
+var errFakeNoAnswer = &fakeErr{"no answer"}
+
+type fakeErr struct{ s string }
+
+func (e *fakeErr) Error() string { return e.s }
+
+type fakeOpener struct {
+	mu      sync.Mutex
+	flows   []*fakeDatagramFlow
+	answers [][]byte // one per OpenUDP, in order
+	opened  []string
+}
+
+func (o *fakeOpener) StreamsAvailable() bool { return true }
+func (o *fakeOpener) OpenStream(string) (net.Conn, error) {
+	return nil, errFakeNoAnswer
+}
+func (o *fakeOpener) DatagramsAvailable() bool { return true }
+func (o *fakeOpener) OpenUDP(addr string) (relay.DatagramFlow, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.opened = append(o.opened, addr)
+	f := &fakeDatagramFlow{}
+	if len(o.answers) > 0 {
+		f.answers = [][]byte{o.answers[0]}
+		o.answers = o.answers[1:]
+	}
+	o.flows = append(o.flows, f)
+	return f, nil
+}
+
+// Tunnel DNS must ride the stream datagram ask even when
+// streams.udp is off (the app default): packet-form DNS depends
+// on the server NAT/peer binding for its return path, and when
+// that binding does not match the inner source the answer never
+// comes back while stream TCP (TG) works — the web-dead split.
+func TestAndroidDNSAskWithoutStreamsUDP(t *testing.T) {
+	r, _, back := testRouter(androidSplit, true)
+	opener := &fakeOpener{answers: [][]byte{dnsAnswer(7, "www.example.org", 60, "198.51.100.7")}}
+	streams := newStreamRouter(&recordingInjector{}, true, false) // streams.udp off
+	streams.setOpener(opener)
+	streams.toApps = func(pkt []byte) error {
+		if r.RouteInbound(pkt) {
+			*back = append(*back, append([]byte(nil), pkt...))
+		}
+		return nil
+	}
+	r.streams = streams
+	q := udpPacket(tunSrc, "223.5.5.5", 53100, 53, androidDNSQuestion(7, "www.example.org", 1))
+	if r.RouteOutbound(q) {
+		t.Fatal("tunnel DNS went packet-form instead of the datagram ask")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(*back) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if len(*back) != 1 {
+		t.Fatalf("ask answer not delivered: %d packets back", len(*back))
+	}
+	if srcOf((*back)[0]) != "223.5.5.5" {
+		t.Fatalf("answer source %s, want addressed resolver restored", srcOf((*back)[0]))
+	}
+	opener.mu.Lock()
+	defer opener.mu.Unlock()
+	if len(opener.opened) != 1 || opener.opened[0] != "1.1.1.1:53" {
+		t.Fatalf("ask opened %v, want one datagram flow to the tunnel resolver", opener.opened)
+	}
+}
+
+// AAAA NODATA carries an SOA with a TTL so resolvers negative-
+// cache instead of re-asking (churn), and manual proxy names
+// keep their AAAA (and the learned v6 address tunnels even
+// under block, consistently with route6).
+func TestAndroidAAAAConvergence(t *testing.T) {
+	manual, err := parseManualRules([]string{"suffix,proxy.example,proxy", "cidr,2001:db8:1::/48,proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := &recordingInjector{}
+	var back [][]byte
+	r := newAndroidRouter(androidSplit, routeIPv6Block,
+		newIPRanges([]netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")}), manual, nil,
+		func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
+	r.direct = direct
+
+	// Unruled AAAA: NODATA with SOA authority, TTL 60.
+	q := udpPacket(tunSrc, "8.8.8.8", 53101, 53, androidDNSQuestion(11, "www.example.org", 28))
+	if r.RouteOutbound(q) || len(back) != 1 {
+		t.Fatal("unruled AAAA under block was not answered in place")
+	}
+	msg := back[0][28:]
+	if binary.BigEndian.Uint16(msg[6:]) != 0 || binary.BigEndian.Uint16(msg[8:]) != 1 {
+		t.Fatalf("NODATA counts an=%d ns=%d, want 0/1 (SOA)", binary.BigEndian.Uint16(msg[6:]), binary.BigEndian.Uint16(msg[8:]))
+	}
+	_, off, ok := dnsName(msg, 12)
+	if !ok {
+		t.Fatal("NODATA question unparseable")
+	}
+	off += 4
+	_, next, ok := dnsName(msg, off)
+	if !ok || binary.BigEndian.Uint16(msg[next:]) != 6 {
+		t.Fatal("NODATA authority is not an SOA record")
+	}
+	if ttl := binary.BigEndian.Uint32(msg[next+4:]); ttl != 60 {
+		t.Fatalf("SOA TTL=%d, want 60", ttl)
+	}
+
+	// Manual proxy AAAA: asked through the tunnel, answer learned,
+	// the v6 flow tunnels under block.
+	q = udpPacket(tunSrc, "8.8.8.8", 53102, 53, androidDNSQuestion(12, "www.proxy.example", 28))
+	if !r.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
+		t.Fatal("manual proxy AAAA was NODATA'd or not tunnelled")
+	}
+	r.RouteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53102, dnsAnswer6(12, "www.proxy.example", 300, "2001:db8::9")))
+	if !r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41020, 443, tcpSYN)) {
+		t.Fatal("manual proxy learned v6 address was refused under block")
+	}
+	// Manual CIDR proxy v6 tunnels under block too.
+	u := make([]byte, 8)
+	binary.BigEndian.PutUint16(u[0:], 41021)
+	binary.BigEndian.PutUint16(u[2:], 443)
+	if !r.RouteOutbound(ipv6Packet(17, "fd00::2", "2001:db8:1::1", u)) {
+		t.Fatal("manual CIDR proxy v6 was refused under block")
+	}
+
+	// SVCB (65) under block: NODATA (its ipv6hint would hand back
+	// a v6 literal the block then refuses); proxy names pass.
+	before := len(back)
+	q = udpPacket(tunSrc, "8.8.8.8", 53103, 53, androidDNSQuestion(13, "www.example.org", 65))
+	if r.RouteOutbound(q) || len(back) != before+1 {
+		t.Fatal("SVCB under block was not answered NODATA in place")
+	}
+	q = udpPacket(tunSrc, "8.8.8.8", 53104, 53, androidDNSQuestion(14, "www.proxy.example", 65))
+	if !r.RouteOutbound(q) {
+		t.Fatal("manual proxy SVCB was NODATA'd")
+	}
+
+	// A private resolver and a manual-CIDR resolver do not leak
+	// real AAAA under block when the packet reaches the TUN;
+	// their A questions stay unsteered as before.
+	before = len(back)
+	q = udpPacket(tunSrc, "192.168.1.1", 53105, 53, androidDNSQuestion(15, "www.example.org", 28))
+	if r.RouteOutbound(q) || len(back) != before+1 {
+		t.Fatal("AAAA to a private resolver leaked under block")
+	}
+	q = udpPacket(tunSrc, "192.168.1.1", 53106, 53, androidDNSQuestion(16, "www.example.org", 1))
+	if r.RouteOutbound(q) || dstOf(direct.pkts[len(direct.pkts)-1]) != "192.168.1.1" {
+		t.Fatal("A to a private resolver was steered")
+	}
+}
+
+// A refusal that cannot be written back is counted and logged,
+// not silently dropped.
+func TestAndroidWriteBackFailureCounted(t *testing.T) {
+	r, _, _ := testRouter(androidSplit, true)
+	r.writeBack = func([]byte) error { return errFakeNoAnswer }
+	q := udpPacket(tunSrc, "8.8.8.8", 53110, 53, androidDNSQuestion(21, "www.example.org", 28))
+	r.RouteOutbound(q)
+	if got := r.nWriteBackFail.Load(); got != 1 {
+		t.Fatalf("nWriteBackFail=%d, want 1", got)
+	}
+}
+
+// Pure-v6 exit (android.pure-v6): AAAA is retained (NODATA would
+// force the dead v4 path), global v6 tunnels even if the config
+// still says block, and tunnel DNS is asked of a v6 resolver
+// literal over the datagram ask — never packet-form to a v4
+// resolver the exit cannot reach.
+func TestAndroidPureV6(t *testing.T) {
+	r, _, back := testRouter(androidSplit, true) // block in config
+	r.pureV6 = true
+	q := udpPacket(tunSrc, "223.5.5.5", 53130, 53, androidDNSQuestion(41, "www.example.org", 28))
+	if !r.RouteOutbound(q) {
+		t.Fatal("pure-v6: AAAA was NODATA'd instead of retained")
+	}
+	if len(*back) != 0 {
+		t.Fatal("pure-v6: AAAA answered locally")
+	}
+	if !r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41040, 443, tcpSYN)) {
+		t.Fatal("pure-v6: global v6 refused under config block")
+	}
+	// Tunnel DNS ask goes to the v6 resolver literal.
+	opener := &fakeOpener{answers: [][]byte{dnsAnswer(42, "www.example.org", 60, "198.51.100.7")}}
+	streams := newStreamRouter(&recordingInjector{}, true, false)
+	streams.setOpener(opener)
+	streams.dnsAskAddr = netip.MustParseAddrPort("[2606:4700:4700::1111]:53")
+	streams.toApps = func(pkt []byte) error {
+		if r.RouteInbound(pkt) {
+			*back = append(*back, append([]byte(nil), pkt...))
+		}
+		return nil
+	}
+	r.streams = streams
+	q = udpPacket(tunSrc, "223.5.5.5", 53131, 53, androidDNSQuestion(42, "www.example.org", 1))
+	if r.RouteOutbound(q) {
+		t.Fatal("pure-v6: tunnel DNS went packet-form")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(*back) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	opener.mu.Lock()
+	opened := append([]string(nil), opener.opened...)
+	opener.mu.Unlock()
+	if len(opened) != 1 || opened[0] != "[2606:4700:4700::1111]:53" {
+		t.Fatalf("pure-v6: ask opened %v, want the v6 resolver literal", opened)
+	}
+	if len(*back) != 1 || srcOf((*back)[0]) != "223.5.5.5" {
+		t.Fatalf("pure-v6: answer not delivered with addressed source restored: %d", len(*back))
+	}
+}
+
+// The official dns key may carry a v6 resolver for the pure-v6
+// tunnel DNS; desktop paths keep seeing only the v4 entries.
+func TestDNSServersV6Entry(t *testing.T) {
+	doc, err := conf.Parse([]byte("dns = [\"1.1.1.1\", \"2606:4700:4700::1111\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, err := dnsServers(doc)
+	if err != nil || len(servers) != 2 {
+		t.Fatalf("dnsServers with v6 entry = %v, %v", servers, err)
+	}
+	if got := dnsOrNone(doc); len(got) != 1 || !got[0].Is4() {
+		t.Fatalf("dnsOrNone = %v, want only the v4 entry", got)
 	}
 }

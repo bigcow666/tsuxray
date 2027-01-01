@@ -186,7 +186,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		return err
 	}
 	cfg := pre.cfg
-	cfg.Logger = log.Default() // FEC adapt reports (redundancy asked vs repairs sent) land in the app log
+	cfg.Logger = relayLogger() // FEC reports + cut judgements (rate-limited, cutlog.go) land in the app log
 	control := protectControl(protect)
 	cfg.Control = control
 	// The control plane's node checks open their sockets as the client
@@ -217,6 +217,20 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
+	router.pureV6 = doc.Bool("android.pure-v6", false)
+	// The effective split, in the log where a diagnosis reads it:
+	// mode and route.ipv6 as the core actually runs them, plus
+	// the pure-v6 mark that changes DNS and IPv6 handling.
+	log.Printf("yamabiko: android.mode=%s route.ipv6=%s android.pure-v6=%v",
+		mode, ipv6Mode, router.pureV6)
+	if router.pureV6 && ipv6Mode != routeIPv6Tunnel {
+		log.Printf("yamabiko: 纯IPv6出口: AAAA保留/IPv6进隧道/隧道DNS问v6解析器 (route.ipv6=%s 未改, 核心内强制tunnel处理; 纯IPv4站需WARP/双栈中转出口, 客户端无完整解)", ipv6Mode)
+	}
+	if router.pureV6 {
+		log.Printf("yamabiko: 出口能力=纯IPv6标记 DNS按能力答复: AAAA/SVCB保留, 隧道名A本地NODATA, 隧道IPv4目的地立即明确拒绝 (无DNS64/NAT64不合成)")
+	} else {
+		log.Printf("yamabiko: 出口能力=未知(未标记纯IPv6) DNS照常答复; 若IPv4拨号连续失败而IPv6通/AAAA被逼回, 日志会提示打纯IPv6标记")
+	}
 	// QUIC: official VN only — streams.http3=false (the app
 	// default) and the stream router answers a >=1200B QUIC
 	// Initial with Version Negotiation. Paste http3=true is the
@@ -259,25 +273,54 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	// split router, so it only sees what the split sends to the tunnel,
 	// and DNS stays packets for the sniffing above. A stream-transport
 	// client carries no streams; the router then passes everything.
+	// The stream router always exists: tunnel DNS rides its
+	// datagram ask even when streams.tcp/udp keep general flows
+	// packet-form (3886). The netstack engine behind it is only
+	// built when a flow class actually goes as streams.
 	var streamEngine *netstack.Engine
-	if doc.Bool("streams.tcp", true) || doc.Bool("streams.udp", false) {
+	{
 		streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
 		streams.http3, streams.toApps = http3, out // official VN when false; paste true allows
 		streams.onVN = func(dst netip.Addr) { router.logRefusal("VN", dst) }
-		streamEngine, err = netstack.New(mtu, streams, out)
-		if err != nil {
-			directEngine.Close()
-			file.Close()
-			return fmt.Errorf("stream engine: %w", err)
+		if !router.pureV6 {
+			// Passive suspected-pure-v6 detector (exitcap.go):
+			// an unmarked exit whose v4 dials keep failing
+			// while v6 works (or AAAA is forced back to v4)
+			// is called out in the log with the mark as the
+			// remedy. Nothing is auto-marked.
+			streams.onStreamResult = router.observeStreamResult
 		}
-		streamEngine.SetConnLog("stream", router.nameOf)
-		streams.engine = streamEngine
+		if router.pureV6 {
+			// Tunnel DNS is asked of a v6 resolver literal: the
+			// default, or a v6 entry in the official dns key.
+			resolver6 := dnsTunnelResolver6
+			if servers, serr := dnsServers(doc); serr == nil {
+				for _, a := range servers {
+					if a.Is6() {
+						resolver6 = a
+						break
+					}
+				}
+			}
+			streams.dnsAskAddr = netip.AddrPortFrom(resolver6, 53)
+			log.Printf("yamabiko: 纯IPv6隧道DNS解析器=%s (datagram问答, 非包形态)", streams.dnsAskAddr)
+		}
+		if doc.Bool("streams.tcp", true) || doc.Bool("streams.udp", false) {
+			streamEngine, err = netstack.New(mtu, streams, out)
+			if err != nil {
+				directEngine.Close()
+				file.Close()
+				return fmt.Errorf("stream engine: %w", err)
+			}
+			streamEngine.SetConnLog("stream", router.nameOf)
+			streams.engine = streamEngine
+			// The gVisor streamEngine handles every stream flow,
+			// as upstream, at the official TUN MTU 1380 as at any other MTU.
+			log.Printf("yamabiko: TCP 官方路径 (gVisor streamEngine 处理全部流)")
+		}
 		streams.own = router.own4
 		streams.own6 = router.own6
 		router.streams = streams
-		// The gVisor streamEngine handles every stream flow,
-		// as upstream, at the official TUN MTU 1380 as at any other MTU.
-		log.Printf("yamabiko: TCP 官方路径 (gVisor streamEngine 处理全部流)")
 	}
 
 	ctx, stop := context.WithCancel(ctx)
@@ -431,6 +474,7 @@ func startAndroidClient(ctx context.Context, doc *conf.Doc, pre *prepared, cfg r
 	if pre.haveNode {
 		nb := pre.activeNodeBuild
 		nb.Cfg.Control = cfg.Control // protect, whatever prepare put there
+		nb.Cfg.Logger = cfg.Logger   // 3889: node config was built before Logger was set; without this every relay logf (cut judgements) is dropped
 		addr, err := protectedResolveFrom(cfg.Control)(nb.Addr)
 		if err != nil {
 			return nil, fmt.Errorf("node %q address %q: %w", pre.activeNode.Name, nb.Addr, err)

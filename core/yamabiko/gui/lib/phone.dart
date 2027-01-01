@@ -5,7 +5,7 @@
 // ask, and that is not there while the VPN is off. So the configuration is the
 // application's, and is changed with the VPN on or off; the VPN is given it at
 // its start, and again when it has changed. What the system is asked for is in
-// mobile/vpn/App.
+// mobile/vpn/App and gui/android.
 
 import 'dart:async';
 import 'dart:convert';
@@ -22,7 +22,7 @@ import 'rail.dart';
 import 'theme.dart';
 
 /// Whether it is one; a test says so.
-bool onPhone = Platform.isIOS;
+bool onPhone = Platform.isIOS || Platform.isAndroid;
 
 const _app = MethodChannel('yamabiko');
 

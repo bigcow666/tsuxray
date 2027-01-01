@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,12 +94,16 @@ func (m *multiWire) takes() []askedFlow {
 	return asked
 }
 
-// asks is where the path goes, if the handshake went out on it beside the first; else nil.
+// asks is where the path goes, if the handshake went out on it beside the first, or the state of its flow is kept; else nil.
 func (m *multiWire) asks(path uint8) *net.UDPAddr {
-	if pw := m.paths[path].Load(); pw != nil {
+	switch pw := m.paths[path].Load(); {
+	case pw == nil:
+		return nil
+	case pw.st != nil:
+		return pw.st.to
+	default:
 		return pw.to
 	}
-	return nil
 }
 
 // stateOf is the state of the flow of a path, nil if there is none, or none that is kept.
@@ -107,6 +112,21 @@ func (m *multiWire) stateOf(path uint8) *flowState {
 		return pw.st
 	}
 	return nil
+}
+
+// flowsTo is how many paths have flows to one place, now or in turn, whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsTo(to *net.UDPAddr, underTCP bool) (n int) {
+	for path := range m.paths {
+		f := m.stateOf(uint8(path))
+		if f == nil {
+			continue
+		}
+		cfg := f.config()
+		if (cfg.Transport == "faketcp") == underTCP && slices.ContainsFunc(cfg.goesTo(f.to), func(a *net.UDPAddr) bool { return placeAt(a) == placeAt(to) }) {
+			n++
+		}
+	}
+	return n
 }
 
 // flowsOf is how many paths have a flow whose state is kept, under TCP headers or not.

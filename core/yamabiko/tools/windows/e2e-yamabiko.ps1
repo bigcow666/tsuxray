@@ -73,6 +73,7 @@ try {
 	if (@($s.restart).Count -or $s.problem) { Fail "it says that something waits: $($s | ConvertTo-Json -Compress)" }
 	if ((By 208.67.222.222) -ne $Tun) { Fail 'a network that goes direct no longer does all the same' }
 	if ((@((Get-DnsClientServerAddress -InterfaceAlias $Tun -AddressFamily IPv4).ServerAddresses) -join ' ') -ne '9.9.9.9') { Fail "the adapter's resolvers are $((Get-DnsClientServerAddress -InterfaceAlias $Tun -AddressFamily IPv4).ServerAddresses)" }
+	if ("$((Get-Acl "$env:ProgramData\tsubasa").Access.IdentityReference)" -match 'Users|Everyone') { Fail 'other users may read what yamabiko remembers, or add to it' }
 	Until 'second path' 20 { @((Status).paths).Count -eq 2 } | Out-Null
 	$m = [Text.Encoding]::ASCII.GetBytes("Host: x`r`n`r`n"); $ks.Write($m, 0, $m.Length); $r = [IO.StreamReader]::new($ks).ReadLine(); $k.Close(); if ($r -notmatch ' 200 ') { Fail "the connection open before says [$r]" }
 	Say "settings saved in $ms ms: a network of the direct ones goes into the tunnel, the adapter has another resolver, the session a second path, and what was open goes on"

@@ -157,6 +157,9 @@ func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 	}
 	cfg.Transport = relayTransportForYamabiko(n.Transport)
 	cfg.Also = n.Ways()
+	if n.Ports != "" { // the node's own, before what goes for all
+		cfg.Ports, _ = subscribe.ParsePorts(strings.Split(n.Ports, ","))
+	}
 	return nodeBuild{Cfg: cfg, Addr: n.Server}
 }
 

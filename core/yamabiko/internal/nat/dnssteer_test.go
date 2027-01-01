@@ -5,6 +5,7 @@ package nat
 import (
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestDNSSteerRoundTrip(t *testing.T) {
@@ -110,5 +111,46 @@ func TestDNSSteerSeparatesConcurrentUDPQueries(t *testing.T) {
 		if !verifyIPv4Checksum(pkt, 20) || !verifyL4Checksum(pkt, 20, 17) {
 			t.Errorf("reply %d checksums invalid after restore", i+1)
 		}
+	}
+}
+
+// A steered query whose answer is lost leaves a mapping; a later
+// unsteered query from the same socket+ID to the resolver itself
+// must clear it, or its answer gets its source rewritten to the
+// stale resolver and a connected socket drops it.
+func TestDNSSteerStaleMappingCleared(t *testing.T) {
+	s := NewDNSSteer(netip.MustParseAddr("1.1.1.1"))
+	q := buildUDP("10.9.0.2", "223.5.5.5", 40000, 53, []byte{0x12, 0x34, 0x01, 0x00})
+	if !s.Query(q) {
+		t.Fatal("query not steered")
+	}
+	// Same socket+ID, now addressed to the resolver itself: not
+	// steered, and the stale mapping is gone.
+	q2 := buildUDP("10.9.0.2", "1.1.1.1", 40000, 53, []byte{0x12, 0x34, 0x01, 0x00})
+	if s.Query(q2) {
+		t.Fatal("query to the resolver itself was steered")
+	}
+	r := buildUDP("1.1.1.1", "10.9.0.2", 53, 40000, []byte{0x12, 0x34, 0x81, 0x80})
+	if s.Reply(r) {
+		t.Fatal("stale mapping rewrote an unsteered answer")
+	}
+	if got := addr4(r[12:16]); got != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("answer source rewritten to %v", got)
+	}
+}
+
+// A UDP mapping older than the short TTL no longer rewrites.
+func TestDNSSteerUDPMappingExpires(t *testing.T) {
+	s := NewDNSSteer(netip.MustParseAddr("1.1.1.1"))
+	now := s.now()
+	s.now = func() time.Time { return now }
+	q := buildUDP("10.9.0.2", "223.5.5.5", 40000, 53, []byte{0x12, 0x34, 0x01, 0x00})
+	if !s.Query(q) {
+		t.Fatal("query not steered")
+	}
+	now = now.Add(31 * time.Second)
+	r := buildUDP("1.1.1.1", "10.9.0.2", 53, 40000, []byte{0x12, 0x34, 0x81, 0x80})
+	if s.Reply(r) {
+		t.Fatal("expired UDP mapping rewrote the answer")
 	}
 }

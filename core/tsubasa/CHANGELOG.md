@@ -4,7 +4,7 @@ A version is two numbers, as 300.01. The first is the generation of the wire
 formats: releases of one generation work together, and it moves, by ten, when
 both ends have to be upgraded. The second counts the builds of that
 generation that went to the release tests; the ones that passed are the
-releases, so their numbers rise with gaps. (312 and 313 are of the generation of 310.)
+releases, so their numbers rise with gaps. (312, 313 and 314 are of the generation of 310.)
 As a Go module the same release is `v1.300.1`. Releases before 300.01 were
 numbered as [semantic versions](https://semver.org), the last of them
 1.0.0-rc.3.
@@ -12,6 +12,76 @@ numbered as [semantic versions](https://semver.org), the last of them
 What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
+
+## 314.03 — 2026-12-30
+
+- **Who has a password of a server could end it, or take its memory.** Nobody without one can. All of it is mended, and
+  only the server is to be new for that:
+  - One packet of a stream with the highest number there is held up whoever heard it for good, and two ended the program,
+    a server with `-streams` or `-mesh` or its client. (Found by aborkun.)
+  - A server without `-mesh` ended by a packet from an address that networks of machines have for themselves, since
+    313.05. (Found by aborkun.)
+  - There was no end to the sessions that one could ask for. 5000 of them, in two seconds, took 519 MB. They have half
+    of the server's memory now, and with that full who has the most loses some, those that he does not use first.
+  - Each new handshake looked through all of the last four minutes, and what was begun in pieces had no bound.
+- **A client that moves twice at once leaves nothing open at a relay**, or at a server that it comes by to another (`to`): what
+  the first session had there goes to the last, whichever move is heard of first. (Found by aborkun.)
+- **No client reaches where a cloud tells the server's host who it is**, and gives it passwords for that: 169.254.169.254, and the
+  few like it. Whoever had the server ask there was the server. The networks that the host is on stay open to its clients, as
+  before; [the threat model](THREAT-MODEL.md) says so.
+- **In a network of one's own machines one has nothing by way of another that it may not have itself.** A machine that may see to
+  another (`manage`) could have that one bring machines in, or change it, if that one may (`admit`). Who is in the network is said
+  at a machine that may, now, and at no other for it. From a server or a friend's machine, which may ask nothing here, only
+  answers to what was asked of it are let in; it no longer has the programs here asked what they are; and a machine that says it is
+  where none can be is not called there. Each machine has that when it is new itself.
+- A configuration that does not parse is told of by the line's number, and no longer by what is on it, which may be a password.
+- **A fake-TCP server worked for nothing with every packet of a client that has no look** (Linux, 313.05 to 313.91). When it
+  takes a connection over it tells its system that what that has sent has arrived, for the system not to send it again. It
+  said so by a number that the system took for old, and so said it again with the next packet, eight times each. An upload
+  had 121 Mbit/s by two cores, and has 688. Nine in ten small requests after it were answered within 76 ms, and are within 41,
+  where 40 is the way there and back. A download goes 6 % faster. Only the server is to be new.
+- **Where each connection is cut after a few packets, whatever name it asks for, one of the ports that were given may be closed
+  too** (a client with `-server-ports`). A route kept to the port that it had begun at: with that closed nothing was answered for 7
+  to 16 s. Now its next connection is asked for at each of them, and it goes on by the one that answers: the slowest request
+  takes 0.5 to 1.3 s. Only the client is to be new. (Found by derpcrawler, on X.)
+- **A name that gets through there is not given up for a port that something had used.** Such a network counts by the port
+  of yours, whichever program had it, and forgets it after three minutes. Begun again soon, a client got one that was used
+  up; its connection was cut after 5 packets, where others are after 18, and the name was not asked for again for a day. One
+  that ends long before the others, or long after, says nothing of its name now. And the ports are taken one after another,
+  from where the last run had got to. Begun again after a run that had used most of 500 ports, three runs of six had full
+  speed, and now all do, within three seconds. (Found by derpcrawler, who counted what each port had carried.)
+- **A server on the same network that stops answering is not flooded** (a client with a look, 313.90 and 313.91). Where its answers
+  had taken no time by the clock, a millisecond on Windows, connections were opened to it one after another without a pause,
+  hundreds in a second, until the system had no more sockets. It is a dozen now.
+- **A lost packet is rebuilt where another of its stripe came by a second path as well.** With the first of a stripe lost and
+  the last here as such a copy, the stripe was taken for whole and what would have rebuilt it was let go of: it was sent
+  again. (Found by aborkun, pull request 91.)
+- **On an ARM processor without SHA-3 a limit on memory holds from the start.** A router held to 64 MB was taken for one
+  that has enough, for as long as the program ran. (Found by aborkun, pull request 93.)
+- **On a host whose own programs have ports up to 65535 clients go out by those**, and not by 32768 to 60999. And a port that
+  a program of the host's was spoken to at is kept from clients for a day, and no longer for as long as the server runs. (Found
+  by Hy1an, issue 95, and lurui1997, pull request 99.)
+- **On a Mac fake-TCP goes beside another VPN.** Where that has the default route the system dropped what was sent, though the
+  server's address was kept out of it, and the handshake timed out. It leaves by the network's own interface now. (Found, mended
+  and tried over a real line by derrick5335, issue 94.)
+- A stream that is reset gives back at once what it had not sent, and without `-fec` a packet is copied once less (found
+  by PatchouliTC, pull requests 90, 97 and 98). A connection that goes on in the next run of the program lets go of its packets as it did
+  before (aborkun, pull request 92).
+
+## 313.91 — 2026-12-30
+
+- **On one home line behind Russia's firewall a name gets through at UDP 443 and 8443, and at no other port**, as derpcrawler,
+  on X, measured there; other networks differ. With `server-ports = [443, 8443]` yamabiko goes to those two ports of its
+  servers, to both, and to no other; when one is closed all goes on by the other. The panel has it in Settings, Wire. The server
+  stays as it is: on Linux it answers at every UDP port that no program has, if the provider lets them in. In a node's link it
+  is `ports=443,8443`, for `tsubasa-tun` `-server-ports`, and a server's `-listen` takes several ports by commas.
+  ([What to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+- **A name that you give later is tried at once.** When it was known that connections are cut there, a new one had no turn for a day.
+  (Found by derpcrawler.)
+- **That they are cut is found out sooner, and from far away too.** Such a firewall stands at your door, and what the server says has
+  come all the way before it is counted. Measured so, by one route, the slowest request of the first seconds takes 0.5 s over 40 ms
+  there and back, for 2.1, 0.6 over 60 ms, for 2.4, and 1.9 over 200 ms, for 6.7; after that each takes what it does without a
+  firewall. With several routes to a server that far it holds now as well. A server of 313.90 does for all of it.
 
 ## 313.90 — 2026-12-30
 
@@ -25,7 +95,8 @@ the release and that version both.
   Without one a download has about 1 Mbit/s. Both ends are to be new: a server of up to 313.71 answers nearly all, too, but
   most after one to three seconds.
   `-renew-flows=false` turns it off. ([How it goes](docs/how-it-works.md#the-quic-look),
-  [what to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+  [what to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets)) (Measured there by derpcrawler, on X, who also
+  found that names which are cut were never given up.)
 - **An update that has stopped coming says so after 20 s.** It could be minutes, and what it said then was a page of
   address.
 
@@ -53,7 +124,7 @@ the release and that version both.
 - **A stranger's page comes whole from a site with short connection IDs** (a server whose clients have a look, up to 313.71).
   Who is no client is carried to a real site, and has at most three times what it sent until its address is known to be its
   own. That was told by the site's IDs, if they have 8 bytes; quic-go's servers have 4, and 30 of 30 pages of 200 kB stood
-  still, which told the server from the site. The site's word for the handshake is enough now.
+  still, which told the server from the site. The site's word for the handshake is enough now. (Found by derpcrawler.)
 - **An answer that stops with its first packets is asked about after a round trip or so.** A client that only listens had
   nothing to notice by that its connection was gone, and the page stood still until the next keepalive, for 28 s in one test.
 - **A server keeps CVE-2026-157840 ("ConfusedTCP") from its host**, on Linux with nftables. A kernel before 7.4 (7.3.11,
@@ -79,6 +150,7 @@ the release and that version both.
   garbage and the kernel's buffers went past the limit together. The 8 MB are for all of a client's streams now, what the
   kernel holds has a bound, and the program keeps a third free for it. Held to 300 MB, as a container may be, 32
   downloads of one client killed it; it takes 265 MB now for 96, of six. With memory enough 16 downloads take 110 to 140 MB, for 370 to 410, and are as fast.
+  (Found by derpcrawler.)
 - **By a link that takes shorter datagrams, what goes packet by packet is not repaired many times over** (`-fec`;
   313.05 to 313.71): a call or QUIC by a phone's network, say, or by a tunnel in another. What was lost for its
   length counted as lost by the line, and so did the repairs of it that were asked for again and again.

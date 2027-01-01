@@ -61,7 +61,7 @@ var knownKeys = map[string]bool{
 	"cc.enabled":   true,
 	"cc.compete":   true, // read and not used: the panel wrote it into every file, until the rate control that had it was replaced
 	"obfs.enabled": true, "obfs.prefix": true,
-	"look": true, "look-name": true,
+	"look": true, "look-name": true, "server-ports": true,
 	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.geosite": true, "route.ipv6": true, "route.split": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
@@ -75,7 +75,8 @@ var knownKeys = map[string]bool{
 	"socks.allow": true, "socks.no-key": true, // and socks-keys.<device>, lanes.<lane>
 	"gateway.enabled": true, "gateway.lan": true, "mesh.dir": true, "mesh.find": true,
 	"android.mode": true, "android.rules": true, "android.smart-domains": true, "android.direct-domains": true,
-	"failover": true, "diag": true, // read and not used: settings of the old tsubasa client, gone in 310; an old file that has them still starts
+	"android.pure-v6": true,
+	"failover":        true, "diag": true, // read and not used: settings of the old tsubasa client, gone in 310; an old file that has them still starts
 }
 
 // prepared is what a configuration comes to before anything is started.
@@ -212,7 +213,7 @@ func prepareResolving(doc *conf.Doc, verbose bool, resolve func(addr string) (*n
 		FEC:       relay.FECConfig{Enabled: doc.Bool("fec.enabled", false), MaxGen: doc.Int("fec.gen", 16), MinRedundancy: doc.Int("fec.min", 0), ResidualTarget: doc.Float("fec.target", 0), HARQ: doc.Bool("fec.harq", true)},
 		CC:        doc.Bool("cc.enabled", false),
 		Obfs:      doc.Bool("obfs.enabled", false), ObfsPrefix: doc.Str("obfs.prefix", ""),
-		Look: configLook(doc), LookName: configLookName(doc),
+		Look: configLook(doc), LookName: configLookName(doc), Ports: serverPorts(doc),
 		Reorder:     doc.Bool("reorder", true),
 		ReorderHold: doc.Dur("reorder-hold", 0), ReorderDepth: doc.Int("reorder-depth", 0),
 		Paths: doc.Int("paths", 1),
@@ -720,11 +721,15 @@ func run(path string, verbose bool) {
 	// does not answer is then said, and another can be chosen.
 	if addr := controlOf(doc); addr != "" {
 		stopControl, where, err := serveControl(addr, path, path, "", control) // no token on the desktop: local.Guard is its boundary; control-token is the Android runs' credential (shared loopback there)
-		if err != nil {
+		switch {
+		case err == nil:
+			defer stopControl()
+			log.Printf("yamabiko: control plane at %s (/status · POST /switch?exit=NAME · /logs · POST /quit)", where)
+		case doc.Has("control"):
 			anew.Fatalf("yamabiko: control: %v", err)
+		default:
+			log.Printf("yamabiko: the panel cannot ask this one, for there is no socket file: %v", err)
 		}
-		defer stopControl()
-		log.Printf("yamabiko: control plane at %s (/status · POST /switch?exit=NAME · /logs · POST /quit)", where)
 	}
 	up, err := live.await()
 	if err != nil {
@@ -854,6 +859,7 @@ func run(path string, verbose bool) {
 	begin(setGateway, ofGateway...)
 	defer eff.end()
 
+	log.Printf("yamabiko: all of it is in place, %v after the start", thisRun.Age())
 	<-ctx.Done()
 	waitDesk() // its resolvers' connections close while the routes still stand
 	waitWires(live.transports()...)
@@ -958,10 +964,19 @@ func physicalInterface() (index int, name string) {
 // (domesticCIDRs), so queries to them are routed into the tunnel.
 var defaultDNS = []string{"1.1.1.1", "8.8.8.8"}
 
-// dnsOrNone is dnsServers for a config already validated.
+// dnsOrNone is dnsServers for a config already validated, IPv4
+// entries only: a v6 entry in the dns key names the pure-v6
+// tunnel resolver (android TUN), and desktop adapter paths
+// keep seeing the v4 resolvers they always did.
 func dnsOrNone(d *conf.Doc) []netip.Addr {
 	s, _ := dnsServers(d)
-	return s
+	out := s[:0]
+	for _, a := range s {
+		if a.Is4() {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // dnsServers is the `dns` key: the resolvers to hand the TUN adapter. Unset means
@@ -976,9 +991,15 @@ func dnsServers(d *conf.Doc) ([]netip.Addr, error) {
 		if s = strings.TrimSpace(s); s == "" {
 			continue
 		}
-		a, err := parseIPv4ConfigAddr("dns", s, "")
-		if err != nil {
-			return nil, err
+		if a, err := parseIPv4ConfigAddr("dns", s, ""); err == nil {
+			out = append(out, a)
+			continue
+		}
+		// A v6 resolver literal is allowed: on Android it is the
+		// pure-v6 tunnel resolver (see dnsOrNone for desktop).
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is6() || a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() {
+			return nil, fmt.Errorf("dns: %q is not a resolver address", s)
 		}
 		out = append(out, a)
 	}
@@ -1134,6 +1155,12 @@ func configLook(d *conf.Doc) string {
 	default:
 		return v
 	}
+}
+
+// serverPorts is the servers' ports that alone are gone to, none for any that they have.
+func serverPorts(d *conf.Doc) []uint16 {
+	ports, _ := subscribe.ParsePorts(d.Strs("server-ports"))
+	return ports
 }
 
 // configLookName is the server name the config's look asks for. Without a look

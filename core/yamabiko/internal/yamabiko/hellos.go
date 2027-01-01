@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
@@ -23,10 +24,8 @@ var sites relay.Sites
 
 // keepSites is keepHellos of that.
 func keepSites(s *relay.Sites, path string) {
-	var k relay.SitesKnown
-	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &k) == nil {
-		s.Know(k)
-	}
+	// Save first: Know prunes what has expired and saves the
+	// cleaned state, which needs Save already set.
 	s.Save = func(k relay.SitesKnown) {
 		b, err := json.Marshal(k)
 		if err == nil {
@@ -35,6 +34,10 @@ func keepSites(s *relay.Sites, path string) {
 		if err != nil {
 			log.Printf("yamabiko: which sites' names are cut off is not kept for the next start: %v", err)
 		}
+	}
+	var k relay.SitesKnown
+	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &k) == nil {
+		s.Know(k)
 	}
 }
 
@@ -68,6 +71,23 @@ var helloState struct {
 	kept bool
 }
 
+// helloStateStaleAfter is how old persisted hello/site state may
+// be on Android before it is dropped instead of loaded. The
+// official mobile client carries no such state and cold-starts
+// every time; ours is an addition, and a verdict learned on
+// another network or an older server weeks ago must not block a
+// cold connect today. Desktop persistence is untouched.
+const helloStateStaleAfter = 30 * 24 * time.Hour
+
+// staleHelloStateFile reports whether the state file at path was
+// last written longer ago than helloStateStaleAfter. A missing or
+// unreadable file is not stale: keep* already falls back to cold
+// learning for those.
+func staleHelloStateFile(path string, now time.Time) bool {
+	st, err := os.Stat(path)
+	return err == nil && now.Sub(st.ModTime()) > helloStateStaleAfter
+}
+
 // keepAndroidHelloState persists hellos/sites beside the app config
 // file, once per process: re-calling keep* on in-process restarts
 // would roll memory back to file state and race Save reassignment.
@@ -80,6 +100,13 @@ func keepAndroidHelloState() bool {
 	defer helloState.Unlock()
 	if !helloState.kept {
 		dir := filepath.Dir(*p)
+		for _, name := range []string{"servers", "sites"} {
+			path := filepath.Join(dir, name)
+			if staleHelloStateFile(path, time.Now()) {
+				log.Printf("yamabiko: learned hello/site state in %s is over %v old; dropping it and starting cold", name, helloStateStaleAfter)
+				_ = os.Remove(path)
+			}
+		}
 		keepHellos(&hellos, filepath.Join(dir, "servers"))
 		keepSites(&sites, filepath.Join(dir, "sites"))
 		helloState.kept = true

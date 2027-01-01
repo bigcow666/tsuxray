@@ -577,7 +577,7 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("the hand
 // 3855 P6: on the phone path (cfgPath "", token "") a socket
 // that fails to bind must NOT open the catch-all: driving
 // POSTs stay refused at the TCP door, lookable GETs answer.
-// The desktop (real cfgPath, no token) keeps its catch-all.
+// Since 314.03 the desktop (real cfgPath, no token) opens no catch-all either.
 func TestServeControlPhonePathNoCatchAll(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -591,7 +591,7 @@ func TestServeControlPhonePathNoCatchAll(t *testing.T) {
 	}{
 		{"phone no token", "", "", http.StatusForbidden},
 		{"phone with token", "", "tok", http.StatusForbidden},
-		{"desktop no token", filepath.Join(t.TempDir(), "yamabiko.toml"), "", http.StatusOK},
+		{"desktop no token", filepath.Join(t.TempDir(), "yamabiko.toml"), "", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := freeTCPAddr(t)

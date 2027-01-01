@@ -81,10 +81,11 @@ type cfgFields struct {
 	CCEnabled   bool           `json:"cc_enabled"`
 	ObfsEnabled bool           `json:"obfs_enabled"`
 	ObfsPrefix  string         `json:"obfs_prefix"`
-	Look        string         `json:"look"`      // "none", "quic" or "tls"
-	LookName    string         `json:"look_name"` // the server name the look asks for; "": chosen
-	LookCut     []string       `json:"look_cut"`  // to read: the names that are cut off on the way, and not asked for
-	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
+	Look        string         `json:"look"`                   // "none", "quic" or "tls"
+	LookName    string         `json:"look_name"`              // the server name the look asks for; "": chosen
+	ServerPorts []uint16       `json:"server_ports,omitempty"` // the servers' UDP ports that alone are gone to; none: any they have
+	LookCut     []string       `json:"look_cut"`               // to read: the names that are cut off on the way, and not asked for
+	Domestic    string         `json:"domestic"`               // route.domestic: a country's code, or "none"
 	Direct      []string       `json:"direct"`
 	RouteRules  []string       `json:"route_rules"`
 	// RouteIPv6 is "block" (refuse IPv6 while the tunnel is up; the default) or
@@ -142,6 +143,7 @@ type cfgFields struct {
 	AndroidRules  []string `json:"android_rules,omitempty"`
 	AndroidSmart  string   `json:"android_smart_domains,omitempty"`
 	AndroidDirect string   `json:"android_direct_domains,omitempty"`
+	AndroidPureV6 *bool    `json:"android_pure_v6,omitempty"`
 	// The subscription the nodes were last fetched from: its address, when
 	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
 	// update replaces; nodes added by hand are not among them and stay.
@@ -221,6 +223,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		ObfsPrefix:     d.Str("obfs.prefix", ""),
 		Look:           lookField(d),
 		LookName:       strings.TrimSpace(d.Str("look-name", "")),
+		ServerPorts:    serverPorts(d),
 		Domestic:       home,
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     ruleLines(d),
@@ -258,6 +261,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		AndroidRules:   strsField(d, "android.rules"),
 		AndroidSmart:   d.Str("android.smart-domains", ""),
 		AndroidDirect:  d.Str("android.direct-domains", ""),
+		AndroidPureV6:  boolField(d, "android.pure-v6"),
 		SubURL:         d.Str("subscription.url", ""),
 		SubUpdated:     d.Str("subscription.updated", ""),
 		SubNodes:       d.Strs("subscription.nodes"),
@@ -433,6 +437,9 @@ func composeTOML(f cfgFields, password string) string {
 	if name := strings.TrimSpace(f.LookName); name != "" { // kept though the look is off, as a form keeps what was typed
 		fmt.Fprintf(&b, "look-name = %s\n", q(name))
 	}
+	if len(f.ServerPorts) > 0 {
+		fmt.Fprintf(&b, "server-ports = %s\n", strings.Join(strings.Fields(fmt.Sprint(f.ServerPorts)), ", "))
+	}
 	if f.Mode != "" {
 		fmt.Fprintf(&b, "mode = %s\n", q(f.Mode))
 	}
@@ -593,7 +600,7 @@ func composeTOML(f cfgFields, password string) string {
 	if f.MeshDir != "" {
 		fmt.Fprintf(&b, "dir = %s\n", q(f.MeshDir))
 	}
-	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" || strings.TrimSpace(f.AndroidDirect) != "" {
+	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" || strings.TrimSpace(f.AndroidDirect) != "" || f.AndroidPureV6 != nil {
 		b.WriteString("\n[android]\n")
 		if v := strings.TrimSpace(f.AndroidMode); v != "" {
 			fmt.Fprintf(&b, "mode = %s\n", q(v))
@@ -606,6 +613,9 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if v := strings.TrimSpace(f.AndroidDirect); v != "" {
 			fmt.Fprintf(&b, "direct-domains = %s\n", q(v))
+		}
+		if f.AndroidPureV6 != nil {
+			fmt.Fprintf(&b, "pure-v6 = %v\n", *f.AndroidPureV6)
 		}
 	}
 	if len(f.Lanes) > 0 {

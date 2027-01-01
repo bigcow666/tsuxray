@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build TsuXray APK (arm64). Tunnel core is built-in only: the gomobile
-# integrated core (mobile.aar, tsubasa/yamabiko 313.90 + Android TUN)
+# integrated core (mobile.aar, tsubasa/yamabiko 314.03 + Android TUN)
 # is built from core/ source with gomobile when missing; it is not
 # downloaded and not stored in git.
 # Xray core, hev-socks5-tunnel and geodata are downloaded at build time.
@@ -12,7 +12,7 @@ WORK=$ROOT/build
 CORES=$ROOT/cores
 MOBILE_AAR=${MOBILE_AAR:-$CORES/mobile.aar}
 if [ ! -f "$MOBILE_AAR" ]; then
-  # Build the integrated core from core/ source (313.90).
+  # Build the integrated core from core/ source (314.03).
   # Toolchain: Go 1.27.5 (go.mod), gomobile/gobind, Android NDK r27c,
   # JDK 17+. Exact command:
   #   (cd core/yamabiko && gomobile bind -target=android/arm64 \
