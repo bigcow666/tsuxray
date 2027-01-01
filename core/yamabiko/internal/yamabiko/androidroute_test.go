@@ -107,9 +107,20 @@ func dnsAnswer(id uint16, name string, ttl uint32, addrs ...string) []byte {
 	return msg
 }
 
-type recordingInjector struct{ pkts [][]byte }
+// recordingInjector is locked (3893 test harness only, as
+// 3892 had it): dnsRetry and ask goroutines inject while the
+// test goroutine reads, which -race rightly flagged on the
+// 3891 baseline. No production behaviour rides on this.
+type recordingInjector struct {
+	mu   sync.Mutex
+	pkts [][]byte
+}
 
-func (f *recordingInjector) Inject(pkt []byte) { f.pkts = append(f.pkts, append([]byte(nil), pkt...)) }
+func (f *recordingInjector) Inject(pkt []byte) {
+	f.mu.Lock()
+	f.pkts = append(f.pkts, append([]byte(nil), pkt...))
+	f.mu.Unlock()
+}
 
 func (f *recordingInjector) Has(src, dst netip.AddrPort) bool { return false }
 
@@ -1529,9 +1540,12 @@ func TestAndroidDNSAskWithoutStreamsUDP(t *testing.T) {
 	opener := &fakeOpener{answers: [][]byte{dnsAnswer(7, "www.example.org", 60, "198.51.100.7")}}
 	streams := newStreamRouter(&recordingInjector{}, true, false) // streams.udp off
 	streams.setOpener(opener)
+	var backMu sync.Mutex
 	streams.toApps = func(pkt []byte) error {
 		if r.RouteInbound(pkt) {
+			backMu.Lock()
 			*back = append(*back, append([]byte(nil), pkt...))
+			backMu.Unlock()
 		}
 		return nil
 	}
@@ -1541,9 +1555,17 @@ func TestAndroidDNSAskWithoutStreamsUDP(t *testing.T) {
 		t.Fatal("tunnel DNS went packet-form instead of the datagram ask")
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for len(*back) == 0 && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		backMu.Lock()
+		n := len(*back)
+		backMu.Unlock()
+		if n > 0 {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
+	backMu.Lock()
+	defer backMu.Unlock()
 	if len(*back) != 1 {
 		t.Fatalf("ask answer not delivered: %d packets back", len(*back))
 	}
@@ -1558,9 +1580,11 @@ func TestAndroidDNSAskWithoutStreamsUDP(t *testing.T) {
 }
 
 // AAAA NODATA carries an SOA with a TTL so resolvers negative-
-// cache instead of re-asking (churn), and manual proxy names
-// keep their AAAA (and the learned v6 address tunnels even
-// under block, consistently with route6).
+// cache instead of re-asking (churn). Manual proxy names kept
+// their AAAA under block from 3886; 3893 closed that
+// retention, so they are answered NODATA like unruled names
+// and a learned v6 address is refused in route6, while an
+// explicit manual CIDR proxy range still tunnels.
 func TestAndroidAAAAConvergence(t *testing.T) {
 	manual, err := parseManualRules([]string{"suffix,proxy.example,proxy", "cidr,2001:db8:1::/48,proxy"})
 	if err != nil {
@@ -1595,15 +1619,16 @@ func TestAndroidAAAAConvergence(t *testing.T) {
 		t.Fatalf("SOA TTL=%d, want 60", ttl)
 	}
 
-	// Manual proxy AAAA: asked through the tunnel, answer learned,
-	// the v6 flow tunnels under block.
+	// Manual proxy AAAA (3893): answered NODATA in place under
+	// block, not asked through the tunnel; a v6 address for it
+	// is refused, not tunnelled.
+	before := len(back)
 	q = udpPacket(tunSrc, "8.8.8.8", 53102, 53, androidDNSQuestion(12, "www.proxy.example", 28))
-	if !r.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
-		t.Fatal("manual proxy AAAA was NODATA'd or not tunnelled")
+	if r.RouteOutbound(q) || len(back) != before+1 {
+		t.Fatal("manual proxy AAAA was tunnelled instead of NODATA under block")
 	}
-	r.RouteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53102, dnsAnswer6(12, "www.proxy.example", 300, "2001:db8::9")))
-	if !r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41020, 443, tcpSYN)) {
-		t.Fatal("manual proxy learned v6 address was refused under block")
+	if r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41020, 443, tcpSYN)) {
+		t.Fatal("manual proxy v6 address tunnelled under block")
 	}
 	// Manual CIDR proxy v6 tunnels under block too.
 	u := make([]byte, 8)
@@ -1614,15 +1639,17 @@ func TestAndroidAAAAConvergence(t *testing.T) {
 	}
 
 	// SVCB (65) under block: NODATA (its ipv6hint would hand back
-	// a v6 literal the block then refuses); proxy names pass.
-	before := len(back)
+	// a v6 literal the block then refuses), proxy names included
+	// since 3893.
+	before = len(back)
 	q = udpPacket(tunSrc, "8.8.8.8", 53103, 53, androidDNSQuestion(13, "www.example.org", 65))
 	if r.RouteOutbound(q) || len(back) != before+1 {
 		t.Fatal("SVCB under block was not answered NODATA in place")
 	}
+	before = len(back)
 	q = udpPacket(tunSrc, "8.8.8.8", 53104, 53, androidDNSQuestion(14, "www.proxy.example", 65))
-	if !r.RouteOutbound(q) {
-		t.Fatal("manual proxy SVCB was NODATA'd")
+	if r.RouteOutbound(q) || len(back) != before+1 {
+		t.Fatal("manual proxy SVCB was tunnelled instead of NODATA under block")
 	}
 
 	// A private resolver and a manual-CIDR resolver do not leak
@@ -1674,9 +1701,12 @@ func TestAndroidPureV6(t *testing.T) {
 	streams := newStreamRouter(&recordingInjector{}, true, false)
 	streams.setOpener(opener)
 	streams.dnsAskAddr = netip.MustParseAddrPort("[2606:4700:4700::1111]:53")
+	var backMu sync.Mutex
 	streams.toApps = func(pkt []byte) error {
 		if r.RouteInbound(pkt) {
+			backMu.Lock()
 			*back = append(*back, append([]byte(nil), pkt...))
+			backMu.Unlock()
 		}
 		return nil
 	}
@@ -1686,9 +1716,17 @@ func TestAndroidPureV6(t *testing.T) {
 		t.Fatal("pure-v6: tunnel DNS went packet-form")
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for len(*back) == 0 && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		backMu.Lock()
+		n := len(*back)
+		backMu.Unlock()
+		if n > 0 {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
+	backMu.Lock()
+	defer backMu.Unlock()
 	opener.mu.Lock()
 	opened := append([]string(nil), opener.opened...)
 	opener.mu.Unlock()

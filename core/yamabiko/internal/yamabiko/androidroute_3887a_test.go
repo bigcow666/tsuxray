@@ -71,15 +71,14 @@ func proxyRouter3887(t *testing.T) (*androidRouter, *lockedInjector, *lockedPkts
 	return r, engine, back
 }
 
+// learnProxyV6 used to learn 2001:db8::9 from a retained
+// manual proxy AAAA; 3893 closed that retention under block,
+// so the HE gate is exercised through the fixture's explicit
+// manual CIDR proxy range (2001:db8:1::/48) instead, which
+// still tunnels under block. Kept as a no-op seam so the
+// gate test below reads as before.
 func learnProxyV6(t *testing.T, r *androidRouter) {
 	t.Helper()
-	q := udpPacket(tunSrc, "8.8.8.8", 53102, 53, androidDNSQuestion(12, "www.proxy.example", 28))
-	r.RouteOutbound(q) // datagram ask: handled by the stream router
-	if dstOf(q) != "1.1.1.1" {
-		t.Fatal("manual proxy AAAA not tunnelled")
-	}
-	r.RouteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53102,
-		dnsAnswer6(12, "www.proxy.example", 300, "2001:db8::9")))
 }
 
 // An unproven v6 candidate must not win Happy Eyeballs by local
@@ -92,14 +91,14 @@ func TestAndroidHEUnprovenV6Held(t *testing.T) {
 	r, engine, back := proxyRouter3887(t)
 	learnProxyV6(t, r)
 
-	if r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41020, 443, tcpSYN)) {
+	if r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8:1::9", 41020, 443, tcpSYN)) {
 		t.Fatal("unproven v6 SYN went packet-form")
 	}
 	if engine.len() != 0 {
 		t.Fatal("unproven v6 SYN reached the stream engine at once (local SYN-ACK wins HE)")
 	}
 	// A retransmitted SYN of the held flow must not slip past.
-	r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41020, 443, tcpSYN))
+	r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8:1::9", 41020, 443, tcpSYN))
 	if engine.len() != 0 {
 		t.Fatal("held flow retransmit slipped past the hold")
 	}
@@ -112,8 +111,8 @@ func TestAndroidHEUnprovenV6Held(t *testing.T) {
 	}
 
 	// Data back over tunnel v6 proves the egress: no more hold.
-	r.RouteInbound(tcp6DataPacket("2001:db8::9", "fd00::2", 443, 41020, tcpACK|0x08, []byte("x")))
-	if r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41021, 443, tcpSYN)) {
+	r.RouteInbound(tcp6DataPacket("2001:db8:1::9", "fd00::2", 443, 41020, tcpACK|0x08, []byte("x")))
+	if r.RouteOutbound(tcp6Packet("fd00::2", "2001:db8:1::9", 41021, 443, tcpSYN)) {
 		t.Fatal("proven v6 SYN went packet-form")
 	}
 	if engine.len() != 2 {
@@ -124,7 +123,7 @@ func TestAndroidHEUnprovenV6Held(t *testing.T) {
 	// refused in place (RST back), not held and re-dialled.
 	r2, engine2, back2 := proxyRouter3887(t)
 	learnProxyV6(t, r2)
-	r2.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41030, 443, tcpSYN))
+	r2.RouteOutbound(tcp6Packet("fd00::2", "2001:db8:1::9", 41030, 443, tcpSYN))
 	deadline = time.Now().Add(3 * time.Second)
 	for engine2.len() == 0 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
@@ -132,9 +131,9 @@ func TestAndroidHEUnprovenV6Held(t *testing.T) {
 	if engine2.len() != 1 {
 		t.Fatalf("held SYN never released (bad-mark setup): %d", engine2.len())
 	}
-	r2.RouteInbound(tcp6Packet("2001:db8::9", "fd00::2", 443, 41030, tcpRST|tcpACK))
+	r2.RouteInbound(tcp6Packet("2001:db8:1::9", "fd00::2", 443, 41030, tcpRST|tcpACK))
 	before := back2.len()
-	if r2.RouteOutbound(tcp6Packet("fd00::2", "2001:db8::9", 41031, 443, tcpSYN)) {
+	if r2.RouteOutbound(tcp6Packet("fd00::2", "2001:db8:1::9", 41031, 443, tcpSYN)) {
 		t.Fatal("bad v6 SYN went packet-form")
 	}
 	if engine2.len() != 1 {
@@ -179,7 +178,7 @@ func TestAndroidHEPureV6HoldsV4(t *testing.T) {
 }
 
 // qtypeOpener answers datagram asks by question type, counting
-// asks per type, so prefetch/cache behaviour is observable.
+// asks per type, so ask/cache behaviour is observable.
 type qtypeOpener struct {
 	mu    sync.Mutex
 	asks  map[uint16]int
@@ -247,12 +246,18 @@ func (f *qtypeFlow) ReadDatagram() ([]byte, error) {
 func (f *qtypeFlow) SetReadDeadline(time.Time) error { return nil }
 func (f *qtypeFlow) Close() error                    { return nil }
 
-// A manual proxy name asked serially (A, then AAAA, then SVCB)
-// must not pay a tunnel RTT per type: the first question
-// prefetches its siblings in parallel and the serial followers
-// are answered from the cache in place.
-func TestAndroidProxyNameSerialDNSCached(t *testing.T) {
+// A manual proxy name asked serially (A, then AAAA, then SVCB):
+// since 3894 the first question no longer prefetches its
+// siblings in parallel, so each serial follower asks over the
+// tunnel for itself exactly once; a repeat ask of a type
+// actually asked is answered from the cache in place.
+func TestAndroidProxyNameSerialDNSNoPrefetch(t *testing.T) {
 	r, _, back := proxyRouter3887(t)
+	// Under block the AAAA/SVCB followers are NODATA'd before
+	// the cache since 3893; the cache serving path remains
+	// for route.ipv6=tunnel (and pure-v6/direct), so exercise
+	// it there.
+	r.ipv6 = routeIPv6Tunnel
 	opener := &qtypeOpener{ttl: 300}
 	r.streams.setOpener(opener)
 	r.streams.toApps = func(pkt []byte) error {
@@ -265,39 +270,54 @@ func TestAndroidProxyNameSerialDNSCached(t *testing.T) {
 		return udpPacket(tunSrc, "8.8.8.8", sport, 53, androidDNSQuestion(id, "www.proxy.example", qtype))
 	}
 	r.RouteOutbound(q(1, 1, 53200)) // A first, as a serial resolver asks
+	time.Sleep(400 * time.Millisecond)
+	if opener.count(1) != 1 || opener.count(28) != 0 || opener.count(65) != 0 {
+		t.Fatalf("siblings prefetched: A asks=%d AAAA asks=%d SVCB asks=%d, want 1/0/0",
+			opener.count(1), opener.count(28), opener.count(65))
+	}
+	// Serial AAAA asks for itself: one tunnel ask, answer back.
+	before := back.len()
+	r.RouteOutbound(q(2, 28, 53201))
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) &&
-		(opener.count(28) == 0 || opener.count(65) == 0) {
+	for back.len() == before && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
-	if opener.count(28) == 0 || opener.count(65) == 0 {
-		t.Fatalf("siblings not prefetched in parallel: AAAA asks=%d SVCB asks=%d",
-			opener.count(28), opener.count(65))
-	}
-	// Give the prefetches a moment to land in the cache.
-	time.Sleep(50 * time.Millisecond)
-	before := back.len()
-	r.RouteOutbound(q(2, 28, 53201)) // serial AAAA: local answer, no new ask
 	if opener.count(28) != 1 {
-		t.Fatalf("serial AAAA paid a second tunnel ask: %d", opener.count(28))
+		t.Fatalf("serial AAAA tunnel asks=%d, want its own 1", opener.count(28))
 	}
 	if back.len() != before+1 {
-		t.Fatal("serial AAAA not answered in place from cache")
+		t.Fatal("serial AAAA answer not delivered")
+	}
+	// Repeat AAAA: answered in place from the actually-asked
+	// cache, no second tunnel ask, asker's ID kept.
+	time.Sleep(50 * time.Millisecond)
+	before = back.len()
+	r.RouteOutbound(q(5, 28, 53205))
+	if opener.count(28) != 1 {
+		t.Fatalf("repeat AAAA paid a second tunnel ask: %d", opener.count(28))
+	}
+	if back.len() != before+1 {
+		t.Fatal("repeat AAAA not answered in place from cache")
 	}
 	msg := back.at(back.len() - 1)[28:]
-	if binary.BigEndian.Uint16(msg) != 2 {
-		t.Fatalf("cached AAAA answer id=%d, want the asker's 2", binary.BigEndian.Uint16(msg))
+	if binary.BigEndian.Uint16(msg) != 5 {
+		t.Fatalf("cached AAAA answer id=%d, want the asker's 5", binary.BigEndian.Uint16(msg))
 	}
 	if _, _, addrs, ok := parseDNSResponse(msg); !ok || len(addrs) != 1 || addrs[0].addr.String() != "2001:db8::9" {
 		t.Fatalf("cached AAAA answer wrong: %v %v", addrs, ok)
 	}
+	// Serial SVCB likewise asks for itself once.
 	before = back.len()
-	r.RouteOutbound(q(3, 65, 53202)) // serial SVCB likewise
+	r.RouteOutbound(q(3, 65, 53202))
+	deadline = time.Now().Add(3 * time.Second)
+	for back.len() == before && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
 	if opener.count(65) != 1 {
-		t.Fatalf("serial SVCB paid a second tunnel ask: %d", opener.count(65))
+		t.Fatalf("serial SVCB tunnel asks=%d, want its own 1", opener.count(65))
 	}
 	if back.len() != before+1 {
-		t.Fatal("serial SVCB not answered in place from cache")
+		t.Fatal("serial SVCB answer not delivered")
 	}
 }
 
