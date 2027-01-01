@@ -28,6 +28,8 @@ transport = "udp"           # udp | faketcp | faketcp-auto
 # look      = "quic"        # in the obfuscation's place (set [obfs] enabled = false): open as a
 # look-name = "www.example.org"  # browser's HTTP/3 handshake to this site; nothing is set at the server.
                             # Several, with commas: one that the network lets through is used. None: chosen
+# server-ports = [443, 8443]  # go to these UDP ports of the servers alone, and to all of them: a network may let a site's
+                            # name through at some and not at others. Left out: any that a server has
 # renew-flows = false       # with a look: make the session anew when the network cuts a connection, and do not go on by another
 
 # paths = 4                 # sockets to the server, each a path with its own source port: TCP as

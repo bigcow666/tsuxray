@@ -191,27 +191,28 @@ class CoreLauncher {
 
   /// Where the configuration at [configPath] says yamabiko answers
   /// (`control`): `unix:PATH`, PATH taken from the configuration's directory
-  /// where it is relative, as yamabiko takes it, or `http://ADDRESS`. Null
-  /// where it names none.
+  /// where it is relative, as yamabiko takes it, or `http://ADDRESS`; where it
+  /// says nothing, `yamabiko.sock` beside it. Null where there is to be none.
   static String? controlIn(String toml, String configPath, {bool? windows}) {
     final onWindows = windows ?? Platform.isWindows;
+    var addr = 'unix:yamabiko.sock';
     for (final raw in toml.split('\n')) {
       final line = raw.trim();
       if (line.startsWith('[')) break; // the key is a top-level one
       final m = RegExp(r'''^control\s*=\s*["']([^"']*)["']''').firstMatch(line);
       if (m == null) continue;
-      final addr = m.group(1)!.trim();
-      if (addr.isEmpty) return null;
-      if (!addr.startsWith('unix:')) return 'http://$addr';
-      final path = addr.substring(5);
-      final absolute = onWindows
-          ? RegExp(r'^([A-Za-z]:)?[\\/]').hasMatch(path)
-          : path.startsWith('/');
-      if (absolute) return addr;
-      final sep = onWindows ? r'\' : '/';
-      return 'unix:${_dirOf(configPath, sep)}$sep$path';
+      addr = m.group(1)!.trim();
+      break;
     }
-    return null;
+    if (addr.isEmpty) return null;
+    if (!addr.startsWith('unix:')) return 'http://$addr';
+    final path = addr.substring(5);
+    final absolute = onWindows
+        ? RegExp(r'^([A-Za-z]:)?[\\/]').hasMatch(path)
+        : path.startsWith('/');
+    if (absolute) return addr;
+    final sep = onWindows ? r'\' : '/';
+    return 'unix:${_dirOf(configPath, sep)}$sep$path';
   }
 
   /// Whether a configuration makes yamabiko create a network adapter, which is

@@ -211,7 +211,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			for _, st := range l.Paths() {
 				if st.Dead && mw.stateOf(st.ID) == nil { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
 					l.PathAnew(st.ID)
-					_ = c.drawFlow(l, mw, st.ID, places[0], true)
+					_ = c.drawFlow(l, mw, st.ID, places[0], c.cfg().on(true))
 				}
 			}
 		}
@@ -405,11 +405,13 @@ func (c *Client) goStraight(l *link.Link, mw *multiWire, now time.Time) (again t
 	return again
 }
 
-// tryFlow gives path a flow to to. An address this host has no way to takes no
-// trial again.
+// tryFlow gives path a flow to to, and those after it go there as well. An address this
+// host has no way to takes no trial again.
 func (c *Client) tryFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, places []netip.AddrPort) bool {
 	e := &c.exp
-	if err := c.drawFlow(l, mw, path, to, false); err != nil {
+	cfg := c.cfg().on(false)
+	cfg.Ports = nil
+	if err := c.drawFlow(l, mw, path, to, cfg); err != nil {
 		c.cfg().logf("path %d: a flow to %v: %v", path, to, err)
 		for _, p := range places {
 			e.dead[p] = e.dead[p] || p.Addr() == to.Addr()
@@ -435,6 +437,23 @@ func (c Config) also(server *net.UDPAddr) []netip.AddrPort {
 	})
 }
 
+// ports is Ports, for a server that is reached by its own.
+func (c Config) ports() []uint16 {
+	if c.further != nil {
+		return nil
+	}
+	return c.Ports
+}
+
+// holds is the ways to a server that have a flow each from the start: those, and each of the ports that alone the client goes to.
+func (c Config) holds(server *net.UDPAddr) []netip.AddrPort {
+	at := c.also(server)
+	for _, port := range c.ports() {
+		at = append(at, netip.AddrPortFrom(placeAt(server).Addr(), port))
+	}
+	return at
+}
+
 // holdEach opens a flow to each further way to the server that has none, unless
 // one to it has died; and lets go those by nodes that are a way no longer.
 func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) {
@@ -442,13 +461,17 @@ func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) 
 	c.mu.Lock()
 	began := c.began
 	c.mu.Unlock()
-	also := slices.DeleteFunc(c.cfg().also(c.currentServer()), func(a netip.AddrPort) bool { return a == began })
+	server := c.currentServer()
+	own := placeAt(server).Addr()
+	also := slices.DeleteFunc(c.cfg().holds(server), func(a netip.AddrPort) bool { return a == began })
 	maps.DeleteFunc(e.kept, func(p uint8, one bool) bool { return one && !slices.Contains(also, e.places[p]) })
 	for _, a := range also {
 		at := slices.DeleteFunc(slices.Clone(places), func(p netip.AddrPort) bool {
 			return p.Addr() != a.Addr() || a.Port() != 0 && p != a || e.dead[p]
 		})
-		if len(at) == 0 || slices.ContainsFunc(slices.Collect(maps.Keys(e.kept)), func(p uint8) bool { return e.places[p].Addr() == a.Addr() }) {
+		if len(at) == 0 || slices.ContainsFunc(slices.Collect(maps.Keys(e.kept)), func(p uint8) bool {
+			return e.places[p].Addr() == a.Addr() && (a.Port() == 0 || a.Addr() != own || e.places[p] == a)
+		}) {
 			continue
 		}
 		path, ok := l.SparePath()
@@ -478,6 +501,9 @@ func (e *explorer) lost(l *link.Link) (path uint8, ok bool) {
 // places is where a flow to server may go: any of its ports, at any of its
 // addresses, and what forwards to it.
 func (c Config) places(server *net.UDPAddr, ports []uint16) []netip.AddrPort {
+	if own := c.ports(); own != nil {
+		ports = own
+	}
 	var out []netip.AddrPort
 	at := c.also(server)
 	if c.further == nil {
@@ -564,14 +590,13 @@ func pct(loss float64, known bool) string {
 	return fmt.Sprintf("%.1f %%", 100*loss)
 }
 
-// drawFlow gives a path a new flow to one of the server's places, under TCP
-// headers or, where the transport is auto, not. The server learns it from the
-// first packet that authenticates on it.
-func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, underTCP bool) error {
-	cfg := c.cfg().on(underTCP)
+// drawFlow gives a path a new flow to one of the server's places, by cfg. The server
+// learns it from the first packet that authenticates on it.
+func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, cfg Config) error {
 	c.mu.Lock()
-	cfg.server, cfg.nth = placeAt(c.servers[c.serverIdx]), c.nth
+	cfg.server, cfg.nth, cfg.from = placeAt(c.servers[c.serverIdx]), c.nth, c.wayOut
 	c.mu.Unlock()
+	cfg.kind = cfg.kindTo(to.Addr(), cfg.from)
 	w, err := cfg.openFlow(net.UDPAddrFromAddrPort(to), l, path, c.cfg().obf)
 	if err != nil {
 		l.FreePath(path)

@@ -172,15 +172,15 @@ public class MainActivity extends Activity {
                 : android.R.style.Theme_Material_Light_Dialog_Alert;
     }
     private static final String[] RULE_MODES = {"国内直连", "全局代理", "全局直连"};
-    // IPv6 三档: 0 自动 (全部禁走代理的 IPv6 逼回 IPv4, 对齐
-    // v2rayNG 默认关 IPv6; 普通节点放行时 TG 等硬编码 IPv6 DC
-    // 经代理拨 IPv6 易卡住预加载/自动播)
-    // 1 禁止 (全部公网 IPv6 拒绝, 逼回 IPv4)
-    // 2 允许 (300.04: route.ipv6=tunnel, IPv6 走隧道, 服务端须
-    // 300.04 且带隧道 IPv6; 普通节点真允许走代理, 纯 v6 可连)
+    // IPv6 三档: 集成模式自动(0)与禁止(1)同为
+    // route.ipv6=block 逼回 IPv4, 无差别; 两者区别只在
+    // 普通节点全局直连时 (禁止仍拒字面 IPv6, 自动放行直连)。
+    // 2 允许: 集成 route.ipv6=tunnel 走隧道 (服务端须带
+    // 隧道 IPv6), 普通节点真允许走代理。direct 不在三档内,
+    // 只能节点高级参数 route.ipv6=direct 写 (日志显示来源)。
     // 旧 2 允许直连 (direct) 与旧 3 隧道都迁到新 2 允许。
     private static final String[] IPV6_MODES =
-            {"自动 (逼回 IPv4)", "禁止 (全部逼回 IPv4)",
+            {"自动 (集成=block逼回IPv4)", "禁止 (集成=block逼回IPv4)",
                     "允许 (IPv6 走代理/隧道)"};
 
     static int migrateIpv6Mode(int v) {
@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
             {"cipher", "scy"}};
 
     // Core versions baked in at build time.
-    private static final String VER_TSUBASA = "tsubasa (313.90)";
+    private static final String VER_TSUBASA = "tsubasa (" + Diagnostics.CORE_VERSION + ")";
     private static final String VER_XRAY_BUILTIN = "v26.12.22";
     private static final String VER_HEV = "hev-socks5-tunnel 2.21.0";
     // 直连 DNS 默认走阿里 DoH: IP 形式免引导解析, 路由规则指定 direct 出口。
@@ -556,8 +556,8 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.8 (" + Diagnostics.INTERNAL_BUILD
-                + " · 核心 313.90)");
+        LogBus.add("[版本] TsuXray 0.2.0.9 (" + Diagnostics.INTERNAL_BUILD
+                + " · 核心 " + Diagnostics.CORE_VERSION + ")");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
         // geodata 基准时间: 首装/老用户升级首次运行记为当前,
@@ -769,7 +769,7 @@ public class MainActivity extends Activity {
         TextView sub = text("抗丢包隧道 · 智能分流", 11, SUB, false);
         headRow.addView(sub);
         page.addView(headRow);
-        TextView coreNote = text("核心 313.90，服务端请同步升级到 313.90（313.43 及以前服务端有密码者可使其停机；旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
+        TextView coreNote = text("核心 " + Diagnostics.CORE_VERSION + "，服务端请同步升级到 " + Diagnostics.CORE_VERSION + "（313.43 及以前服务端有密码者可使其停机；旧服务端可连但速度/新功能需两端同升）", 12, ACCENT, true);
         coreNote.setPadding(dp(4), 0, dp(4), dp(10));
         coreNote.setLineSpacing(0, 1.15f);
         page.addView(coreNote);
@@ -1323,6 +1323,13 @@ public class MainActivity extends Activity {
         dnsProxyInput = input(prefs.getString("dnsProxy", "https://1.1.1.1/dns-query"),
                 "https://1.1.1.1/dns-query");
         dnsCard.addView(dnsProxyInput);
+        TextView dnsNote = text("注意: 上面两个 DNS 只对普通节点 "
+                + "(Xray) 生效; tsubasa 集成模式不生效 (集成核心 "
+                + "DNS 由核心 steering 与下发解析器决定), "
+                + "改这里不会重启集成核心。",
+                12, SUB, false);
+        dnsNote.setPadding(0, dp(4), 0, 0);
+        dnsCard.addView(dnsNote);
 
         LinearLayout ruleCard = card(page, "规则与分应用");
         TextView priorityNote = text("分流优先级 (从高到低, 高的命中就不看低的):\n"
@@ -1343,6 +1350,20 @@ public class MainActivity extends Activity {
         ruleCard.addView(label("IPv6"));
         ipv6Spinner = spinner(IPV6_MODES, ipv6ModePref());
         ruleCard.addView(ipv6Spinner);
+        TextView ipv6Note = text("集成模式自动与禁止同为 "
+                + "route.ipv6=block; 区别只在普通节点全局直连时 "
+                + "(禁止仍拒字面 IPv6, 自动放行物理直连)。"
+                + "direct 不在三档内, 只能在节点高级参数写 "
+                + "route.ipv6=direct, 启动日志会显示实际生效值与来源。"
+                + "全局直连+集成时 IPv6 走物理直连, block 拦截不成立。"
+                + "纯 IPv6 服务端 (无 IPv4 出口) 逼回 IPv4 后, "
+                + "IPv4 目的地经服务端可能不可达, 需服务端 "
+                + "NAT64/DNS64 或允许档走隧道 IPv6; 不自动改档位, "
+                + "可在节点编辑标记纯 IPv6 (标记后强制 tunnel, "
+                + "纯 IPv4 站仍打不开)。",
+                12, SUB, false);
+        ipv6Note.setPadding(0, dp(4), 0, dp(4));
+        ruleCard.addView(ipv6Note);
         smartDnsSwitch = switchRow(ruleCard,
                 "智能判断 / 智能 DNS (默认关, 连接失败请关闭此项; 优先级 ③ 最低, 只在国内直连档兜底: 国内域名国内解析、未知域名隧道探针分类)",
                 prefs.getBoolean("smartDns", false));
@@ -3431,6 +3452,15 @@ public class MainActivity extends Activity {
             });
         }
         editNote(tunnelForm, "默认关; 开后 UDP 只发一次不进 FEC。");
+        // 纯 IPv6 服务端标记: 服务端只有 IPv6、无 IPv4 出口
+        // 时开; 强制 route.ipv6=tunnel, 纯 IPv4 站打不开。
+        Switch nodePureV6Switch = switchRow(tunnelForm,
+                "纯 IPv6 服务端 (无 IPv4 出口)", nodePureV6(old));
+        styleEditSwitch(nodePureV6Switch);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "开后强制 IPv6 走隧道 (覆盖自动/禁止档), "
+                + "网页走 IPv6, 纯 IPv4 站打不开, 须套 WARP/"
+                + "中转双栈出口/NAT64。双栈服务端不要开。");
         nodeDisguiseSpinner.setOnItemSelectedListener(
                 new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(
@@ -3959,6 +3989,8 @@ public class MainActivity extends Activity {
                         // toast 明说当前不生效, 不静默)。
                         n.put("hello", "tsubasa".equals(type)
                                 && nodeHelloSwitch.isChecked());
+                        n.put("pureV6", "tsubasa".equals(type)
+                                && nodePureV6Switch.isChecked());
                         JSONObject cleanParams = n.optJSONObject("params");
                         if (cleanParams != null) {
                             cleanParams.remove("also");
@@ -4013,15 +4045,17 @@ public class MainActivity extends Activity {
                             if (disguise == 1 || disguise == 3) {
                                 adv.put("look", disguise == 3
                                         ? "tls" : "quic");
-                                String ln = nodeLookNameEdit.getText()
-                                        .toString().trim();
+                                String ln = ImportPolicy.normalizeSni(
+                                        nodeLookNameEdit.getText()
+                                                .toString());
                                 if (ln.isEmpty())
                                     adv.remove("look-name");
                                 else adv.put("look-name", ln);
                             } else {
                                 adv.remove("look");
-                                String ln = nodeLookNameEdit.getText()
-                                        .toString().trim();
+                                String ln = ImportPolicy.normalizeSni(
+                                        nodeLookNameEdit.getText()
+                                                .toString());
                                 if (!ln.isEmpty())
                                     adv.put("look-name", ln);
                             }
@@ -4041,6 +4075,15 @@ public class MainActivity extends Activity {
                                                 "look", "").trim()));
                         String advWarn = advTomlText.isEmpty() ? ""
                                 : validateAdvToml(advTomlText, adv);
+                        {
+                            java.util.List<String> notes9 =
+                                    advTomlNormalizeNotes(
+                                            advTomlHolder[0].trim());
+                            if (!notes9.isEmpty())
+                                advWarn = (advWarn.isEmpty() ? ""
+                                        : advWarn + "; ")
+                                        + String.join("; ", notes9);
+                        }
                         // TOML via-password 迁移生效: 整份官方
                         // 配置粘贴的链密码进 params.via (编辑框
                         // 为空时采用, 不静默不开), TOML 里剥掉
@@ -5997,13 +6040,44 @@ public class MainActivity extends Activity {
                         + " 条 (优先于模式), 智能 DNS "
                         + (prefs.getBoolean("smartDns", false) ? "开" : "关"));
             } catch (Exception ignored) {}
-            LogBus.add("IPv6: 集成配置 route.ipv6="
-                    + (ipv6Mode == 2
-                            ? "tunnel (允许, 走隧道, 须 300.04+ 服务端)"
-                            : "block (自动/禁止, 隧道内拒绝逼回 IPv4)"));
+            // 日志真值: 打实际生效 route.ipv6 + 来源 (节点
+            // adv/粘贴覆盖优先于 App 档位), 不只按档位打印。
+            String[] eff6 = effectiveRouteIpv6WithSource(n);
+            String family6 = ImportPolicy.serverFamily(hostOf(server));
+            LogBus.add("IPv6: 集成配置 route.ipv6=" + eff6[0]
+                    + " (来源: " + eff6[1]
+                    + ", App档位=" + IPV6_MODES[ipv6Mode]
+                    + ", 服务端地址族=" + family6
+                    + ", 纯IPv6标记=" + (nodePureV6(n) ? "开" : "关")
+                    + ")"
+                    + ("direct".equals(eff6[0])
+                            ? " direct 仅高级参数可写, IPv6 走物理直连"
+                            : ""));
+            if (ruleMode == 2)
+                LogBus.add("IPv6 警告: 全局直连 (android.mode=direct) "
+                        + "下 IPv6 走物理直连引擎, route.ipv6="
+                        + eff6[0] + " 的拦截/隧道不成立");
+            if (nodePureV6(n)) {
+                LogBus.add("IPv6 警告: "
+                        + ImportPolicy.pureV6MarkedWarning());
+            } else {
+                String pureWarn = ImportPolicy.pureV6Warning(
+                        family6, eff6[0]);
+                if (!pureWarn.isEmpty())
+                    LogBus.add("IPv6 警告: " + pureWarn
+                            + " (服务端无IPv4出口请在节点编辑"
+                            + "标记纯IPv6)");
+            }
         } else {
-            LogBus.add(ipv6LogLine(ipv6ModePref(),
-                    "tsubasa".equals(type)));
+            int ruleMode = Math.min(2, Math.max(0,
+                    prefs.getInt("ruleMode", 0)));
+            String family6 = ImportPolicy.serverFamily(hostOf(server));
+            LogBus.add(ipv6LogLine(ipv6ModePref(), ruleMode)
+                    + ", 服务端地址族=" + family6);
+            String pureWarn = ImportPolicy.pureV6Warning(family6,
+                    ipv6ModePref() == 2 ? "tunnel" : "block");
+            if (!pureWarn.isEmpty())
+                LogBus.add("IPv6 警告: " + pureWarn);
             LogBus.add("普通节点内部端口随机: Xray 入站 " + specXrayPort
                     + ", IPv6 改写 " + specV6Port
                     + " (用户 SOCKS " + portNum + " 不变)");
@@ -6019,6 +6093,7 @@ public class MainActivity extends Activity {
                     + " (transport=" + effectiveTransport(n)
                     + ", control paths 数组长度可核对)"
                     + advSummaryBits(n));
+            LogBus.add(renewPortsSummary(n));
             if (viaOn(n))
                 LogBus.add("中转: 官方加密链, 服务器地址是第一台"
                         + "中转机, MTU " + viaTunMtu(n)
@@ -6083,6 +6158,8 @@ i.putExtra("integrated", tsu);
         i.putExtra("tunAddr", tsu ? nodeTunAddr(sel) : "10.9.0.2");
         i.putExtra("ipv6Tunnel", tsu
                 && "tunnel".equals(effectiveRouteIpv6(sel)));
+        i.putExtra("ipv6Effective", tsu
+                ? effectiveRouteIpv6(sel) : "block");
         LogBus.add("分应用传参: appMode=" + appModeVal
                 + " (" + APP_MODES[Math.max(0, Math.min(2, appModeVal))]
                 + "), 名单 " + (bypassList == null || bypassList.isEmpty()
@@ -6593,16 +6670,19 @@ i.putExtra("integrated", tsu);
                 + (advTomlHasKey(node, "streams.http3") ? ""
                         : "http3 = false\n")
                 + advLines(node, "streams")
-                // IPv6 档位映射: 允许=tunnel (300.04 走隧道),
-                // 自动/禁止=block (隧道内拒绝逼回 IPv4);
-                // 改档保留重启。
+                // IPv6 档位映射: 允许=tunnel, 自动/禁止同为
+                // block。pref 行条件与 effective 共用判定:
+                // 来源是 App 档位才写 pref 行 (legacy adv 不
+                // 生效、粘贴空值视为未写都走这里), 来源是
+                // 粘贴/adv 时由那两处写出, 不重复不打架。
                 + (integrated
                         ? "\n[route]\n"
-                                + (advVal(node, "route.ipv6").isEmpty()
-                        && !advTomlHasKey(node, "route.ipv6")
+                                + (("App档位".equals(
+                                        effectiveRouteIpv6WithSource(
+                                                node)[1])
+                                        || nodePureV6(node))
                                         ? "ipv6 = \""
-                                                + (ipv6ModePref() == 2
-                                                        ? "tunnel" : "block")
+                                                + effectiveRouteIpv6(node)
                                                 + "\"\n"
                                         : "")
                                 + advLines(node, "route")
@@ -6636,6 +6716,11 @@ i.putExtra("integrated", tsu);
     private String androidSection(String androidMode, JSONObject node) {
         StringBuilder sb = new StringBuilder();
         sb.append("\n[android]\nmode = \"").append(androidMode).append("\"\n");
+        if (nodePureV6(node)) {
+            // 纯 IPv6 服务端: 核心据此保留 AAAA、隧道 DNS 问
+            // v6 解析器、强制 IPv6 进隧道 (3886)。
+            sb.append("pure-v6 = true\n");
+        }
         java.util.List<ManualRule> rules = manualRules();
         if (!rules.isEmpty()) {
             sb.append("rules = [");
@@ -6746,11 +6831,21 @@ i.putExtra("integrated", tsu);
         return rules.toString();
     }
 
-    static String ipv6LogLine(int ipv6Mode, boolean tsubasa) {
+    // 普通节点 IPv6 日志行: 与 buildRules 实际规则一致,
+    // 全局直连组合单独明说 (自动放行直连/禁止仍拒绝)。
+    static String ipv6LogLine(int ipv6Mode, int ruleMode) {
         ipv6Mode = migrateIpv6Mode(ipv6Mode);
-        if (ipv6Mode == 1) return "IPv6: 禁止, 域名底层改写 IPv4, 字面 IPv6 拒绝";
-        if (ipv6Mode == 2) return "IPv6: 允许, 普通节点 IPv6 走代理 (纯 v6 站可连)";
-        return "IPv6: 自动, 域名底层改写 IPv4, 字面 IPv6 拒绝 (对齐 v2rayNG 默认关 IPv6)";
+        if (ipv6Mode == 2)
+            return "IPv6: 允许, 普通节点 IPv6 走代理 (纯 v6 站可连)";
+        if (ruleMode == 2 && ipv6Mode == 1)
+            return "IPv6: 禁止+全局直连, 字面 IPv6 仍拒绝逼回 IPv4";
+        if (ruleMode == 2)
+            return "IPv6: 自动+全局直连, IPv6 走物理直连不逼回 IPv4 "
+                    + "(要全部逼回请改禁止档)";
+        if (ipv6Mode == 1)
+            return "IPv6: 禁止, 域名底层改写 IPv4, 字面 IPv6 拒绝";
+        return "IPv6: 自动, 域名底层改写 IPv4, 字面 IPv6 拒绝 "
+                + "(与禁止同为逼回 IPv4, 区别只在全局直连时)";
     }
 
     private void writeXrayConfig(int socksPort, JSONObject node,
@@ -7280,6 +7375,32 @@ i.putExtra("integrated", tsu);
             }
             String full = section.isEmpty() ? key : section + "." + key;
             if ("cc.compete".equals(full)) continue; // 死参数不写出
+            // 归一剥离 (导入时已明说, 这里保证生成配置真值):
+            // route.ipv6="" 视为未写 (不与 effective/pref 行
+            // 打架致核心校验失败); look-name="auto" 不是
+            // 主机名, 剥掉=自动选站; hop 端口段核心不认时长
+            // 外形态, 剥掉; NAT64/DNS64 前缀键 App/核心不认,
+            // 剥掉不装生效 (服务端 NAT64 须服务端配置)。
+            {
+                String dv0 = ViaGuard.decodeValue(
+                        line.substring(eq + 1));
+                String v0 = dv0 == null ? "" : dv0.trim();
+                boolean drop = ImportPolicy.isNat64Key(full)
+                        || ("route.ipv6".equals(full) && v0.isEmpty())
+                        || ("look-name".equals(full)
+                                && "auto".equalsIgnoreCase(v0))
+                        || ("hop".equals(full)
+                                && ImportPolicy.isHopPortRange(v0));
+                if (drop) {
+                    depth = Math.max(0, tomlBracketDelta(
+                            line.substring(eq + 1)));
+                    if (depth > 0) {
+                        cur = new StringBuilder();
+                        curKey = "\0drop";
+                    }
+                    continue;
+                }
+            }
             // streams.http3 粘贴保留: 粘贴 true=放行, 否则官方 VN。
             // 粘贴的 obfs.prefix=tls 同样删 (313.33 迁移)。
             if ("obfs.prefix".equals(full)) {
@@ -7489,6 +7610,13 @@ i.putExtra("integrated", tsu);
             if (advTomlHasKey(node, key)) continue;
             String v = advVal(node, key);
             if (v.isEmpty()) continue;
+            // hop 端口段存量值不写配置 (核心 hop 只认时长)。
+            if ("hop".equals(key) && ImportPolicy.isHopPortRange(v))
+                continue;
+            // 纯 IPv6 标记强制 tunnel: adv route.ipv6 不写出,
+            // 只写 pref 行 tunnel, 不重复不打架。
+            if ("route.ipv6".equals(key) && nodePureV6(node))
+                continue;
             if ("paths".equals(key)) v = clampPathsValue(v);
             // look=tls 保留不迁移 (官版档, 只配 faketcp,
             // 联动校验统一拦); transport 由节点表单单写。
@@ -7535,6 +7663,39 @@ i.putExtra("integrated", tsu);
     // 这里只拦格式坏行与明显坏值 (开关键非 true/false、transport
     // 非官方值), 保存/导入时就报, 不等核心启动才失败。
     // adv 参数保留兼容旧调用, 不再参与冲突判断。
+    // 高级 TOML 归一剥离项明说清单 (normalizeAdvToml 会剥):
+    // NAT64/DNS64 键、hop 端口段、look-name=auto、
+    // route.ipv6 空值。只打键名不打值 (脱敏)。
+    private static java.util.List<String> advTomlNormalizeNotes(
+            String toml) {
+        java.util.List<String> notes = new ArrayList<>();
+        if (toml == null) return notes;
+        String sec = "";
+        for (String raw : toml.split("\n")) {
+            String line = raw.trim();
+            String sn = tomlSectionName(line);
+            if (sn != null) { sec = sn; continue; }
+            int eq = line.indexOf('=');
+            if (eq <= 0) continue;
+            String k = line.substring(0, eq).trim();
+            String full = sec.isEmpty() ? k : sec + "." + k;
+            String v = ViaGuard.decodeValue(line.substring(eq + 1));
+            String vv = v == null ? "" : v.trim();
+            if (ImportPolicy.isNat64Key(full))
+                notes.add("NAT64/DNS64 前缀键 " + full
+                        + " App 不认已忽略");
+            else if ("hop".equals(full)
+                    && ImportPolicy.isHopPortRange(vv))
+                notes.add("hop 端口段已忽略 (只认时长)");
+            else if ("look-name".equals(full)
+                    && "auto".equalsIgnoreCase(vv))
+                notes.add("look-name=auto 已按自动选站");
+            else if ("route.ipv6".equals(full) && vv.isEmpty())
+                notes.add("route.ipv6 空值视为未写, 按 adv/App档位生效");
+        }
+        return notes;
+    }
+
     private static String validateAdvToml(String toml) throws Exception {
         return validateAdvToml(toml, null);
     }
@@ -7556,7 +7717,7 @@ i.putExtra("integrated", tsu);
             "apps.enabled", "apps.smart-dns", "apps.direct",
             "apps.smart", "apps.proxy", "transport", "let-in",
             "socks-listen", "reorder", "reorder-hold",
-            "reorder-depth", "paths",
+            "reorder-depth", "paths", "renew-flows", "server-ports",
             "subscription.url", "subscription.updated",
             "subscription.nodes", "names.enabled", "names.auto",
             "names.domestic", "names.probe", "names.subnet",
@@ -7759,6 +7920,7 @@ i.putExtra("integrated", tsu);
             case "apps.enabled": case "names.enabled":
             case "names.auto": case "names.remember":
             case "gateway.enabled": case "fec.harq":
+            case "renew-flows":
                 if (!val.equals("true") && !val.equals("false"))
                     throw new Exception("高级 TOML " + full
                             + " 须填 true/false: " + v);
@@ -7932,6 +8094,23 @@ i.putExtra("integrated", tsu);
     private static String advTomlSections(JSONObject node) {
         if (!advTomlMode(node)) return "";
         String sec = advTomlSplit(node)[1];
+        if (nodePureV6(node)) {
+            // 纯 IPv6 标记强制 tunnel: 粘贴 [route] ipv6 行
+            // 剥掉, 只留 pref 行 tunnel, 不重复键打架。
+            StringBuilder sb = new StringBuilder();
+            String curSec = "";
+            for (String line : sec.split("\n", -1)) {
+                String t = line.trim();
+                String sn = tomlSectionName(t);
+                if (sn != null) curSec = sn;
+                int eq = t.indexOf('=');
+                if ("route".equals(curSec) && eq > 0
+                        && "ipv6".equals(t.substring(0, eq).trim()))
+                    continue;
+                sb.append(line).append('\n');
+            }
+            sec = sb.toString();
+        }
         return sec.trim().isEmpty() ? "" : "\n" + sec;
     }
 
@@ -8291,17 +8470,60 @@ i.putExtra("integrated", tsu);
         return "fd09::" + Integer.toHexString(last);
     }
 
-    // 实际生效 route.ipv6: 粘贴/adv 优先, 没写按 App 档位。
-    // tun-addr 是否带 IPv6 以此为准, 防配置校验互相打架
-    // (tunnel 须双地址, 双地址须 tunnel)。
-    private String effectiveRouteIpv6(JSONObject node) {
-        String v = advTomlMode(node) ? advTomlSectionValue(
+    // 实际生效 route.ipv6 + 来源: 粘贴/adv 优先, 没写按
+    // App 档位 (粘贴空值视为未写, legacy adv 不生效)。
+    // tun-addr 是否带 IPv6、buildConfigToml pref 行、启动
+    // 日志共用这一判定, 防互相打架 (tunnel 须双地址,
+    // 双地址须 tunnel)。
+    private String[] effectiveRouteIpv6WithSource(JSONObject node) {
+        String paste = advTomlMode(node) ? advTomlSectionValue(
                 node, "route.ipv6") : "";
-        if (v.isEmpty() && !advLegacyTomlOnly(node))
-            v = advVal(node, "route.ipv6");
-        v = v.trim().toLowerCase();
-        if (!v.isEmpty()) return v;
-        return ipv6ModePref() == 2 ? "tunnel" : "block";
+        return ImportPolicy.effectiveRouteIpv6(paste,
+                advVal(node, "route.ipv6"),
+                advLegacyTomlOnly(node), ipv6ModePref(),
+                nodePureV6(node));
+    }
+
+    // 纯 IPv6 服务端标记 (节点字段 pureV6, 链接参
+    // x-pure-v6=1): 只对 tsubasa 节点, 标记后 effective
+    // route.ipv6 强制 tunnel。v6 字面主机不自动判定
+    // (双栈机也可用 v6 节点), 须导入带参或编辑手动开。
+    private static boolean nodePureV6(JSONObject n) {
+        return n != null && "tsubasa".equals(nodeType(n))
+                && n.optBoolean("pureV6", false);
+    }
+
+    private String effectiveRouteIpv6(JSONObject node) {
+        return effectiveRouteIpv6WithSource(node)[0];
+    }
+
+    // renew-flows / server-ports 生效值 (3890 诊断): 粘贴优先,
+    // 其次 adv 存量, 都没写明说默认值。renew 默认关是安卓
+    // 嫁接口径 (3877 起, 核心 main.go absent=off), server-ports
+    // 未设=任意服务器端口。只打印不改行为, 免靠推断判选站组
+    // 是否惰性。
+    private static String renewPortsSummary(JSONObject n) {
+        String renew = advTomlMode(n) ? advTomlTopValue(
+                n.optString("advToml", ""), "renew-flows") : "";
+        String renewSrc = "粘贴";
+        if (renew.isEmpty() && !advLegacyTomlOnly(n)) {
+            renew = advVal(n, "renew-flows");
+            renewSrc = "高级参数";
+        }
+        String ports = advTomlMode(n) ? advTomlTopValue(
+                n.optString("advToml", ""), "server-ports") : "";
+        String portsSrc = "粘贴";
+        if (ports.isEmpty() && !advLegacyTomlOnly(n)) {
+            ports = advVal(n, "server-ports");
+            portsSrc = "高级参数";
+        }
+        return "选站诊断: renew-flows="
+                + (renew.isEmpty() ? "false(App默认关)"
+                        : renew.toLowerCase(Locale.ROOT)
+                                + "(" + renewSrc + ")")
+                + " server-ports="
+                + (ports.isEmpty() ? "未设(任意端口)"
+                        : ports + "(" + portsSrc + ")");
     }
 
     private static String advSummaryBits(JSONObject n) {
@@ -8311,10 +8533,37 @@ i.putExtra("integrated", tsu);
             String v = advTomlMode(n) ? advTomlTopValue(
                     n.optString("advToml", ""), k) : "";
             if (v.isEmpty() && !advLegacyTomlOnly(n)) v = advVal(n, k);
+            // hop 端口段不生效 (导入已忽略), 摘要不装生效。
+            if ("hop".equals(k) && ImportPolicy.isHopPortRange(v))
+                continue;
             if (!v.isEmpty()) sb.append(" · ")
                     .append("hop".equals(k) ? "端口跳跃时间" : k)
                     .append("=").append(v);
         }
+        // route.ipv6 节点覆盖一眼可见; 没写明说按 App 档位。
+        {
+            String paste6 = advTomlMode(n)
+                    ? advTomlSectionValue(n, "route.ipv6") : "";
+            String adv6 = advLegacyTomlOnly(n)
+                    ? "" : advVal(n, "route.ipv6");
+            if (nodePureV6(n))
+                sb.append(" · route.ipv6=tunnel(纯IPv6标记强制)");
+            else if (!paste6.trim().isEmpty())
+                sb.append(" · route.ipv6=")
+                        .append(paste6.trim().toLowerCase(Locale.ROOT))
+                        .append("(粘贴)");
+            else if (!adv6.trim().isEmpty())
+                sb.append(" · route.ipv6=")
+                        .append(adv6.trim().toLowerCase(Locale.ROOT))
+                        .append("(高级参数)");
+            else
+                sb.append(" · route.ipv6=按App档位");
+        }
+        if (nodePureV6(n))
+            sb.append(" · 纯IPv6标记(强制tunnel)");
+        else if ("IPv6".equals(ImportPolicy.serverFamily(
+                hostOf(n.optString("server", "")))))
+            sb.append(" · 服务端IPv6");
         String tunAddr = n.optString("tunAddr", "").trim();
         if (!tunAddr.isEmpty() && !"10.9.0.2".equals(tunAddr))
             sb.append(" · 隧道地址=").append(tunAddr);
@@ -8677,6 +8926,12 @@ i.putExtra("integrated", tsu);
         }
     }
 
+    // userinfo (密码/凭据) percent-only 解码: + 是密码本身,
+    // 不是空格; query/备注仍走 urlDecode 表单语义。
+    private static String userinfoDecode(String s) {
+        return ImportPolicy.percentDecode(s);
+    }
+
     private static String b64Decode(String s) throws Exception {
         String t = s.replaceAll("\\s", "").replace('-', '+').replace('_', '/');
         while (t.length() % 4 != 0) t += "=";
@@ -8690,8 +8945,12 @@ i.putExtra("integrated", tsu);
         for (String pair : query.split("&")) {
             if (pair.isEmpty()) continue;
             int eq = pair.indexOf('=');
-            if (eq < 0) p.put(urlDecode(pair), "");
-            else p.put(urlDecode(pair.substring(0, eq)),
+            // 查询键名小写归一 (Look/HELLO/Paths 都认),
+            // 已知驼峰键保留规范名。
+            if (eq < 0) p.put(ImportPolicy.canonicalQueryKey(
+                    urlDecode(pair)), "");
+            else p.put(ImportPolicy.canonicalQueryKey(
+                    urlDecode(pair.substring(0, eq))),
                     urlDecode(pair.substring(eq + 1)));
         }
         return p;
@@ -8812,7 +9071,7 @@ i.putExtra("integrated", tsu);
                     try {
                         decoded = b64Decode(userinfo);
                     } catch (Exception e) {
-                        decoded = urlDecode(userinfo);
+                        decoded = userinfoDecode(userinfo);
                     }
                     int c = decoded.indexOf(':');
                     if (c < 0) throw new Exception("ss 链接缺加密方式/密码");
@@ -8843,7 +9102,7 @@ i.putExtra("integrated", tsu);
                 String[] hp = splitHostPort(hostPort);
                 JSONObject p = parseQuery(query);
                 String type = "socks5".equals(scheme) ? "socks" : scheme;
-                String cred = urlDecode(userinfo);
+                String cred = userinfoDecode(userinfo);
                 if ("socks".equals(type) && !cred.isEmpty()
                         && !cred.contains(":")) {
                     // 有些 socks 链接 userinfo 是 base64(user:pass)
@@ -8867,7 +9126,7 @@ i.putExtra("integrated", tsu);
                 int atSign = rest.lastIndexOf('@');
                 boolean officialLink = atSign >= 0;
                 if (officialLink) {
-                    userinfo = urlDecode(rest.substring(0, atSign));
+                    userinfo = userinfoDecode(rest.substring(0, atSign));
                     rest = rest.substring(atSign + 1);
                 }
                 String[] hp = splitHostPort(rest);
@@ -8880,14 +9139,59 @@ i.putExtra("integrated", tsu);
                 if (officialLink && remark.isEmpty())
                     remark = rest; // 官方无备注默认 host:port
                 JSONObject p = parseQuery(query);
+                // NAT64/DNS64 前缀键: App/核心不认, 明说忽略
+                // 不装生效 (服务端 NAT64 须服务端配置),
+                // 不整条拒绝导入。只打键名不打值 (脱敏)。
+                {
+                    java.util.List<String> pKeys0 = new ArrayList<>();
+                    Iterator<String> pk0 = p.keys();
+                    while (pk0.hasNext()) pKeys0.add(pk0.next());
+                    java.util.List<String> natKeys =
+                            ImportPolicy.nat64Keys(pKeys0);
+                    if (!natKeys.isEmpty()) {
+                        LogBus.add("导入链接含 NAT64/DNS64 前缀键 "
+                                + natKeys + ": App 不认已忽略, "
+                                + "纯IPv6服务端须服务端配 NAT64/DNS64");
+                        for (String k : natKeys) p.remove(k);
+                    }
+                }
+                if ("IPv6".equals(ImportPolicy.serverFamily(hp[0])))
+                    LogBus.add("导入节点服务端为IPv6地址: 若服务端"
+                            + "纯IPv6无IPv4出口, 自动/禁止(block逼回IPv4)"
+                            + "下IPv4目的地可能不可达, 需NAT64/DNS64"
+                            + "或允许档走隧道IPv6 (未自动改档位)");
                 String password = officialLink ? userinfo
                         : p.optString("password", "");
-                boolean fec = !"0".equals(p.optString("fec", "1"))
-                        && !"false".equalsIgnoreCase(p.optString("fec", "1"));
+                // x-fec 别名 (TsuRouter 导出): fec 显式优先,
+                // 没写 fec 才认 x-fec; 坏值明说忽略。
+                String fecRaw = p.has("fec")
+                        ? p.optString("fec", "1") : null;
+                if (p.has("x-fec")) {
+                    String xf = p.optString("x-fec", "").trim();
+                    if (fecRaw != null) {
+                        LogBus.add("导入链接 x-fec 与 fec 同写: "
+                                + "以 fec 为准, x-fec 已忽略");
+                    } else if ("0".equals(xf) || "1".equals(xf)
+                            || "true".equalsIgnoreCase(xf)
+                            || "false".equalsIgnoreCase(xf)) {
+                        fecRaw = xf;
+                        LogBus.add("导入链接 x-fec 已按 fec 开关导入");
+                    } else {
+                        LogBus.add("导入链接 x-fec 值不认已忽略 "
+                                + "(只认 0/1/true/false)");
+                    }
+                    p.remove("x-fec");
+                }
+                if (fecRaw == null) fecRaw = "1";
+                boolean fec = !"0".equals(fecRaw)
+                        && !"false".equalsIgnoreCase(fecRaw);
                 String obfsParam = p.optString("obfs", "")
                         .trim().toLowerCase();
                 boolean obfs;
                 String obfsPrefix = "";
+                // obfs=quic/tls-look 旧脚本写法翻译 look。
+                String translatedLook =
+                        ImportPolicy.obfsLookTranslation(obfsParam);
                 switch (obfsParam) {
                     case "": obfs = !officialLink; break;
                     // 链接 obfs=tls 只表示 obfs 开 (官方格式不变);
@@ -8896,6 +9200,12 @@ i.putExtra("integrated", tsu);
                     case "none": obfs = false; break;
                     case "1": case "true": obfs = true; break;
                     case "0": case "false": obfs = false; break;
+                    case "quic": case "tls-look":
+                        obfs = false;
+                        LogBus.add("导入链接 obfs=" + obfsParam
+                                + " 是旧写法, 已按 look="
+                                + translatedLook + " 导入 (obfs 关)");
+                        break;
                     default: throw new Exception("tsubasa 链接 obfs 只认 "
                             + "tls/none (自定义 1/0), 当前 " + obfsParam);
                 }
@@ -8945,14 +9255,55 @@ i.putExtra("integrated", tsu);
                 String tunAddr = p.optString("x-tun-addr", "").trim();
                 // 官方链接隧道地址是 ip= (tun-addr 写法可带 /24);
                 // x-tun-addr 是旧扩展名, 导入兼容, 导出改官方 ip=。
-                if (tunAddr.isEmpty()) {
+                // 双栈逗号取 IPv4 段不整条拒绝; 网络/广播/服务端
+                // 地址归一到可用主机 (明说, 不打地址值)。
+                if (tunAddr.isEmpty())
                     tunAddr = p.optString("ip", "").trim();
-                    int slash = tunAddr.indexOf('/');
-                    if (slash > 0) tunAddr = tunAddr.substring(0, slash);
+                {
+                    String[] norm = ImportPolicy
+                            .normalizeTunAddrImport(tunAddr);
+                    if (norm[0] == null)
+                        throw new Exception("tsubasa 链接 " + norm[1]
+                                + ", 已拒绝导入");
+                    if (!norm[1].isEmpty())
+                        LogBus.add("导入链接 " + norm[1]);
+                    tunAddr = norm[0];
                 }
                 if (!tunAddr.isEmpty()) parseTunAddr(tunAddr);
                 p.remove("x-tun-addr");
                 p.remove("ip");
+                // 纯 IPv6 标记键 x-pure-v6=1: 标记后强制
+                // tunnel; 坏值明说忽略不标记。
+                boolean linkPureV6 = false;
+                if (p.has("x-pure-v6")) {
+                    Boolean pv = ImportPolicy.parsePureV6Param(
+                            p.optString("x-pure-v6", ""));
+                    if (pv == null) {
+                        LogBus.add("导入链接 x-pure-v6 值不认已忽略 "
+                                + "(只认 1/0/true/false), 未标记纯IPv6");
+                    } else {
+                        linkPureV6 = pv;
+                        if (linkPureV6)
+                            LogBus.add("导入链接 x-pure-v6=1: "
+                                    + "已标记纯IPv6节点, "
+                                    + "强制 route.ipv6=tunnel, "
+                                    + "纯IPv4站打不开");
+                    }
+                    p.remove("x-pure-v6");
+                }
+                // hop 端口段/hop-ports: 核心 hop 只认时长,
+                // 端口段忽略并明说, 不写进配置。
+                if (p.has("hop-ports")) {
+                    LogBus.add("导入链接 hop-ports 端口段已忽略 "
+                            + "(核心 hop 只认时长如 10m)");
+                    p.remove("hop-ports");
+                }
+                if (ImportPolicy.isHopPortRange(
+                        p.optString("hop", ""))) {
+                    LogBus.add("导入链接 hop 端口段已忽略 "
+                            + "(核心 hop 只认时长如 10m)");
+                    p.remove("hop");
+                }
                 // 节点 FEC target 覆盖: 官方链接无此参, x-fec-target
                 // 扩展 (官方忽略未知参); fec-target 别名兼容导入。
                 String linkFecTarget = p.optString("x-fec-target", "")
@@ -8997,6 +9348,7 @@ i.putExtra("integrated", tsu);
                 n.put("hello", false); // lk 定了再按默认覆盖
                 n.put("tunAddr", tunAddr);
                 n.put("fecTarget", linkFecTarget);
+                n.put("pureV6", linkPureV6);
                 JSONObject advObj = new JSONObject();
                 if (!advJson.isEmpty()) {
                     // 解析失败必须报错, 不能静默吞掉装没高级参数。
@@ -9005,6 +9357,62 @@ i.putExtra("integrated", tsu);
                         throw new Exception("链接 adv 高级参数解析失败: "
                                 + e.getMessage());
                     }
+                }
+                // adv JSON 键名小写归一 (已知键), NAT64/DNS64
+                // 键明说忽略不整条拒绝, hop 端口段/look-name=auto
+                // 归一掉。
+                {
+                    java.util.Set<String> known0 = new HashSet<>();
+                    for (String[] prm : ADV_PARAMS) known0.add(prm[0]);
+                    JSONObject canon = new JSONObject();
+                    Iterator<String> ak0 = advObj.keys();
+                    while (ak0.hasNext()) {
+                        String k = ak0.next();
+                        String low = k.trim().toLowerCase(Locale.ROOT);
+                        String ck = known0.contains(low)
+                                || isDeadAdvKey(low)
+                                || "via-password".equals(low)
+                                ? low : k;
+                        if (ImportPolicy.isNat64Key(ck)) {
+                            LogBus.add("导入链接 adv 含 NAT64/DNS64 "
+                                    + "前缀键 " + ck
+                                    + ": App 不认已忽略");
+                            continue;
+                        }
+                        canon.put(ck, advObj.optString(k, ""));
+                    }
+                    advObj = canon;
+                    if (ImportPolicy.isHopPortRange(
+                            advObj.optString("hop", ""))) {
+                        LogBus.add("导入链接 adv hop 端口段已忽略 "
+                                + "(核心 hop 只认时长如 10m)");
+                        advObj.remove("hop");
+                    }
+                    if ("auto".equalsIgnoreCase(advObj.optString(
+                            "look-name", "").trim())) {
+                        LogBus.add("导入链接 adv look-name=auto "
+                                + "已按自动选站导入 (look-name 空)");
+                        advObj.remove("look-name");
+                    }
+                }
+                // x-fec-min/x-fec-gen/x-keepalive 别名认:
+                // adv/顶层显式键优先, 别名不盖; 明说。
+                for (String alias : new String[]{"x-fec-min",
+                        "x-fec-gen", "x-keepalive"}) {
+                    if (!p.has(alias)) continue;
+                    String target = ImportPolicy.xAliasTarget(alias);
+                    String val = p.optString(alias, "").trim();
+                    if (!advObj.optString(target, "").isEmpty()
+                            || !p.optString(target, "").isEmpty()) {
+                        LogBus.add("导入链接 " + alias + " 与 "
+                                + target + " 同写: 以 " + target
+                                + " 为准, " + alias + " 已忽略");
+                    } else if (!val.isEmpty()) {
+                        advObj.put(target, val);
+                        LogBus.add("导入链接 " + alias + " 已按 "
+                                + target + " 导入");
+                    }
+                    p.remove(alias);
                 }
                 // 顶层直写的高级参也认 (hop/max-rate/paths 等官方
                 // 配置键): 官方链接没这些参, 是咱们扩展写法, 与 adv
@@ -9029,6 +9437,17 @@ i.putExtra("integrated", tsu);
                 // look/look-name 等价, 官方参数优先)。
                 String linkLook = p.optString("look", "").trim()
                         .toLowerCase();
+                // obfs=quic/tls-look 翻译的 look 只在没写
+                // look= 时补位; 显式 look 优先明说。
+                if (!translatedLook.isEmpty()) {
+                    if (linkLook.isEmpty()) {
+                        linkLook = translatedLook;
+                    } else if (!linkLook.equals(translatedLook)) {
+                        LogBus.add("导入链接 look 与 obfs 旧写法同写: "
+                                + "以 look=" + linkLook
+                                + " 为准, obfs 翻译已忽略");
+                    }
+                }
                 if (!linkLook.isEmpty() && !"quic".equals(linkLook)
                         && !"tls".equals(linkLook)
                         && !"none".equals(linkLook))
@@ -9038,7 +9457,11 @@ i.putExtra("integrated", tsu);
                         && obfs)
                     throw new Exception("tsubasa 链接 look 与 obfs 不能"
                             + "同开 (官方规则)");
-                String linkSni = p.optString("sni", "").trim();
+                String rawSni = p.optString("sni", "").trim();
+                String linkSni = ImportPolicy.normalizeSni(rawSni);
+                if (!rawSni.isEmpty() && linkSni.isEmpty())
+                    LogBus.add("导入链接 sni=auto 已按自动选站导入 "
+                            + "(look-name 空, 核心挑站)");
                 p.remove("look");
                 p.remove("sni");
                 if (!linkLook.isEmpty()) advObj.put("look", linkLook);
@@ -9104,6 +9527,9 @@ i.putExtra("integrated", tsu);
                 // hello 默认: 链接显式优先; 没写只 look=quic 开。
                 n.put("hello", ViaGuard.helloDefault(rawHello, lk));
                 if (!advToml.isEmpty()) {
+                    for (String note9
+                            : advTomlNormalizeNotes(advToml))
+                        LogBus.add("导入高级 TOML: " + note9);
                     // 整份官方配置也可: 身份键自动去掉, 与常用/开关
                     // 重复不报错 (粘贴优先), 同键最后一遍为准。
                     advToml = normalizeAdvToml(advToml,
@@ -9330,13 +9756,168 @@ i.putExtra("integrated", tsu);
     // 订阅/批量导入不劫持选中 (最小必改口径)。同服务器+密码的
     // 已有节点不再跳过: 用新链接覆盖更新 (高级参数 adv 以新链接
     // 为准), 否则改了 look/hop 重新导入永远不生效。
+    // 导入先解析全部, 同 key 覆盖已有节点且参数有差异时
+    // 先弹窗提示键名级 diff (脱敏不显示密码/地址值),
+    // 确认才覆盖, 取消本次导入全部不生效、原参数保留。
+    // 无差异直接覆盖不弹窗。
     private void finishImport(List<String> lines, List<String> preErrors,
                               boolean manualSingle) {
+        List<JSONObject> parsed = new ArrayList<>();
+        List<String> errors = new ArrayList<>(preErrors);
+        for (String line : lines) {
+            try {
+                parsed.add(parseShareLink(line));
+            } catch (Exception e) {
+                errors.add(e.getMessage());
+            }
+        }
+        // 已有节点按 key 索引 (重复时当前选中优先, 同 apply 口径)。
+        Map<String, JSONObject> existing = new HashMap<>();
+        for (int i = 0; i < nodes.length(); i++) {
+            JSONObject en = nodes.optJSONObject(i);
+            if (en == null) continue;
+            String k = nodeKey(en);
+            if (!existing.containsKey(k) || i == nodeSel)
+                existing.put(k, en);
+        }
+        // 同批同 key 以最后一条为准 (apply 顺序覆盖同口径)。
+        Map<String, JSONObject> lastByKey =
+                new java.util.LinkedHashMap<>();
+        for (JSONObject n : parsed) lastByKey.put(nodeKey(n), n);
+        StringBuilder diffText = new StringBuilder();
+        int diffNodes = 0;
+        for (Map.Entry<String, JSONObject> e : lastByKey.entrySet()) {
+            JSONObject oldNode = existing.get(e.getKey());
+            if (oldNode == null) continue;
+            JSONObject n = e.getValue();
+            List<String> diff = ImportPolicy.diffKeys(
+                    nodeSnapshot(oldNode, null),
+                    nodeSnapshot(n, effectiveImportRemark(oldNode, n)));
+            if (diff.isEmpty()) continue;
+            diffNodes++;
+            if (diffNodes <= 8) {
+                diffText.append("节点「")
+                        .append(oldNode.optString("remark", "节点"))
+                        .append("」覆盖已有节点:\n");
+                for (String d : diff)
+                    diffText.append("· ").append(d).append('\n');
+            }
+            // 日志只记键名级 diff (脱敏), 事后可查清了什么。
+            LogBus.add("重导入覆盖 diff (键名级): "
+                    + String.join("; ", diff));
+        }
+        if (diffNodes == 0) {
+            applyImport(parsed, errors, manualSingle);
+            return;
+        }
+        if (diffNodes > 8)
+            diffText.append("…还有 ").append(diffNodes - 8)
+                    .append(" 个节点有参数差异\n");
+        diffText.append("\n确认后整节点覆盖 (仅保留备注/延迟); "
+                + "取消则本次导入全部不生效, 原节点参数保留。");
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("重导入覆盖确认")
+                .setMessage(diffText.toString())
+                .setPositiveButton("覆盖导入", (d, w) ->
+                        applyImport(parsed, errors, manualSingle))
+                .setNegativeButton("取消", (d, w) -> {
+                    toast("已取消导入, 原节点参数未改");
+                    LogBus.add("重导入覆盖已取消, 原节点参数保留");
+                })
+                .show();
+    }
+
+    // 覆盖后实际备注: 用户改过的备注不被链接默认备注冲掉。
+    private static String effectiveImportRemark(JSONObject oldNode,
+                                                JSONObject n) {
+        String oldRemark = oldNode.optString("remark", "");
+        String newRemark = n.optString("remark", "");
+        if (!oldRemark.isEmpty()
+                && (newRemark.isEmpty()
+                        || "tsubasa".equals(newRemark)
+                        || newRemark.equals(
+                                hostOf(n.optString("server", "")))))
+            return oldRemark;
+        return newRemark;
+    }
+
+    // 节点参数快照 (覆盖 diff 用): 键->值, diff 只输出键名
+    // 不输出值 (脱敏)。开关用实际生效值, 缺失字段与显式
+    // 默认值不算差异。
+    private static Map<String, String> nodeSnapshot(JSONObject n,
+                                                    String remark) {
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        m.put("remark", remark == null
+                ? n.optString("remark", "") : remark);
+        if ("tsubasa".equals(nodeType(n))) {
+            m.put("fec", nodeFec(n) ? "开" : "关");
+            m.put("obfs", nodeObfs(n) ? "开" : "关");
+            m.put("cc", nodeCc(n) ? "开" : "关");
+            m.put("streams", nodeStreams(n) ? "开" : "关");
+            m.put("streamsUdp", nodeStreamsUdp(n) ? "开" : "关");
+            m.put("hello", nodeHello(n) ? "开" : "关");
+            m.put("pureV6", nodePureV6(n) ? "开" : "关");
+            m.put("transport", effectiveTransport(n));
+            m.put("tunAddr", nodeTunAddr(n));
+            m.put("fecTarget", nodeFecTarget(n));
+            m.put("also", nodeAlso(n));
+        }
+        String toml = n.optString("advToml", "");
+        m.put("advMode", toml.trim().isEmpty() ? "form"
+                : n.optString("advMode", "form"));
+        JSONObject adv = nodeAdv(n);
+        Iterator<String> ak = adv.keys();
+        while (ak.hasNext()) {
+            String k = ak.next();
+            m.put("adv." + k, adv.optString(k, ""));
+        }
+        for (Map.Entry<String, String> e
+                : tomlKeyValues(toml).entrySet())
+            m.put("advToml." + e.getKey(), e.getValue());
+        JSONObject params = nodeParams(n);
+        Iterator<String> pk = params.keys();
+        while (pk.hasNext()) {
+            String k = pk.next();
+            // via/密码同 key 判定已保证相同且敏感, 不进 diff。
+            if ("via".equals(k) || "via-password".equals(k)
+                    || "password".equals(k)) continue;
+            m.put("params." + k, params.optString(k, ""));
+        }
+        return m;
+    }
+
+    // TOML 全键->解码值 (同键最后一遍为准), diff 快照用。
+    private static Map<String, String> tomlKeyValues(String toml) {
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        if (toml == null || toml.trim().isEmpty()) return out;
+        String section = "";
+        int depth = 0;
+        for (String raw : normalizeAdvToml(toml, false).split("\n")) {
+            String line = raw.trim();
+            if (depth > 0) { depth += tomlBracketDelta(line); continue; }
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String secName = tomlSectionName(line);
+            if (secName != null) { section = secName; continue; }
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            depth = Math.max(0, tomlBracketDelta(
+                    line.substring(eq + 1)));
+            String key = line.substring(0, eq).trim();
+            String full = section.isEmpty() ? key : section + "." + key;
+            String v = ViaGuard.decodeValue(line.substring(eq + 1));
+            out.put(full, v == null ? line.substring(eq + 1).trim()
+                    : v.trim());
+        }
+        return out;
+    }
+
+    private void applyImport(List<JSONObject> parsed,
+                             List<String> errors,
+                             boolean manualSingle) {
         int ok = 0;
         int updated = 0;
         int importedIdx = -1;
         boolean changedCurrent = false;
-        List<String> errors = new ArrayList<>(preErrors);
         // 先清存量重复 (同节点两种格式各导入过一次留下的):
         // 同 key 只留一个, 当前选中优先保留。
         {
@@ -9364,9 +9945,8 @@ i.putExtra("integrated", tsu);
             JSONObject n = nodes.optJSONObject(i);
             if (n != null) existing.put(nodeKey(n), i);
         }
-        for (String line : lines) {
+        for (JSONObject n : parsed) {
             try {
-                JSONObject n = parseShareLink(line);
                 Integer dupIdx = existing.get(nodeKey(n));
                 if (dupIdx != null) {
                     JSONObject oldNode = nodes.optJSONObject(dupIdx);
@@ -9375,16 +9955,8 @@ i.putExtra("integrated", tsu);
                             n.put("delayMs", oldNode.optLong("delayMs", -1));
                             n.put("delayAt", oldNode.optLong("delayAt", 0));
                         }
-                        // 用户改过的备注不被链接默认备注冲掉。
-                        String oldRemark = oldNode.optString("remark", "");
-                        String newRemark = n.optString("remark", "");
-                        if (!oldRemark.isEmpty()
-                                && (newRemark.isEmpty()
-                                        || "tsubasa".equals(newRemark)
-                                        || newRemark.equals(
-                                                hostOf(n.optString(
-                                                        "server", "")))))
-                            n.put("remark", oldRemark);
+                        n.put("remark",
+                                effectiveImportRemark(oldNode, n));
                     }
                     nodes.put(dupIdx.intValue(), n);
                     importedIdx = dupIdx;
@@ -9560,6 +10132,7 @@ i.putExtra("integrated", tsu);
                     sb.append("&also=")
                             .append(urlEncode(nodeAlso(n)));
                 if (nodeHello(n)) sb.append("&hello=browser");
+                if (nodePureV6(n)) sb.append("&x-pure-v6=1");
                 if (!nodeFecTarget(n).isEmpty())
                     sb.append("&x-fec-target=")
                             .append(urlEncode(nodeFecTarget(n)));
@@ -9611,7 +10184,7 @@ i.putExtra("integrated", tsu);
                         "cc", "streams", "streams_udp", "reject_quic",
                         "transport",
                         "x-fec-target", "fec-target", "x-tun-addr", "via", "also",
-                        "hello", "via-password",
+                        "hello", "via-password", "x-pure-v6",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
@@ -9729,6 +10302,7 @@ i.putExtra("integrated", tsu);
         if (!nodeAlso(n).isEmpty())
             q.add("also=" + urlEncode(nodeAlso(n)));
         if (lookOn && nodeHello(n)) q.add("hello=browser");
+        if (nodePureV6(n)) q.add("x-pure-v6=1");
         // 以下扩展参官方忽略, 咱们导入恢复。
         if (!nodeFec(n)) q.add("fec=0");
         if (nodeCc(n)) q.add("cc=1");
@@ -9760,7 +10334,7 @@ i.putExtra("integrated", tsu);
                 "transport", "x-transport",
                 "x-tun-addr", "x-fec-target", "fec-target",
                 "adv", "adv_mode", "adv_toml", "look", "sni", "via",
-                "also", "hello", "via-password");
+                "also", "hello", "via-password", "x-pure-v6");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
                 + (cred.isEmpty() ? "" : urlEncode(cred) + "@")
@@ -10416,8 +10990,8 @@ i.putExtra("integrated", tsu);
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         String msg = "当前版 " + currentVersionName() + " → 最新版 " + r.tag
                 + (serverUpgrade
-                        ? "\n\n⚠️ 本版核心 313.90 须同步升级服务端到 "
-                                + "313.90 (服务器跑 s.sh 一键更新), "
+                        ? "\n\n⚠️ 本版核心 " + Diagnostics.CORE_VERSION + " 须同步升级服务端到 "
+                                + Diagnostics.CORE_VERSION + " (服务器跑 s.sh 一键更新), "
                                 + "旧服务端速度/新功能受限。"
                         : "")
                 + (notes.isEmpty() ? "" : "\n\n" + notes);

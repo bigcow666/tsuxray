@@ -296,10 +296,9 @@ type Link struct {
 
 	alarm alarm // when the session has something to do next (round.go)
 
-	after     [crypto.MaxPaths]atomic.Pointer[after]
-	flowsDue  atomic.Uint32 // the paths whose flow has come to its mark (FlowDue), a bit each,
-	flowsTold atomic.Uint32 // those of whose last one it is known whether it was cut (LastFlow),
-	flowsCut  atomic.Uint32 // and those where it was
+	after    [crypto.MaxPaths]atomic.Pointer[after]
+	flowsDue atomic.Uint32 // the paths whose flow has come to its mark (FlowDue), a bit each
+	young    int           // Young
 }
 
 // New builds a Link over an established session.
@@ -725,6 +724,11 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	room := 0
 	if l.along != nil {
 		room = frame.SourceHdr
+	} else if !fecOn && short && !chunks[0].Frag { // made where it is sealed, as AppendStream does it
+		at := l.sess.HeaderSize()
+		dst := make([]byte, 0, l.sess.Overhead()+frame.DataShort+len(app))
+		out, _ := l.sealAs(dst, l.ps.pick(), frame.AppendDataShort(dst[:at], app, l.sendSeq.Add(1)-1)[at:], 0, true, false, now)
+		return [][]byte{out}, nil
 	}
 	inners, err := l.buildInners(app, chunks, short, room)
 	if err != nil {

@@ -5,13 +5,73 @@ is built against. The first is the generation of the wire formats: releases
 of one generation work together, and it moves, by ten, when both ends have to
 be upgraded. The second counts the builds of that generation that went to the
 release tests; the ones that passed are the releases, so their numbers rise
-with gaps. (312 and 313 are of the generation of 310.) As a Go module the same
+with gaps. (312 to 314 are of the generation of 310.) As a Go module the same
 release is `v1.300.1`. Releases before 300.01 were numbered as
 [semantic versions](https://semver.org), the last of them 1.0.0-rc.3.
 
 What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
+
+## 314.03 — 2026-12-30
+
+- **yamabiko runs on Android**, 8 and later, as a preview: `yamabiko-314.03-android-arm64.apk`. It has run in an emulator, and
+  little on phones yet. It is the desktop's panel with the system's VPN; servers, rules, lanes and names are as there. Which
+  applications go into the tunnel is chosen in Settings, Tunnel: all, some, or all but some. If the system ends it, it begins
+  again after a second; with the system's always-on VPN nothing goes out beside it meanwhile. Fake-TCP and rules about programs
+  need rights that no application has there. ([More](gui/android/README.md))
+- **Who had got into a server of yours could have the passwords of the others, by the panel.** The server could send the panel
+  back to this machine's own configuration in place of its own, and once you changed something in that server's settings
+  and saved it, all of it went there: the nodes with their passwords, and the keys of the proxy. Only yamabiko here is to be
+  new. Let it be so before you next save the settings of another machine.
+- **An exit could end yamabiko by one packet of a stream**, or hold it up for good, with the highest number there is. (Found by
+  aborkun.)
+- **With `control = "127.0.0.1:9301"` nothing drives yamabiko where its socket file cannot be made.** In a folder that is only
+  read, say, all was to be had at that address by any program of any user, the configuration with its passwords too. If yours
+  is so, name another place for the file: `control = "unix:/run/yamabiko.sock"`. The log says it.
+- **A machine of your network has nothing by way of this one that it may not have itself.** One that may manage others could have
+  this one add machines, or give it more rights, if this one may do that. That is said at a machine that may, now. From a
+  server or a friend's machine, which may ask nothing here, only answers to what was asked of it are let in, and it no
+  longer has the programs here asked what they are.
+- A configuration that does not parse is told of by the line's number, and no longer by what is on it, which may be a password.
+- **What yamabiko remembers on Windows is for administrators alone.** Every user of the PC could read in
+  `%ProgramData%\tsubasa` which servers there are, and put files there, and the next run goes by some of those. (Found by
+  Hy1an, issue 26.)
+- **Where each connection is cut after a few packets, whatever name it asks for, one of the `server-ports` may be closed too.**
+  Nothing was answered for 7 to 16 s then, for a route kept to the port that it had begun at. Now it goes on by the one that
+  answers, and the slowest request takes 0.5 to 1.3 s. (Found by derpcrawler, on X.)
+- **A name that gets through there is still asked for after a restart.** Such a network counts by the port of yours, whichever
+  program had it, for three minutes. yamabiko got one that was used up, its connection was cut at once, and the name was held to
+  be no good for a day. It is not blamed for that now, and the ports are taken one after another, from where the last run had
+  got to: three starts of six had full speed after a run that had used most of 500 ports, and now all do. The exit
+  need not be new for either. (Found by derpcrawler.)
+- **An exit on your own network that stops answering is not flooded** (`look`, 313.90 and 313.91): so near, hundreds of connections
+  were opened to it in a second, until the system had no more sockets. It is a dozen now.
+- **An upload over fake-TCP without a look goes several times as fast** by an exit that is as new. One of 313.05 to 313.91
+  worked for nothing with each packet that it was sent: by two cores it took 121 Mbit/s, and takes 688. A download goes 6 %
+  faster where its processor is the limit.
+- **On a Mac `transport = "faketcp"` works beside another VPN** that has the default route. (Found, mended and tried over a real
+  line by derrick5335, tsubasa issue 94.)
+- **The panel finds a yamabiko whose configuration has no `control`.** It was shown as interrupted while all went through the
+  tunnel. It answers at `yamabiko.sock` beside its configuration now, as with the line of the example. (Found by shihuijian,
+  issue 19.)
+- Settings that could not be read are no empty form any more, and the log says when all is in place, as after an adapter that
+  could not be read was made anew. (Huhu911op, issue 13.)
+
+## 313.91 — 2026-12-30
+
+- **On one home line behind Russia's firewall a name gets through at UDP 443 and 8443, and at no other port**, as derpcrawler,
+  on X, measured there; other networks differ. With `server-ports = [443, 8443]` yamabiko goes to those two ports of its
+  servers, to both, and to no other; when one is closed all goes on by the other. The panel has it in Settings, Wire. The server
+  stays as it is: on Linux it answers at every UDP port that no program has, if the provider lets them in. In a node's link it
+  is `ports=443,8443`.
+  ([What to do there](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+- **A name that you give later is tried at once.** When it was known that connections are cut there, a new one had no turn for a day.
+  (Found by derpcrawler.)
+- **That they are cut is found out sooner, and from far away too.** Such a firewall stands at your door, and what the server says has
+  come all the way before it is counted. Measured so, by one route, the slowest request of the first seconds takes 0.5 s over 40 ms
+  there and back, for 2.1, 0.6 over 60 ms, for 2.4, and 1.9 over 200 ms, for 6.7; after that each takes what it does without a
+  firewall. With several routes to a server that far it holds now as well. A server of 313.90 does for all of it.
 
 ## 313.90 — 2026-12-30
 
@@ -22,7 +82,8 @@ the tsubasa **wire protocol version** and what each can do;
   name that gets through, which you have to know: `look-name` takes several, with commas, and one that works is found and
   remembered. The server is to be as new: with one of up to 313.71 most answers take one to three seconds.
   [Setups](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#where-each-connection-is-cut-after-a-few-packets) says
-  what to do there. Settings, Paths and sessions has a switch for it (`renew-flows`).
+  what to do there. Settings, Paths and sessions has a switch for it (`renew-flows`). (Measured there by derpcrawler, on X, who also
+  found that names which are cut were never given up.)
 - **A lane with several exits leaves one whose connections the network cuts** for one where they go on.
 - **Names of your own network open with the tunnel up**, on every system: those under `.lan`, `.home.arpa`, `.local` and the like
   are asked of its own resolver. A rule for them comes first.
