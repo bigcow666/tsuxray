@@ -732,6 +732,10 @@ const Map<String, String> ja = {
   'Let connections in': '着信を許可',
   'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
       '同じサーバーのほかのクライアントから、この端末への接続を許可します（サーバーがクライアント間の通信を許可している場合）。オフのとき、サーバー側からこの端末へは接続できません。',
+  'Applications in the tunnel': 'トンネルを使うアプリ',
+  'Only ticked': '選択のみ',
+  'All but ticked': '選択以外',
+  '{n} ticked': '{n} 件を選択',
   'Largest packet': '最大パケット',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       'アダプターの MTU。トンネルが包む前の、アプリのパケットの最大サイズです。',
@@ -779,6 +783,13 @@ const Map<String, String> ja = {
   'The network cuts this one off: another is visited.':
       'このサイト名はネットワークに遮断されるため、別のサイトを使用しています。',
   'Paths and sessions': '経路とセッション',
+  'Server ports': 'サーバーのポート',
+  'Of each server only these UDP ports are used, all of them at once, in place of the one in its link. Its firewall has to let them in. Fake-TCP keeps to the link.':
+      '各サーバーで選んだ UDP ポートだけを使います（複数なら同時に使用）。リンクのポートは使いません。サーバーのファイアウォールで許可が必要です。fake-TCP には影響しません。',
+  'Any': '制限なし',
+  'Others': 'その他',
+  'The server ports are up to 8 numbers from 1 to 65535.':
+      'サーバーのポートは 1～65535 の数字で、8 個までです。',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '経路ごとに送信元ポートが異なり、別のルートを通ることがあります。速くなる経路はすべて使います。',
   'A new session about every': '新しいセッションに切り替える間隔（おおよそ）',
@@ -1641,6 +1652,10 @@ const Map<String, String> zh = {
   'Let connections in': '允许连入',
   'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
       '同一服务器的其他客户端可以连接本机（服务器须允许客户端互访）。关闭时，服务器一侧无法向本机发起连接。',
+  'Applications in the tunnel': '走隧道的应用',
+  'Only ticked': '仅勾选的',
+  'All but ticked': '除勾选的以外',
+  '{n} ticked': '已勾选 {n} 个',
   'Largest packet': '最大包长',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       '网卡的 MTU，即应用数据包在封装前的最大长度。',
@@ -1685,6 +1700,13 @@ const Map<String, String> zh = {
       '留空则自动选择，被拦截时自动更换。可填多个，用逗号隔开，自动选用能通过的。',
   'The network cuts this one off: another is visited.': '该网站名被网络拦截，已改用其他网站。',
   'Paths and sessions': '路径与会话',
+  'Server ports': '服务器端口',
+  'Of each server only these UDP ports are used, all of them at once, in place of the one in its link. Its firewall has to let them in. Fake-TCP keeps to the link.':
+      '每台服务器只使用选中的 UDP 端口（多选时同时使用），不再使用链接中的端口。服务器的防火墙须放行。fake-TCP 不受影响。',
+  'Any': '不限',
+  'Others': '其他',
+  'The server ports are up to 8 numbers from 1 to 65535.':
+      '服务器端口须为 1–65535 的数字，最多 8 个。',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '每条路径使用各自的源端口，路由可能不同。能提高速度的路径同时使用。',
   'A new session about every': '更换会话的间隔（大约）',

@@ -42,6 +42,22 @@ func (h *Hellos) Know(takes map[string]bool) {
 	}
 }
 
+// Forget drops what was learned of one server after repeated cold
+// failures, so its link's word decides again, as for a client with
+// no memory of it. Other servers' verdicts stay.
+func (h *Hellos) Forget(server string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.known[server]; !ok {
+		return
+	}
+	delete(h.known, server)
+	h.changed()
+}
+
 func (h *Hellos) set(server string, k hello) {
 	if h.known == nil {
 		h.known = make(map[string]hello)

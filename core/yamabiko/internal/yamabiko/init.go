@@ -28,7 +28,7 @@ func firstConfig(ctx context.Context, path, pasted, home string, gateway bool) e
 	if _, err := os.Lstat(path); err == nil {
 		return fmt.Errorf("%s is there already", path)
 	}
-	text, err := firstText(ctx, pasted, home, serviceControl, gateway)
+	text, err := firstText(ctx, pasted, home, besideIt, gateway)
 	if err != nil {
 		return err
 	}

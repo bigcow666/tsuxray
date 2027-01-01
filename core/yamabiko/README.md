@@ -287,7 +287,7 @@ Mac needs to be told before it opens `Yamabiko.app`.
   together; one has up to half of it. Told a memory limit, as on a phone,
   yamabiko takes a third of the limit instead.
 - **A local control address.** `control = "unix:yamabiko.sock"` is a socket file
-  beside the config, and there yamabiko is driven, over HTTP: `/status`, `/switch`,
+  beside the config, as there is without a word of it (`""`: none), and there yamabiko is driven, over HTTP: `/status`, `/switch`,
   `/config`, `/names`, `/flows`, `/connections`, `/nodes`, `/subscription`,
   `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit`, as in
   `curl --unix-socket yamabiko.sock http://localhost/status`.
@@ -297,7 +297,9 @@ Mac needs to be told before it opens `Yamabiko.app`.
   `control = "127.0.0.1:9301"` is an address and port, where anybody on this machine
   can ask. So yamabiko only tells there how it does, by `/status`, `/names`,
   `/flows`, `/connections` and `/metrics`, and has a socket file as well, called as
-  the config is, by which the panel goes; up to 313.05 it was driven there too. It
+  the config is, by which the panel goes; up to 313.05 it was driven there too. Where that
+  file cannot be made, in a folder that is only read, nothing drives it, and the log says so:
+  `control = "unix:PATH"` names another place for it. It
   refuses a request from another machine, one with another `Host`, and a web page's.
   `metrics` serves JSON and Prometheus figures.
 - **Settings in effect as they are saved**, in the panel or by `POST /config`: which servers there
@@ -649,7 +651,7 @@ on that lane left by the new one.
 - **A network of one's own machines has run on Linux and on Windows.** On a Mac and
   on FreeBSD it is the same code, and nobody has run it there yet; no phone has either.
   It needs the adapter.
-- **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
+- **iOS and Android are previews.** `mobile/vpn` is yamabiko as
   the system's VPN service on iPhone and iPad: the adapter mode over an adapter
   the system owns, with the desktop's panel for its application. The core is
   tested on a desktop; an earlier application is in use on
@@ -657,7 +659,9 @@ on that lane left by the new one.
   unsigned, for the holder of an Apple Developer Program membership to sign,
   or for TrollStore on the versions of iOS that takes.
   `mobile/trial` is the proxy alone inside one application, which the build
-  runs in a simulator. See `mobile/vpn/README.md`.
+  runs in a simulator. See `mobile/vpn/README.md`. On Android it is the same, with
+  a choice of the applications that go into the tunnel. That has run in an emulator, and little
+  on phones yet; a release carries it as an `.apk`: `gui/android/README.md`.
 
 ## Build
 

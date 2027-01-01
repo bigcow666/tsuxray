@@ -225,7 +225,6 @@ func TestValidateRejectsBadDNSAndRouteIPv6(t *testing.T) {
 	t.Setenv("TSUBASA_PASSWORD", "")
 	base := "password = pw\nserver = 127.0.0.1:15300\ntun-addr = 10.9.0.2/24\n"
 	for name, extra := range map[string]string{
-		"an IPv6 resolver":     "dns = [\"2606:4700:4700::1111\"]\n",
 		"a hostname":           "dns = [\"dns.google\"]\n",
 		"an unknown ipv6 mode": "[route]\nipv6 = \"tunnel\"\n",
 	} {
@@ -341,6 +340,7 @@ reorder = true
 reorder-hold = "30ms"
 reorder-depth = 512
 paths = 2
+server-ports = [443, 8443]
 renew-flows = false
 dns = ["9.9.9.9"]
 [fec]
@@ -396,6 +396,7 @@ mode = "split"
 rules = ["suffix,example.com,direct"]
 smart-domains = "smart.txt"
 direct-domains = "direct.txt"
+pure-v6 = true
 [socks-keys]
 phone = "`+key+`"
 [subscription]

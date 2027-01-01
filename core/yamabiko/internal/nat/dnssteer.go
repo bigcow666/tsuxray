@@ -10,6 +10,13 @@ import (
 
 const maxDNSMappings = 1 << 16
 
+// udpMappingTTL bounds a UDP mapping's life: a steered question
+// whose answer was lost must not rewrite a later unsteered
+// answer that reuses the socket and transaction ID. TCP
+// mappings keep the caller's long cleanup instead: a TCP DNS
+// connection's quiet spells are legitimate.
+const udpMappingTTL = 30 * time.Second
+
 // DNSSteer implements the "smart" app bucket's DNS behaviour. A smart flow
 // rides the tunnel like a proxied flow, but its DNS queries are redirected to a
 // chosen resolver beyond the tunnel: since the query leaves from the server's
@@ -56,9 +63,6 @@ func (s *DNSSteer) Query(pkt []byte) bool {
 		return false
 	}
 	origDst := addr4(pkt[16:20])
-	if origDst == s.resolver {
-		return false
-	}
 	app := netip.AddrPortFrom(addr4(pkt[12:16]), be16(pkt[ihl:]))
 	key := dnsKey{proto: proto, app: app}
 	origID := uint16(0)
@@ -68,6 +72,16 @@ func (s *DNSSteer) Query(pkt []byte) bool {
 		}
 		origID = be16(pkt[ihl+8:])
 		key.id = origID
+	}
+	if origDst == s.resolver {
+		// Already addressed to the resolver: unsteered, and any
+		// stale mapping under this socket+ID (a steered question
+		// whose answer was lost) is cleared so this question's
+		// answer is not source-rewritten to the old resolver.
+		s.mu.Lock()
+		delete(s.orig, key)
+		s.mu.Unlock()
+		return false
 	}
 
 	s.mu.Lock()
@@ -137,6 +151,10 @@ func (s *DNSSteer) Reply(pkt []byte) bool {
 
 	s.mu.Lock()
 	v, ok := s.orig[key]
+	if ok && proto == 17 && s.now().Sub(v.lastSeen) > udpMappingTTL {
+		delete(s.orig, key) // stale: the answer is not this mapping's
+		ok = false
+	}
 	if ok {
 		if proto == 17 {
 			delete(s.orig, key) // one UDP response completes the transaction

@@ -12,6 +12,7 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -519,7 +520,11 @@ func (e *Engine) relay(rc *relayConn) {
 	if network == "udp" {
 		idle = udpRelayIdle
 	}
-	r := spliceStats(app, remote, idle, rc.abortOnceDo)
+	var on256 func(time.Time)
+	if cl != nil && network == "tcp" {
+		on256 = func(at time.Time) { cl.downMark256(network, dst, started, at) }
+	}
+	r := spliceStats(app, remote, idle, rc.abortOnceDo, on256)
 	cl.closed(network, dst, started, r, e.ctx.Err() != nil)
 }
 
@@ -528,10 +533,63 @@ func (e *Engine) relay(rc *relayConn) {
 // last byte crossed (a UDP flow reaped after five silent minutes lived
 // only until its last packet).
 type spliceResult struct {
-	up, down        int64 // app->remote, remote->app
+	up, down        int64 // app->remote, remote->app, as accepted by the write side
 	firstFromRemote bool
 	firstErr        error
-	lastActive      time.Time
+	// firstEndpoint is whose read or write failed first:
+	// "app-read", "app-write", "remote-read" or "remote-write".
+	// The copy direction alone mislabels a write failure: writing
+	// to a reset remote happens in the app->remote copy, and
+	// writing to a reset app in the remote->app copy (3886).
+	firstEndpoint string
+	lastActive    time.Time
+	// firstDownAt is when the first remote->app byte was read
+	// (3890 diagnostic): close time minus start hides where a
+	// small flow waited; first-byte time names the wait segment.
+	// Zero when no downlink byte ever arrived.
+	firstDownAt time.Time
+	// downMarks is when cumulative downlink crossed 64KB, 256KB
+	// and 1MB (3891 diagnostic): first byte says when the wait
+	// ended, milestones say how the first batch ramped. Zero
+	// entries never crossed. stallN/stallMax count downlink read
+	// gaps over 500ms after the first byte.
+	downMarks [3]time.Time
+	stallN    int
+	stallMax  time.Duration
+}
+
+// downDiag tracks downlink milestones and stall gaps for one
+// flow (3891). observe is called per downlink read chunk with
+// the cumulative write-accepted total; it reports whether this
+// chunk crossed 256KB so the caller can emit the instant line.
+type downDiag struct {
+	marks    [3]time.Time
+	lastRead time.Time
+	stallN   int
+	stallMax time.Duration
+}
+
+var downMarkBytes = [3]int64{64 << 10, 256 << 10, 1 << 20}
+
+func (d *downDiag) observe(now time.Time, total int64) (crossed256 bool) {
+	if !d.lastRead.IsZero() {
+		if gap := now.Sub(d.lastRead); gap > 500*time.Millisecond {
+			d.stallN++
+			if gap > d.stallMax {
+				d.stallMax = gap
+			}
+		}
+	}
+	d.lastRead = now
+	for i, th := range downMarkBytes {
+		if d.marks[i].IsZero() && total >= th {
+			d.marks[i] = now
+			if i == 1 {
+				crossed256 = true
+			}
+		}
+	}
+	return crossed256
 }
 
 // splice copies bytes in both directions until either side closes. When idle > 0
@@ -539,19 +597,22 @@ type spliceResult struct {
 // UDP never signals EOF on its own; TCP (idle == 0) relies on EOF/CloseWrite.
 // TCP has no idle timeout here: a silent long-lived connection stays up until
 // a side closes it or the engine stops.
-func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil) }
+func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil, nil) }
 
 // spliceStats splices a (app side) with b (remote). abortA, when set,
 // ends the app side with a reset on any copy error — the remote dying
 // (stream token rotated, target reset) must kill the pooled app socket
 // at once, not half-close it with FIN for the pool to reuse. A clean
 // remote EOF still half-closes gracefully.
-func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult {
+func spliceStats(a, b net.Conn, idle time.Duration, abortA func(), on256 func(time.Time)) spliceResult {
 	type dirResult struct {
 		fromRemote bool
 		bytes      int64
 		err        error
+		endpoint   string
 		lastActive time.Time
+		firstAt    time.Time
+		diag       downDiag
 	}
 	done := make(chan dirResult, 2)
 	// Shared last-activity for the UDP idle reap: a flow is silent only
@@ -561,9 +622,16 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 	var sharedActive atomic.Int64
 	sharedActive.Store(time.Now().UnixNano())
 	cp := func(dst, src net.Conn, fromRemote bool) {
+		dstName, srcName := "app", "remote"
+		if !fromRemote {
+			dstName, srcName = "remote", "app"
+		}
 		var n int64
 		var err error
+		var endpoint string
 		var last time.Time
+		var firstAt time.Time
+		var diag downDiag
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[conn] splice panic 已兜底: %v", r)
@@ -572,13 +640,19 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 				}
 				_ = a.Close()
 				_ = b.Close()
-				done <- dirResult{fromRemote, n, fmt.Errorf("panic: %v", r), last}
+				done <- dirResult{fromRemote: fromRemote, bytes: n, err: fmt.Errorf("panic: %v", r), endpoint: endpoint, lastActive: last, firstAt: firstAt, diag: diag}
 			}
 		}()
 		if idle > 0 {
-			n, err, last = copyIdleStats(dst, src, idle, &sharedActive)
+			n, err, endpoint, last, firstAt = copyIdleStats(dst, src, dstName, srcName, idle, &sharedActive)
 		} else {
-			n, err = io.Copy(dst, src)
+			var cb func(time.Time)
+			var dg *downDiag
+			if fromRemote {
+				cb = on256
+				dg = &diag
+			}
+			n, err, endpoint, firstAt = copyEndpoint(dst, src, dstName, srcName, dg, cb)
 			if n > 0 {
 				last = time.Now()
 			}
@@ -588,7 +662,7 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 				}
 				_ = a.Close()
 				_ = b.Close()
-				done <- dirResult{fromRemote, n, err, last}
+				done <- dirResult{fromRemote: fromRemote, bytes: n, err: err, endpoint: endpoint, lastActive: last, firstAt: firstAt, diag: diag}
 				return
 			}
 		}
@@ -598,16 +672,20 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 		} else {
 			_ = dst.Close()
 		}
-		done <- dirResult{fromRemote, n, err, last}
+		done <- dirResult{fromRemote: fromRemote, bytes: n, err: err, endpoint: endpoint, lastActive: last, firstAt: firstAt, diag: diag}
 	}
 	go cp(a, b, true)  // remote -> app
 	go cp(b, a, false) // app -> remote
 	first := <-done
 	second := <-done
-	r := spliceResult{firstFromRemote: first.fromRemote, firstErr: first.err}
+	r := spliceResult{firstFromRemote: first.fromRemote, firstErr: first.err, firstEndpoint: first.endpoint}
 	for _, d := range []dirResult{first, second} {
 		if d.fromRemote {
 			r.down = d.bytes
+			r.firstDownAt = d.firstAt
+			r.downMarks = d.diag.marks
+			r.stallN = d.diag.stallN
+			r.stallMax = d.diag.stallMax
 		} else {
 			r.up = d.bytes
 		}
@@ -618,20 +696,76 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult 
 	return r
 }
 
+// spliceBufPool recycles the splice copy buffers: io.Copy
+// allocated 32 KiB per direction per flow, churn the short-flow
+// storm paid in GC. Neither end of a splice offers WriterTo or
+// ReaderFrom (the app end is gonet, the remote a stream or a
+// protected TCP socket read through gonet), so the manual loop
+// is the generic io.Copy path with the failing endpoint named.
+var spliceBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 32*1024)
+	return &b
+}}
+
+// copyEndpoint copies src->dst until EOF or error, naming the
+// endpoint whose read or write failed ("app-read" and kin).
+// Bytes count as the write side accepted them.
+// diag, when non-nil (downlink only), observes each chunk for
+// the 3891 milestones/stalls; on256 fires once at the 256KB
+// crossing. Both nil on the uplink: zero behaviour change.
+func copyEndpoint(dst, src net.Conn, dstName, srcName string, diag *downDiag, on256 func(time.Time)) (total int64, err error, endpoint string, firstAt time.Time) {
+	bufp := spliceBufPool.Get().(*[]byte)
+	defer spliceBufPool.Put(bufp)
+	buf := *bufp
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 && firstAt.IsZero() {
+			firstAt = time.Now()
+		}
+		if nr > 0 {
+			for off := 0; off < nr; {
+				nw, werr := dst.Write(buf[off:nr])
+				if nw > 0 {
+					off += nw
+					total += int64(nw)
+				}
+				if werr != nil {
+					return total, werr, dstName + "-write", firstAt
+				}
+				if nw == 0 {
+					return total, io.ErrShortWrite, dstName + "-write", firstAt
+				}
+			}
+			if diag != nil {
+				now := time.Now()
+				if diag.observe(now, total) && on256 != nil {
+					on256(now)
+				}
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil, srcName + "-read", firstAt
+			}
+			return total, rerr, srcName + "-read", firstAt
+		}
+	}
+}
+
 // copyIdle copies src->dst, resetting an idle read deadline before each read so a
 // flow that goes silent for idle is torn down (the caller then closes dst, which
 // unblocks the opposite direction). One datagram per Read preserves UDP boundaries.
 func copyIdle(dst, src net.Conn, idle time.Duration) {
 	var shared atomic.Int64
 	shared.Store(time.Now().UnixNano())
-	copyIdleStats(dst, src, idle, &shared)
+	copyIdleStats(dst, src, "dst", "src", idle, &shared)
 }
 
 // sharedActive is the flow's last-activity instant across both
 // directions: this direction's read deadline firing is a reap only when
 // the other direction has also been silent for idle; otherwise the
 // deadline extends to sharedActive+idle and the flow lives.
-func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.Int64) (total int64, err error, lastActive time.Time) {
+func copyIdleStats(dst, src net.Conn, dstName, srcName string, idle time.Duration, sharedActive *atomic.Int64) (total int64, err error, endpoint string, lastActive time.Time, firstAt time.Time) {
 	// 16 KiB, not 64: silent flows are held for udpRelayIdle (five
 	// minutes), and two of these buffers ride every held flow. A datagram
 	// larger than the buffer is truncated by the read; through a 1380-MTU
@@ -640,9 +774,12 @@ func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.I
 	for {
 		_ = src.SetReadDeadline(time.Now().Add(idle))
 		n, rerr := src.Read(buf)
+		if n > 0 && firstAt.IsZero() {
+			firstAt = time.Now()
+		}
 		if n > 0 || rerr == nil { // zero-length UDP datagrams are still messages
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return total, werr, lastActive
+				return total, werr, dstName + "-write", lastActive, firstAt
 			}
 			total += int64(n)
 			lastActive = time.Now()
@@ -654,7 +791,7 @@ func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.I
 					continue // the other direction is still alive
 				}
 			}
-			return total, rerr, lastActive // EOF, idle timeout, or closed
+			return total, rerr, srcName + "-read", lastActive, firstAt // EOF, idle timeout, or closed
 		}
 	}
 }

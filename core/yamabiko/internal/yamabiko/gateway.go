@@ -38,7 +38,7 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, a
 	}
 	tunSubnet, _, _ := netcfg.TunAddrs(tunAddr) // the devices at home are carried by IPv4
 	dns := netip.MustParseAddr("1.1.1.1")
-	if servers, _ := dnsServers(doc); len(servers) > 0 {
+	if servers := dnsOrNone(doc); len(servers) > 0 {
 		dns = servers[0]
 	}
 	ipv6, _ := parseRouteIPv6(doc.Str("route.ipv6", ""))

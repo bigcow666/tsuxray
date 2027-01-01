@@ -55,6 +55,8 @@ transport    = "udp"        # udp | faketcp | faketcp-auto
 # look      = "quic"
 # look-name = "www.example.org" # a site of your own, that serves HTTP/3; left out, one is chosen, and changed where the network cuts it off.
                             # Several, with commas: one that gets through is used
+# server-ports = [443, 8443]  # go to these UDP ports of the servers alone, and to all of them: a network may let a site's
+                            # name through at some and not at others. Left out: any that a server has
 # renew-flows = false       # with a look: where the network cuts a connection, make the session anew and do not go on by another
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────

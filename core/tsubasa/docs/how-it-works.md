@@ -431,9 +431,9 @@ resequencing on at the receiver (see above). It goes over UDP, and under TCP
 headers with a server newer than 310.34; with `-v` each end logs how its paths
 stand.
 
-*Option: `-listen HOST:FIRST-LAST` on the server.*
+*Option: `-listen HOST:FIRST-LAST` on the server, or `HOST:443,8443`.*
 
-A server on a range of ports (64 at most) tells its clients so, and each
+A server on several ports (64 at most) tells its clients so, and each
 client keeps, beside the flows that carry its traffic, one more on trial, to a
 port drawn from the range; each end moves its traffic to a flow that proves
 clearly better for its own direction. The ports matter a second way. A censor
@@ -1346,7 +1346,9 @@ from another port, in the same session, and what is open notices nothing. How ma
 by their numbers. One that ended early may have been an accident, and is taken for one when the next goes on past there. If the last few
 ended after about as many, the client goes by that:
 
-- It asks for a site whose connections went on, once there is one, and remembers it for the next run.
+- It asks for a site whose connections went on, once there is one, and remembers it for the next run. One that ends long before the
+  others, or long after, met with something else, and says nothing of its site: that is asked for again, at once and then after longer
+  and longer.
 - Until then the first route goes by one connection after another. The server is told how many packets each has, so that neither
   end sends into one that is used up, and the next stands by, opened and answered, before that.
 - A further route finds out about the names there are, one after another, and carries nothing else meanwhile.
@@ -1355,8 +1357,16 @@ ended after about as many, the client goes by that:
 
 **A name that gets through there has to be yours.** Do not count on those that the client knows, and more of them here would
 not help for long: the list is public. Give one that you know to get through, or several with commas
-(`look-name = "a.example.org, b.example.org"`): one that goes on is found, for UDP and for TCP by itself. From then on it is as
-if that network were not there.
+(`look-name = "a.example.org, b.example.org"`): one that goes on is found, for UDP and for TCP by itself, also where an earlier run
+found all others cut. From then on it is as if that network were not there.
+
+**And it may get through at some ports alone.** *Options: `server-ports` in yamabiko, `ports=` in a node's link, `-server-ports` on
+`tsubasa-tun`.* One such network lets a name through at UDP 443 and 8443, and cuts it elsewhere like any other. With
+`server-ports = [443, 8443]` yamabiko goes to those ports of its servers and to no others, whichever a link names and whatever the
+server tells it of. It asks for a session at each at one moment, and has a route by each from the start. The next connection of a route
+is asked for at all of them, and has it by the one that answers, so that a port that is closed holds nothing up. What is known of a name is kept for each port by itself. The server answers there without being told
+([A server and its host's firewall](#a-server-and-its-hosts-firewall)), or listens there: `-listen :443,8443`. Under TCP headers the
+port stays the link's.
 
 Without one, what is asked for in small pieces goes on as ever, and a download has about 1 Mbit/s. Measured between network
 namespaces, with a network between that lets a connection have 25 packets, both ways together, 60 ms there and back and a
@@ -1372,9 +1382,31 @@ request ten times a second for 40 s, of which 399 are answered with nothing betw
 Both ends are to be new for that. A server of up to 313.71 does not know when to stop: with a new client it answers nearly all
 of them as well, but over UDP most after one to three seconds.
 
-The first two to four seconds go to finding that out, once a day. With four names given, of which only the last gets through,
-the first answer came 3.6 s after the start; with two, nothing was answered for 1.4 s, and 200 MB asked for meanwhile were
-there after 4 s, where it is 2.6 with nothing between.
+That is found out once a day, and takes the longer the farther the server is. Such a network stands at your own door: what the
+server sends has come all the way before it is counted. Measured with it there, a request ten times a second for 30 s, one route,
+the slowest of the first seconds, in the median of three runs:
+
+| there and back | 313.90 | now |
+|---|---|---|
+| 40 ms | 2.1 s | 0.5 s |
+| 60 ms | 2.4 s | 0.6 s |
+| 100 ms | 3.9 s | 1.1 s |
+| 150 ms | 4.8 s | 1.6 s |
+| 200 ms | 6.7 s | 1.9 s |
+
+After that each takes what it does with nothing between. The client does this: with a server of 313.90 it is as soon. (Over 200 ms a
+client of 313.90 took connections that had been cut one after the other for one long one, and went by that: with four routes some of
+what was asked waited for seconds, for as long as it ran.)
+
+How it is that soon: a connection that has carried little is known to be cut when a few packets that the server answers at once have no
+answer, in place of questions put one after another. When the first is cut after a few tens of packets the next go by that at once,
+while another route finds out whether it was an accident. On a new one nothing is measured before there is word that it is heard, for
+else the measuring spends what the answer needs. The farther the server, the more of them stand by.
+
+Such a network knows a connection by the port of yours that it comes from, and goes on counting where the last one from there was,
+whichever program had it, until it has been silent for three minutes. So yours are taken one after another, in an order that the
+password draws, and the next run begins where this one has got to: none comes again for eight minutes, unless more are needed than
+that gives. (Windows hands them out one after another by itself.)
 
 Nothing of this is done before a connection is cut, and nothing of it goes on the wire. With `renew-flows = false` none of it is done at
 all: a session whose connection is cut is made anew.
@@ -1518,7 +1550,8 @@ there; no other address is taken.
 - `GET /v1/map`, on a node (`-mesh`): the network as it knows it. `POST /v1/map`
   does what `tsubasa-tun mesh` asks of it: `{"Do": "invite", "Can": "own"}`,
   `{"Do": "share", "Only": [{"Of": "nas", "What": ":8096"}]}`, or
-  `change` or `out` with `Who`, a name or an ID.
+  `change` or `out` with `Who`, a name or an ID. It is not for another machine to
+  ask, whatever that may see to here: this one would sign for it.
 - `GET /v1/about`: what program it is, its version, when it began, and whether
   it is on trial as it is.
 - `GET /v1/settings`: each setting, with its value, what it is unless set, and
@@ -1535,7 +1568,8 @@ there; no other address is taken.
   on (`-out`), "" for this server's own line. What is open stays.
 - `POST /v1/run`, `{"args": ["-version"]}`: runs `tsubasa-tun` with these arguments
   and answers with what it says, as it says it, and how it ended; it ends when
-  the asker leaves. With `-link` and no `-config` the link is of this server.
+  the asker leaves. With `-link` and no `-config` the link is of this server. Of the
+  commands that `mesh` has, another machine is given `show` alone.
 - `GET /v1/logs?after=N`: the last of the log, from line N on; with `wait` once there
   is more.
 - `POST /v1/restart` has the server begin again in its own place, if it says that it would
@@ -2276,9 +2310,9 @@ other had no session. A processor's branch predictor had the same hole, a table 
 all its programs write to and are led by, and was mended by writing down whose an entry
 is. The server does that for ports: its own are the host's from the start, with those
 that it tells sessions of, and that of any other program is once somebody has spoken to
-it. A client that takes one of these goes out by another, the same for all that it speaks
-to; it keeps every other, since a game may need the one it took. Only the first packet of
-a flow is looked at. On a host without the `nft` command the server's own ports alone are
+it, for a day from the last who did. A client that takes one of these goes out by another,
+the same for all that it speaks to; it keeps every other, since a game may need the one it
+took. Only the first packet of a flow is looked at. On a host without the `nft` command the server's own ports alone are
 kept.
 
 **What clients send as packets goes a shorter way**, with `-gateway`. Once a flow has

@@ -39,6 +39,7 @@ var state struct {
 	done      chan struct{} // closed when the run has returned
 	listening string
 	tun       bool // the run is the TUN mode, not the proxy
+	stopping  bool // the run was told to end and has not returned yet
 	lastErr   string
 }
 
@@ -105,9 +106,31 @@ func StartTun(config string, fd int64, p Protector) error {
 // (with the address it listens on, for the proxy), to fail, or to take
 // too long, in which case it is ended and waited for: an error leaves
 // nothing running.
+//
+// A run that is already stopping is waited out, not an error:
+// closing and reopening at once is a normal sequence, and failing
+// the reopen with "running already" left it to a rebuild cycle
+// that sometimes never connected. A run genuinely going, not
+// stopping, is still an error.
 func launch(tun bool, ended string, run func(ctx context.Context, ready func(string)) error) error {
-	state.Lock()
-	if state.cancel != nil {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	var done chan struct{}
+	for {
+		state.Lock()
+		if state.cancel == nil {
+			ctx, cancel = context.WithCancel(context.Background())
+			done = make(chan struct{})
+			state.cancel, state.done, state.listening, state.tun, state.stopping, state.lastErr = cancel, done, "", tun, false, ""
+			state.Unlock()
+			break
+		}
+		if state.stopping {
+			wait := state.done
+			state.Unlock()
+			<-wait
+			continue
+		}
 		what := "a proxy"
 		if state.tun {
 			what = "the TUN core"
@@ -115,10 +138,6 @@ func launch(tun bool, ended string, run func(ctx context.Context, ready func(str
 		state.Unlock()
 		return errors.New(what + " is running already: stop it first")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	state.cancel, state.done, state.listening, state.tun, state.lastErr = cancel, done, "", tun, ""
-	state.Unlock()
 
 	ready := make(chan string, 1)
 	failed := make(chan error, 1)
@@ -143,7 +162,7 @@ func launch(tun bool, ended string, run func(ctx context.Context, ready func(str
 		}()
 		state.Lock()
 		if state.done == done { // not stopped and started again meanwhile
-			state.cancel, state.listening, state.tun = nil, "", false
+			state.cancel, state.listening, state.tun, state.stopping = nil, "", false, false
 			if err != nil {
 				state.lastErr = err.Error()
 			}
@@ -173,6 +192,11 @@ func launch(tun bool, ended string, run func(ctx context.Context, ready func(str
 		}
 		return err
 	case <-time.After(startWait):
+		state.Lock()
+		if state.done == done {
+			state.stopping = true
+		}
+		state.Unlock()
 		cancel()
 		<-done
 		return errors.New("the tunnel did not come up in " + startWait.String())
@@ -193,6 +217,11 @@ func stopRun(tun bool) {
 	cancel, done := state.cancel, state.done
 	if state.tun != tun {
 		cancel = nil
+	} else if cancel != nil {
+		// Marked before cancelling, so a start that arrives while
+		// this run is ending waits for it (launch) instead of
+		// failing the reopen.
+		state.stopping = true
 	}
 	state.Unlock()
 	if cancel == nil {

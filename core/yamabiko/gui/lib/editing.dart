@@ -78,7 +78,10 @@ class Field extends TextFormField {
       super.onFieldSubmitted})
       : super(
             autocorrect: false,
-            enableSuggestions: false,
+            // Android takes a field without for a password that is shown: many
+            // keyboards have no new line there, and nothing but Latin.
+            enableSuggestions: Platform.isAndroid,
+            enableIMEPersonalizedLearning: false, // passwords are among it
             smartDashesType: SmartDashesType.disabled,
             smartQuotesType: SmartQuotesType.disabled);
 }

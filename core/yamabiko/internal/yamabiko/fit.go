@@ -19,7 +19,7 @@ const wideMTU = 65535
 // adapterMTU is the MTU of the adapter of a run whose tunnel takes packets of
 // up to within bytes.
 func adapterMTU(d *conf.Doc, within int) int {
-	if !d.Bool("streams.tcp", true) || runtime.GOOS != "linux" { // not yet tried with the other systems' adapters
+	if !d.Bool("streams.tcp", true) || runtime.GOOS != "linux" { // TsuXray: not android; TUN MTU stays 9000, official 65535 not taken // not yet tried with the other systems' adapters
 		return within
 	}
 	return wideMTU
@@ -120,9 +120,9 @@ func tooBig(pkt []byte, within int) []byte {
 	return about(pkt, [2]byte{3, 4}, [2]byte{2, 0}, uint32(within))
 }
 
-// refusal is what a machine answers that has nothing at the port pkt is for: a reset, or the ICMP error
+// Refusal is what a machine answers that has nothing at the port pkt is for: a reset, or the ICMP error
 // that says so. nil: one that is not answered.
-func refusal(pkt []byte) []byte {
+func Refusal(pkt []byte) []byte {
 	k, t, ok := flowIn(pkt)
 	if !ok || k.UDP {
 		return about(pkt, [2]byte{3, 3}, [2]byte{1, 4}, 0)

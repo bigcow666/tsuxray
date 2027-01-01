@@ -17,16 +17,15 @@ var serviceRun struct {
 	auto atomic.Bool // it starts with the system
 }
 
-const serviceControl = "unix:yamabiko.sock"
+const besideIt = "unix:yamabiko.sock"
 
-// controlOf is where the control plane listens. A service's has one place,
-// beside its configuration: the panel looks there, and only its user may
-// connect.
+// controlOf is where the control plane listens: beside the configuration, where the panel looks for it, unless that
+// says otherwise. A service's is there in any case, and only its user may connect.
 func controlOf(d *conf.Doc) string {
 	if serviceRun.user != "" {
-		return serviceControl
+		return besideIt
 	}
-	return strings.TrimSpace(d.Str("control", ""))
+	return strings.TrimSpace(d.Str("control", besideIt))
 }
 
 // serviceHandler serves POST /service?auto=0|1: whether the service starts with

@@ -79,6 +79,9 @@ public class TunService extends VpnService {
     private volatile int lastAppMode = 0;
     private volatile String lastTunAddr = "10.9.0.2";
     private volatile boolean lastIpv6Tunnel = false;
+    // 实际生效 route.ipv6 (block/direct/tunnel), MainActivity
+    // 经 CoreService 传来, 只为 TUN 日志打真值。
+    private volatile String lastIpv6Effective = "block";
 
     // token 必须由会话 final 捕获传入, 不读实例字段: 旧会话线程
     // 迟到的 started/failed/stopped 广播带旧 token, 主进程按 token
@@ -258,6 +261,37 @@ public class TunService extends VpnService {
     //   心侧事后才看得到, 触发了也救不回当前会话。
     // - 同用户另一 VPN App establish 时会被系统顶掉不共
     //   存, 扫到它绑一次也无害, 下次重建重新判定。
+    // 3903 身份地址 (去掉钉网只 protect) (基线 3891, 不叠 3895-3897): 内层地址
+    // 按身份 (包名 x userId) 定, 不按启动顺序。userId =
+    // uid / 100000 (分身/工作资料是第二个用户, 包名相同
+    // appId 相同)。正式主 .2/分身 .3/共存主 .4/共存分身
+    // .5, 自定义基址起算偏移。旧顺序错位: 主屏在分身挂着
+    // 时重启被判后启翻到 .3 与分身撞址, hub 回包被截走
+    // 持续断网切节点无效。
+    static String identityTunAddr(String tunAddr, String pkg, int uid) {
+        try {
+            int dot = tunAddr.lastIndexOf('.');
+            int last = Integer.parseInt(tunAddr.substring(dot + 1));
+            int offset = (pkg != null && pkg.endsWith(".coexist") ? 2 : 0)
+                    + (uid / 100000 != 0 ? 1 : 0);
+            int shifted = 2 + (last - 2 + offset) % 253;
+            return tunAddr.substring(0, dot + 1) + shifted;
+        } catch (Exception e) {
+            return tunAddr;
+        }
+    }
+
+    // 3903 去掉钉网只 protect (li 判): 双开/单开/集成/hev
+    // 全不 bindProcess/setUnderlying/bindSocket 钉物理网,
+    // 核心 socket 只 protect() 绕本 VPN 跟随系统默认网,
+    // 对齐 v2rayNG 双开不钉。旧后启钉网切空间回来仍连接
+    // 中, 嵌套截获假设无日志直证。身份定址保留。迟判定
+    // 转绑定/延迟重建同受此判定门控, 永不翻转 dualBindMode。
+    static boolean shouldBindPhysical(boolean integrated,
+                                      boolean otherVpnPresent) {
+        return false;
+    }
+
     private volatile int otherVpnOwnerUid = -1;
     private boolean scanOtherVpn(ConnectivityManager cm) {
         if (cm == null) return false;
@@ -840,6 +874,11 @@ public class TunService extends VpnService {
         if (tunAddr == null || tunAddr.isEmpty()) tunAddr = "10.9.0.2";
         boolean ipv6Tunnel = intent != null
                 && intent.getBooleanExtra("ipv6Tunnel", false);
+        String ipv6Eff = intent != null
+                ? intent.getStringExtra("ipv6Effective") : null;
+        if (ipv6Eff != null && !ipv6Eff.isEmpty())
+            lastIpv6Effective = ipv6Eff;
+        else if (ipv6Tunnel) lastIpv6Effective = "tunnel";
         log("TunService 收到: appMode=" + appMode + ", 名单 "
                 + (bypass == null || bypass.isEmpty()
                         ? 0 : bypass.split(",").length) + " 个",
@@ -899,7 +938,8 @@ public class TunService extends VpnService {
             if (cm != null) unbindDual(cm, sessionToken);
             log("网络清单(scan): " + networkInventory(cm)
                     + ", 本进程 uid=" + Process.myUid(), sessionToken);
-            dualBindMode = scanOtherVpn(cm);
+            boolean otherVpn = scanOtherVpn(cm);
+            dualBindMode = shouldBindPhysical(integrated, otherVpn);
             // 不再睡 150ms 复扫等对方 establish 进列表:
             // establish 后立即复扫 + 1.5 秒后重建判定 (见下)
             // 已覆盖同时启动竞态, 这 150ms 只拖每次单开启动。
@@ -910,9 +950,10 @@ public class TunService extends VpnService {
             wifiYieldTimedOut = false;
             Network physical = bestPhysicalNetwork(cm, dualBindMode);
             log(dualBindMode
-                    ? "VPN 底层网络: 双开后启动 (" + dualBindReason
+                    ? "VPN 底层网络: 双开后启动 ("
+                            + dualBindReason
                             + "), 绑物理网绕开先启动那层"
-                            + " (已验证优先, 未验证也绑; 当前观察: "
+                            + "; 已验证优先, 未验证也绑; 当前观察: "
                             + (physical != null
                                     ? describeNetwork(cm, physical)
                                     : "无物理网络") + ")"
@@ -930,18 +971,15 @@ public class TunService extends VpnService {
         // 包面断流。只读侧保持原址, 绑定侧错开一格。
         requestedTunAddr = tunAddr;
         effectiveTunAddr = tunAddr;
-        if (integrated && dualBindMode && tunAddr != null) {
-            try {
-                int dot = tunAddr.lastIndexOf('.');
-                int last = Integer.parseInt(tunAddr.substring(dot + 1));
-                int shifted = last >= 254 ? 2 : last + 1;
-                if (shifted != last) {
-                    effectiveTunAddr = tunAddr.substring(0, dot + 1) + shifted;
-                    log("双开内部分开: 内层地址 " + tunAddr + " -> "
-                            + effectiveTunAddr + " (与另一侧错开, "
-                            + "会话/源端口/paths 各自独立)", sessionToken);
-                }
-            } catch (Exception ignored) {}
+        if (integrated && tunAddr != null) {
+            effectiveTunAddr = identityTunAddr(tunAddr,
+                    getPackageName(), Process.myUid());
+            // 无条件打行 (含主屏 .2): 旧版只在错位时打,
+            // 主屏实际地址在日志里验不了 (盲区)。
+            log("身份定址: 内层地址 " + tunAddr + " -> "
+                    + effectiveTunAddr + " (包名xuserId="
+                    + (Process.myUid() / 100000)
+                    + ", 与启动顺序无关)", sessionToken);
         }
         String addrForTun = effectiveTunAddr != null ? effectiveTunAddr : tunAddr;
         // 对齐 v2rayNG: VPN 网络标 unmetered。不标时系统按底层网络
@@ -973,11 +1011,22 @@ public class TunService extends VpnService {
                         addrForTun.substring(addrForTun.lastIndexOf('.') + 1));
             } catch (Exception ignored) {}
             builder.addAddress("fd09::" + Integer.toHexString(last), 64);
-            log("TUN IPv6 允许档: " + addrForTun + " + fd09::"
-                    + Integer.toHexString(last) + "/64, ::/0 走隧道",
+            log("TUN IPv6 tunnel: " + addrForTun + " + fd09::"
+                    + Integer.toHexString(last) + "/64, ::/0 走隧道"
+                    + " (route.ipv6=tunnel)",
                     sessionToken);
         } else {
             builder.addAddress("fd00::2", 128);
+            // block/direct 也打日志行 (此前只有 tunnel 有行,
+            // 判读缺口): fd00::2/128 只收不漏, ::/0 进 TUN
+            // 由核心按 route.ipv6 拒绝 (block) 或直连 (direct)。
+            log("TUN IPv6 " + (integrated ? lastIpv6Effective
+                    : "普通节点")
+                    + ": fd00::2/128 只收不漏, ::/0 进 TUN"
+                    + (integrated
+                            ? " (route.ipv6=" + lastIpv6Effective + ")"
+                            : ""),
+                    sessionToken);
         }
         for (String route : PUBLIC_ROUTES) {
             int slash = route.indexOf('/');
@@ -1032,7 +1081,7 @@ public class TunService extends VpnService {
         // 后复扫一次 (ownerUid 排除自己): 发现另一层就
         // 转双开绑定; 对方更晚启动时它自己会扫到并绑,
         // 本侧保持只读。两侧同理, 不分主系统/分身。
-        if (fd != null && !dualBindMode && scanOtherVpn(cm)) {
+        if (fd != null && !dualBindMode && shouldBindPhysical(integrated, true) && scanOtherVpn(cm)) {
             // 同时启动原子判定: 跨主系统/分身无共享文件锁
             // (各自沙盒), 用系统 VPN 列表+ownerUid 定序:
             // uid 大者绑、uid 小者只读, 两侧算出同一结论,
@@ -1063,7 +1112,7 @@ public class TunService extends VpnService {
                 }
             }
         }
-        if (fd != null && !dualBindMode) {
+        if (fd != null && !dualBindMode && shouldBindPhysical(integrated, true)) {
             // 对方 establish 晚于本侧复扫的窗口: 1.5 秒后再
             // 扫一次, 发现另一层且定序归本侧才转绑定。
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
@@ -1274,6 +1323,10 @@ public class TunService extends VpnService {
                 if (guard.warning != null)
                     log(guard.warning, sessionToken);
                 config = guard.config;
+                // 启动期间已被停止/新会话取代: 不再建 TUN、不再
+                // 起核心, 免旧会话迟到 startTun 抢新会话的核心位
+                // (关开偶发 "running already" 连不上)。
+                if (gen != integratedGen || integratedStopping) return;
                 int tunMtu = guard.tunMtu;
                 if (!String.valueOf(tunMtu).equals(guard.origTunMtu)) {
                     log("配置守卫: 落盘配置 tun-mtu=" + guard.origTunMtu
@@ -1357,6 +1410,7 @@ public class TunService extends VpnService {
                 try {
                     Mobile.setConfigPath(cfgFile.getAbsolutePath());
                 } catch (Throwable ignored) {}
+                if (gen != integratedGen || integratedStopping) return;
                 Mobile.startTun(config, tunFd.getFd(), new Protector() {
                     @Override
                     public boolean protect(long fd) {
@@ -1689,7 +1743,12 @@ public class TunService extends VpnService {
     }
 
     private synchronized void stopTun(long sessionToken) {
-        boolean wasActive = running || tunFd != null || integratedStarted;
+        // integratedStarting 也算活动: 启动线程还在预加载/建 TUN
+        // 时关连接, 核心虽未起, 旧线程随后仍会 startTun; 不停
+        // 它的话新会话 startTun 撞 "running already" 偶发连不上。
+        // Mobile.stopTun 幂等且等旧运行真正结束, 无运行是空转。
+        boolean wasActive = running || tunFd != null || integratedStarted
+                || integratedStarting;
         if (integratedMode) {
             integratedStopping = true;
             integratedGen++;

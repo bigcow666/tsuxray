@@ -167,27 +167,23 @@ func runControlSock(addr string, cli relay.Transport, exits []string, cfgPath, s
 // application, and driving POSTs stay refused rather than token-only on a shared door. The
 // phone path (cfgPath "": configuration held as text by the app, RunAndroidTun/RunProxy)
 // never opens the catch-all either, token or no token (3855 P6): an empty token there is a
-// missing credential, not a desktop. Only the desktop (a real cfgPath, no token) keeps the
-// catch-all, or nobody could drive it.
+// missing credential, not a desktop. Since 314.03 the desktop does not open it either:
+// nobody can drive it until the socket file can be made (control = "unix:PATH" names
+// another place for the file); the address and port answer what may be looked at alone.
 func serveControl(addr, cfgPath, sockCfgPath, token string, control http.Handler) (stop func(), where string, err error) {
 	ln, where, err := controlListen(addr, sockCfgPath)
 	if err != nil {
 		return nil, "", err
 	}
-	doors, open := []net.Listener{ln}, lookable
+	doors := []net.Listener{ln}
 	if !strings.HasPrefix(addr, "unix:") {
 		if file, at, err := controlListen(socketOf(sockCfgPath), sockCfgPath); err != nil {
-			if token == "" && cfgPath != "" {
-				open = []string{"/"} // or nobody could drive it
-				log.Printf("yamabiko: control: anybody on this machine can drive yamabiko at %s, for there is no socket file to do it by: %v", addr, err)
-			} else {
-				log.Printf("yamabiko: control: no socket file to drive yamabiko by (%v); at %s only what may be looked at answers, driving POSTs are refused (no catch-all on the phone path)", err, addr)
-			}
+			log.Printf("yamabiko: control: nobody can drive yamabiko, for there is no socket file to do it by, and %s is there to look alone: %v. control = \"unix:PATH\" names another place for the file", addr, err)
 		} else {
 			doors, where = append(doors, file), at+", and to look at "+where
 		}
 	}
-	return answers(local.Guard(control, open...), cfgPath, doors...), where, nil
+	return answers(local.Guard(control, lookable...), cfgPath, doors...), where, nil
 }
 
 // answers has h answer at each of doors, until it is stopped.

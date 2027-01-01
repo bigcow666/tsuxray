@@ -165,6 +165,10 @@ var privateRanges = func() *ipRanges {
 var (
 	dnsDirectResolver = netip.MustParseAddr("223.5.5.5")
 	dnsTunnelResolver = netip.MustParseAddr("1.1.1.1")
+	// dnsTunnelResolver6 is the tunnel resolver's v6 literal,
+	// asked on a pure-v6 exit where the v4 resolver is
+	// unreachable; a v6 entry in the official dns key overrides.
+	dnsTunnelResolver6 = netip.MustParseAddr("2606:4700:4700::1111")
 )
 
 // foreignSuffixes never go direct, whatever the generated smart-domain
@@ -419,6 +423,14 @@ type dnsKey struct {
 type androidRouter struct {
 	mode androidMode
 	ipv6 string // route.ipv6: block, direct or tunnel
+	// pureV6 marks an exit with no IPv4 egress (android.pure-v6):
+	// AAAA is retained and global IPv6 tunnels even under a
+	// config block, and tunnel DNS is asked of a v6 resolver
+	// (streamroute dnsAskAddr) — forcing v4 there forces the
+	// dead path. No DNS64/NAT64 synthesis: a v4-only name on a
+	// pure-v6 exit has no complete client-side answer (it needs
+	// a v4 egress — WARP or a dual-stack relay exit).
+	pureV6 bool
 	// own4 and own6 are the adapter's own networks (tun-addr masked):
 	// what is for them is the tunnel's, whatever the private ranges say.
 	own4, own6 netip.Prefix
@@ -460,7 +472,9 @@ type androidRouter struct {
 	refuseHeldBlock  int
 	refuseHeldOrphan int
 	refuseHeldAAAA   int
+	refuseHeldSVCB   int
 	refuseHeldBucket int // bucket-denied drops, aggregated like refusals
+	refuseHeldWB     int // writeBack failures, aggregated like refusals
 	// refusedFlows: flow tuples a refusal was actually sent for,
 	// with expiry. A repeat packet of the same flow inside the
 	// TTL is dropped without spending another bucket token
@@ -482,6 +496,33 @@ type androidRouter struct {
 	dnsInFlight   map[dnsDupKey]*dnsFlight
 	dnsByAnswer   map[dnsKey]dnsDupKey
 	dnsRetryAfter time.Duration
+	// Happy Eyeballs gate (3887A): a stream SYN is answered
+	// locally at once, so an unproven v6 candidate (manual
+	// proxy AAAA retained under block) wins the application's
+	// race before the exit's dial is known to work, and a
+	// blackholed v6 egress then costs the dial timeout. Such
+	// a SYN is held heHold briefly so a v4 candidate started
+	// a stagger later commits first; data back over a held
+	// flow proves the egress (v6ProvenUntil, likewise v4 on a
+	// pure-v6 exit where v4 is the dead candidate), and a
+	// reset with no data marks the v6 address bad for a
+	// minute, refused in place instead of re-dialled.
+	// heHoldAfter is a field so tests can shorten it.
+	heHoldAfter   time.Duration
+	heHeld        map[flowKey]uint64
+	heWatched     map[flowKey]time.Time
+	heWatching    atomic.Int32 // len(heWatched), for a lock-free inbound fast path
+	heSeq         uint64
+	v6ProvenUntil time.Time
+	v4ProvenUntil time.Time
+	v6Bad         map[netip.Addr]time.Time
+	// Proxy-name DNS answer cache + sibling prefetch (3887A):
+	// a serial resolver asking A, then AAAA, then SVCB for a
+	// manual proxy name paid a tunnel RTT per type. The first
+	// question prefetches its siblings in parallel; followers
+	// are answered from this cache within the answer's TTL.
+	dnsCache       map[dnsCacheKey]dnsCacheEntry
+	dnsPrefetching map[dnsCacheKey]bool
 
 	nDirect, nTunnel, nDrop, nLearned atomic.Uint64
 	// Single-flow fast path: the download's ACK stream is one tuple
@@ -499,6 +540,14 @@ type androidRouter struct {
 	// actually sent so the log/count never claim a refusal the
 	// application never saw.
 	nRefuseBucketDropped atomic.Uint64
+	// nWriteBackFail: refusals that could
+	// not be written to the adapter (counted and logged, never
+	// silently dropped).
+	nWriteBackFail atomic.Uint64
+	// exitCap is the exit-capability state (exitcap.go): the
+	// passive suspected-pure-v6 detector and pure-v6 refusal
+	// log aggregation, with its own mutex.
+	exitCap exitCapState
 }
 
 // learnedEntry is an address a manual name rule's DNS answer named,
@@ -530,9 +579,14 @@ func newAndroidRouter(mode androidMode, ipv6 string, ranges *ipRanges, manual *m
 		dnsTunnel: nat.NewDNSSteer(dnsTunnelResolver),
 		flows:     make(map[flowKey]*flowState), learned: make(map[netip.Addr]learnedEntry),
 		pending: make(map[dnsKey]pendingEntry), names: make(map[netip.Addr]nameEntry),
-		refusedFlows: make(map[flowKey]time.Time),
-		dnsInFlight:  make(map[dnsDupKey]*dnsFlight),
-		dnsByAnswer:  make(map[dnsKey]dnsDupKey),
+		refusedFlows:   make(map[flowKey]time.Time),
+		dnsInFlight:    make(map[dnsDupKey]*dnsFlight),
+		dnsByAnswer:    make(map[dnsKey]dnsDupKey),
+		heHeld:         make(map[flowKey]uint64),
+		heWatched:      make(map[flowKey]time.Time),
+		v6Bad:          make(map[netip.Addr]time.Time),
+		dnsCache:       make(map[dnsCacheKey]dnsCacheEntry),
+		dnsPrefetching: make(map[dnsCacheKey]bool),
 	}
 }
 
@@ -581,15 +635,17 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		return false
 	}
 	r.checkSmartFailures()
-	// DNS is steered by name, unless a manual address rule names the
-	// resolver itself: that rule is the placement, unsteered.
-	if r.manual.cidrVerdict(dst) == names.None {
-		if handled, tunnel := r.steerDNS(pkt, dst); handled {
-			if tunnel {
-				return r.toTunnel(pkt)
-			}
-			return false // injected direct, or answered/refused, by steerDNS
+	// DNS is steered by name. A manual address rule naming the
+	// resolver, or a private resolver, keeps its placement for
+	// ordinary questions — but steerDNS still sees the packet
+	// first, so a blocked name or an AAAA/SVCB question under
+	// IPv6 block is answered in place instead of leaking a real
+	// AAAA past the block (3886).
+	if handled, tunnel := r.steerDNS(pkt, dst); handled {
+		if tunnel {
+			return r.toTunnel(pkt)
 		}
+		return false // injected direct, or answered/refused, by steerDNS
 	}
 	switch r.placedVerdict(pkt, dst) {
 	case names.Direct:
@@ -601,6 +657,21 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		return false
 	default: // proxy: the tunnel (QUIC included: official VN
 		// downstream in the stream router, no ICMP graft here)
+		if r.refusePureV6V4(pkt, dst) {
+			// Marked pure-v6 exit (3887C): a tunnel-placed
+			// v4 destination is refused here, explicitly
+			// and at once (exitcap.go), never faked through
+			// a local SYN-ACK to a late reset. This runs
+			// before the 3887A pure-v6 HE hold below: an
+			// immediate reset lets Happy Eyeballs settle on
+			// v6 faster than holding the dead v4 leg, so
+			// the hold now only covers packets the refusal
+			// exempts.
+			return false
+		}
+		if r.heGate4(pkt, dst) {
+			return false // held briefly: pure-v6 dead-path candidate
+		}
 		return r.toTunnel(pkt)
 	}
 }
@@ -753,9 +824,6 @@ func tcpChecksum(pkt []byte) uint16 {
 // writes no table, and no question is probed or learned from — off is
 // off, not merely unsteered.
 func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bool) {
-	if privateRanges.contains(dst) {
-		return false, false // the LAN's own resolver: left alone
-	}
 	if dport, payload, ok := udpDstPort(pkt); ok && dport == 53 {
 		_, name, qtype, parsed := parseDNSQuery(payload)
 		verdict := names.None
@@ -765,23 +833,57 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 		if verdict == names.Block {
 			// A blocked name does not exist: NODATA at once, so the
 			// application stops instead of resolving and retrying.
+			// Whatever resolver was addressed — private and
+			// manual-CIDR resolvers included.
 			r.nDrop.Add(1)
 			r.sendRefusal("BLOCK", dst, dnsNoDataReply(pkt, payload), false)
 			return true, false
 		}
-		if parsed && qtype == 28 && r.ipv6 == routeIPv6Block && r.mode != androidDirect {
-			// IPv6 is refused in this mode, so an AAAA answer only sends
-			// the application to an address it cannot use, to wait on the
-			// refusal. Answer NODATA here instead: no IPv6 address, fall
-			// back to the A record at once. (route.ipv6 = "direct" or
-			// "tunnel" lets the question through.) TCP DNS cannot be
-			// answered this way; its AAAA
-			// answers meet the refusal, a reset, which is prompt.
-			// Counted/logged like every other refusal (3855
-			// P4): sendRefusal only claims it if written.
-			r.nDrop.Add(1)
-			r.sendRefusal("AAAA", dst, dnsNoDataReply(pkt, payload), false)
+		smartDirect := r.mode == androidSplit && parsed && verdict == names.None &&
+			!isForeignName(name) && r.smart.contains(name)
+		if parsed && r.exitCapDNSHandled(pkt, payload, dst, verdict, smartDirect, qtype) {
+			// A for a tunnel-placed name on a marked pure-v6
+			// exit (3887C): answered NODATA in place
+			// (exitcap.go) — the exit cannot dial the v4
+			// answer, and no DNS64/NAT64 is assumed to save
+			// it. Before the AAAA judgment and the 3887A
+			// proxy-name cache below: a cached A answer is
+			// never served for an exit that cannot dial it.
 			return true, false
+		}
+		if parsed && (qtype == 28 || qtype == 65) && r.ipv6 == routeIPv6Block &&
+			r.mode != androidDirect && verdict != names.Proxy && !r.pureV6 {
+			// IPv6 is refused in this mode, so an AAAA answer (or
+			// an SVCB ipv6hint) only sends the application to an
+			// address it cannot use, to wait on the refusal.
+			// Answer NODATA here instead: fall back to the A
+			// record at once. A manual proxy name keeps its AAAA
+			// (its learned v6 tunnels in route6), a pure-v6 exit
+			// keeps every AAAA (v4 is the dead path there), and
+			// route.ipv6 direct/tunnel lets the question through.
+			// TCP DNS cannot be answered this way; its AAAA
+			// answers meet the route6 refusal, a reset, which is
+			// prompt. Counted/logged like every other refusal:
+			// sendRefusal only claims it if written.
+			kind := "AAAA"
+			if qtype == 65 {
+				kind = "SVCB"
+			}
+			r.nDrop.Add(1)
+			r.sendRefusal(kind, dst, dnsNoDataReply(pkt, payload), false)
+			return true, false
+		}
+		if verdict == names.Proxy && parsed &&
+			(qtype == 1 || qtype == 28 || qtype == 65) &&
+			r.cachedDNSAnswer(pkt, payload, name, qtype) {
+			// Answered in place from the prefetch cache
+			// (3887A): a serial resolver's follower pays no
+			// tunnel RTT. Siblings refresh in parallel.
+			r.prefetchProxyDNS(name, qtype)
+			return true, false
+		}
+		if privateRanges.contains(dst) || r.manual.cidrVerdict(dst) != names.None {
+			return false, false // the LAN's own / a ruled resolver: placed by address
 		}
 		r.sweepSteers()
 		if r.dnsDuplicate(pkt) {
@@ -805,13 +907,19 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			r.dnsTunnel.Query(pkt)
 			r.trackDNS(pkt, dst, true)
 			r.sniffQuery(pkt, verdict)
+			if parsed {
+				// Ask the sibling types in parallel now, so
+				// a serial resolver's AAAA/SVCB followers are
+				// answered from cache, not a tunnel RTT each.
+				r.prefetchProxyDNS(name, qtype)
+			}
 			r.nDNSTunnel.Add(1)
 			return true, true
 		}
 		if r.mode == androidDirect {
 			return false, false // unruled DNS in direct mode: as addressed
 		}
-		if r.mode == androidSplit && parsed && !isForeignName(name) && r.smart.contains(name) {
+		if smartDirect {
 			// Smart fallback: a geosite:cn name is asked of the
 			// domestic resolver direct, so it gets its domestic CDN
 			// answer; the answer is learned per address (China
@@ -840,12 +948,14 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 		return true, true
 	}
 	if k, _, ok := tcpFlow(pkt); ok && k.Dst.Port() == 53 {
-		if r.mode == androidDirect {
+		if r.mode == androidDirect || privateRanges.contains(dst) ||
+			r.manual.cidrVerdict(dst) != names.None {
 			return false, false
 		}
 		// The name is not in the SYN, so TCP DNS cannot be split by it:
 		// the whole connection goes to the tunnel resolver rather than
-		// asking a foreign name in the clear.
+		// asking a foreign name in the clear. On a pure-v6 exit the
+		// stream engine dials the v6 resolver instead (dnsAskAddr).
 		r.sweepSteers()
 		r.recordTCPFlow(pkt)
 		r.dnsTunnel.Query(pkt)
@@ -869,17 +979,46 @@ func dnsNoDataReply(pkt, payload []byte) []byte {
 	if !ok || off+4 > len(payload) || len(pkt) < 28 {
 		return nil
 	}
-	msg := make([]byte, 0, off+4)
+	msg := make([]byte, 0, off+4+64)
 	msg = append(msg, payload[:off+4]...)
 	flags := uint16(0x8000 | 0x0080)                       // QR, RA
 	flags |= binary.BigEndian.Uint16(payload[2:]) & 0x0100 // keep RD
 	binary.BigEndian.PutUint16(msg[2:], flags)
 	binary.BigEndian.PutUint16(msg[4:], 1) // one question
 	binary.BigEndian.PutUint16(msg[6:], 0) // no answers
-	binary.BigEndian.PutUint16(msg[8:], 0)
+	binary.BigEndian.PutUint16(msg[8:], 1) // one authority: the SOA below
 	binary.BigEndian.PutUint16(msg[10:], 0)
+	// An SOA with a 60s TTL/minimum so the resolver negative-
+	// caches this name/type instead of re-asking every time
+	// (the AAAA churn). The owner is the question name — the
+	// zone apex is not known here, and negative caching for
+	// exactly this name is the point.
+	msg = append(msg, 0xC0, 0x0C) // owner: the question name
+	msg = binary.BigEndian.AppendUint16(msg, 6)
+	msg = binary.BigEndian.AppendUint16(msg, 1)
+	msg = binary.BigEndian.AppendUint32(msg, 60) // TTL
+	soa := []byte{7, 'i', 'n', 'v', 'a', 'l', 'i', 'd', 0, 7, 'i', 'n', 'v', 'a', 'l', 'i', 'd', 0}
+	soa = binary.BigEndian.AppendUint32(soa, 1)       // serial
+	soa = binary.BigEndian.AppendUint32(soa, 7200)    // refresh
+	soa = binary.BigEndian.AppendUint32(soa, 3600)    // retry
+	soa = binary.BigEndian.AppendUint32(soa, 1209600) // expire
+	soa = binary.BigEndian.AppendUint32(soa, 60)      // minimum (negative TTL)
+	msg = binary.BigEndian.AppendUint16(msg, uint16(len(soa)))
+	msg = append(msg, soa...)
 
+	return dnsReplyPacket(pkt, msg)
+}
+
+// dnsReplyPacket carries a DNS answer msg back to pkt's asker,
+// from the resolver pkt addressed.
+func dnsReplyPacket(pkt, msg []byte) []byte {
+	if len(pkt) < 28 {
+		return nil
+	}
 	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+2 {
+		return nil
+	}
 	out := make([]byte, 20+8+len(msg))
 	out[0] = 0x45
 	binary.BigEndian.PutUint16(out[2:], uint16(len(out)))
@@ -1036,6 +1175,17 @@ func (r *androidRouter) dnsDuplicate(pkt []byte) bool {
 		r.forgetDNSLocked(key, f)
 		return false
 	}
+	if f.retried && now.Sub(f.sentAt) >= 2*r.dnsRetryDelay() {
+		// Both the ask and its one retransmit have had a full
+		// retry interval to answer and neither did (3887A):
+		// the flight is dead, and coalescing the application's
+		// own retransmit into it until the 2s TTL only adds
+		// the TTL to the recovery. Forget the flight and let
+		// this retransmit forward as a fresh ask; an answer
+		// to either ask still reaches the same socket.
+		r.forgetDNSLocked(key, f)
+		return false
+	}
 	return true
 }
 
@@ -1146,6 +1296,310 @@ func (r *androidRouter) dnsAnswered(pkt []byte) {
 	}
 }
 
+// ---- proxy-name DNS cache + sibling prefetch (3887A) ----
+//
+// A manual proxy name keeps its AAAA and SVCB (3886), so a
+// resolver that asks serially — A, wait, AAAA, wait, SVCB —
+// paid a tunnel RTT per type for one name. The first question
+// for such a name now prefetches its siblings in parallel over
+// the same datagram ask, and a follower is answered from this
+// cache in place, within the answer's own TTL (capped). Only
+// manual proxy names are cached: their answers are tunnelled
+// by rule, the cache never moves a flow the rule did not, and
+// a cached AAAA's addresses are learned exactly as an asked
+// one's are. An answer is cached only from our own prefetch or
+// from a question sniffQuery remembered, so an unsolicited
+// answer cannot poison it.
+
+type dnsCacheKey struct {
+	name  string
+	qtype uint16
+}
+
+type dnsCacheEntry struct {
+	msg      []byte // the answer as received, question included
+	storedAt time.Time
+	until    time.Time
+}
+
+const (
+	dnsCacheMaxTTL = 300 * time.Second
+	maxDNSCache    = 1024
+)
+
+// dnsQuestionOf reads a message's question name and type, query
+// or response.
+func dnsQuestionOf(msg []byte) (name string, qtype uint16, ok bool) {
+	if len(msg) < 12 || binary.BigEndian.Uint16(msg[4:]) != 1 {
+		return "", 0, false
+	}
+	name, off, ok := dnsName(msg, 12)
+	if !ok || off+4 > len(msg) {
+		return "", 0, false
+	}
+	return name, binary.BigEndian.Uint16(msg[off:]), true
+}
+
+// dnsAnswerTTL is the shortest TTL in an answer's record
+// sections, the bound a cache may hold it for; zero when there
+// is nothing cacheable (no records, or a zero TTL).
+func dnsAnswerTTL(msg []byte) time.Duration {
+	_, off, ok := dnsName(msg, 12)
+	if !ok || off+4 > len(msg) {
+		return 0
+	}
+	off += 4
+	total := int(binary.BigEndian.Uint16(msg[6:])) +
+		int(binary.BigEndian.Uint16(msg[8:])) +
+		int(binary.BigEndian.Uint16(msg[10:]))
+	var min uint32
+	for n := 0; n < total; n++ {
+		_, next, ok := dnsName(msg, off)
+		if !ok || next+10 > len(msg) {
+			return 0
+		}
+		ttl := binary.BigEndian.Uint32(msg[next+4:])
+		rdlen := int(binary.BigEndian.Uint16(msg[next+8:]))
+		if next+10+rdlen > len(msg) {
+			return 0
+		}
+		if min == 0 || ttl < min {
+			min = ttl
+		}
+		off = next + 10 + rdlen
+	}
+	if min == 0 {
+		return 0
+	}
+	hold := time.Duration(min) * time.Second
+	if hold > dnsCacheMaxTTL {
+		hold = dnsCacheMaxTTL
+	}
+	return hold
+}
+
+func (r *androidRouter) storeDNSCache(name string, qtype uint16, msg []byte) {
+	hold := dnsAnswerTTL(msg)
+	if hold == 0 {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dnsCache == nil {
+		r.dnsCache = make(map[dnsCacheKey]dnsCacheEntry)
+	}
+	if len(r.dnsCache) >= maxDNSCache {
+		for k, e := range r.dnsCache {
+			if now.After(e.until) {
+				delete(r.dnsCache, k)
+			}
+		}
+		if len(r.dnsCache) >= maxDNSCache {
+			return
+		}
+	}
+	r.dnsCache[dnsCacheKey{name, qtype}] = dnsCacheEntry{
+		msg: append([]byte(nil), msg...), storedAt: now, until: now.Add(hold)}
+}
+
+// cachedDNSAnswer answers pkt's question from the cache when a
+// fresh entry stands for it, and says whether it did. The
+// answer keeps the asker's ID and question bytes (a name's
+// case is the asker's own); compression pointers into the
+// question stay valid because the spliced question is the same
+// length, checked before splicing.
+func (r *androidRouter) cachedDNSAnswer(pkt, payload []byte, name string, qtype uint16) bool {
+	r.mu.Lock()
+	e, seen := r.dnsCache[dnsCacheKey{name, qtype}]
+	fresh := seen && r.now().Before(e.until)
+	if seen && !fresh {
+		delete(r.dnsCache, dnsCacheKey{name, qtype})
+	}
+	r.mu.Unlock()
+	if !fresh {
+		return false
+	}
+	msg := append([]byte(nil), e.msg...)
+	age := uint32(r.now().Sub(e.storedAt) / time.Second)
+	if age > 0 {
+		// Serve the TTL the answer has left, not the one it
+		// arrived with, or the asker's cache extends it again.
+		_, off, ok := dnsName(msg, 12)
+		if ok && off+4 <= len(msg) {
+			off += 4
+			total := int(binary.BigEndian.Uint16(msg[6:])) +
+				int(binary.BigEndian.Uint16(msg[8:])) +
+				int(binary.BigEndian.Uint16(msg[10:]))
+			for n := 0; n < total; n++ {
+				_, next, ok := dnsName(msg, off)
+				if !ok || next+10 > len(msg) {
+					break
+				}
+				ttl := binary.BigEndian.Uint32(msg[next+4:])
+				if ttl > age {
+					binary.BigEndian.PutUint32(msg[next+4:], ttl-age)
+				} else {
+					binary.BigEndian.PutUint32(msg[next+4:], 1)
+				}
+				off = next + 10 + int(binary.BigEndian.Uint16(msg[next+8:]))
+				if off > len(msg) {
+					break
+				}
+			}
+		}
+	}
+	copy(msg[0:2], payload[0:2]) // the asker's transaction ID
+	if binary.BigEndian.Uint16(payload[2:])&0x0100 != 0 {
+		binary.BigEndian.PutUint16(msg[2:], binary.BigEndian.Uint16(msg[2:])|0x0100)
+	}
+	_, qEnd, ok1 := dnsName(payload, 12)
+	_, cEnd, ok2 := dnsName(msg, 12)
+	if ok1 && ok2 && qEnd == cEnd && qEnd+4 <= len(payload) && qEnd+4 <= len(msg) {
+		copy(msg[12:qEnd+4], payload[12:qEnd+4])
+	}
+	reply := dnsReplyPacket(pkt, msg)
+	if reply != nil {
+		r.learnNames(reply) // connlog naming, as an asked answer gets
+	}
+	if reply == nil || r.writeBack == nil || r.writeBack(reply) != nil {
+		r.nWriteBackFail.Add(1)
+		r.logRefusal("WRITEBACK", netip.Addr{})
+	}
+	return true
+}
+
+// prefetchProxyDNS asks the sibling types of a manual proxy
+// name in parallel, so a serial resolver's followers hit the
+// cache instead of the tunnel. Deduplicated per name/type and
+// skipped while a fresh entry stands.
+func (r *androidRouter) prefetchProxyDNS(name string, except uint16) {
+	if r.streams == nil {
+		return
+	}
+	for _, qtype := range []uint16{1, 28, 65} {
+		if qtype == except {
+			continue
+		}
+		key := dnsCacheKey{name, qtype}
+		r.mu.Lock()
+		if r.dnsPrefetching == nil {
+			r.dnsPrefetching = make(map[dnsCacheKey]bool)
+		}
+		if e, seen := r.dnsCache[key]; seen && r.now().Before(e.until) {
+			r.mu.Unlock()
+			continue
+		}
+		if r.dnsPrefetching[key] {
+			r.mu.Unlock()
+			continue
+		}
+		r.dnsPrefetching[key] = true
+		r.mu.Unlock()
+		go func(key dnsCacheKey) {
+			defer func() {
+				r.mu.Lock()
+				delete(r.dnsPrefetching, key)
+				r.mu.Unlock()
+			}()
+			question := buildDNSQuestion(key.name, key.qtype)
+			src := dnsTunnelResolver
+			if r.own4.IsValid() {
+				src = r.own4.Addr()
+			}
+			pkt, ok := names.Packet(netip.AddrPortFrom(src, 0),
+				netip.AddrPortFrom(dnsTunnelResolver, 53), question)
+			if !ok {
+				return
+			}
+			answer, err := r.streams.askRaw(pkt, question)
+			if err != nil {
+				return // the follower asks for itself, as before
+			}
+			if r.manual.nameVerdict(key.name) != names.Proxy {
+				return // the rule moved while asking: keep nothing
+			}
+			if an, at, ok := dnsQuestionOf(answer); !ok || an != key.name || at != key.qtype {
+				return // not the answer to what was asked: keep nothing
+			}
+			r.storeDNSCache(key.name, key.qtype, answer)
+			r.learnProxyAnswer(answer)
+		}(key)
+	}
+}
+
+// learnProxyAnswer learns a prefetched answer's addresses under
+// the proxy verdict, as sniffResponse learns an asked one's,
+// so a cached AAAA's v6 address tunnels in route6.
+func (r *androidRouter) learnProxyAnswer(msg []byte) {
+	_, _, addrs, ok := parseDNSResponse(msg)
+	if !ok {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range addrs {
+		hold := time.Duration(a.ttl) * time.Second
+		if hold < learnMin {
+			hold = learnMin
+		}
+		if hold > learnMax {
+			hold = learnMax
+		}
+		if len(r.learned) < maxLearned {
+			if _, had := r.learned[a.addr]; !had {
+				r.nLearned.Add(1)
+			}
+			r.learned[a.addr] = learnedEntry{names.Proxy, now.Add(hold)}
+		}
+	}
+}
+
+// cacheAskedAnswer caches an answer to a question sniffQuery
+// remembered for a manual proxy name. Called on the way back,
+// before sniffResponse forgets the question.
+func (r *androidRouter) cacheAskedAnswer(pkt []byte) {
+	src, dst, payload, ok := udpPayload(pkt)
+	if !ok || src.Port() != 53 || len(payload) < 12 ||
+		binary.BigEndian.Uint16(payload[2:])&0x8000 == 0 {
+		return
+	}
+	name, qtype, ok := dnsQuestionOf(payload)
+	if !ok || (qtype != 1 && qtype != 28 && qtype != 65) ||
+		r.manual.nameVerdict(name) != names.Proxy {
+		return
+	}
+	id := binary.BigEndian.Uint16(payload)
+	r.mu.Lock()
+	_, remembered := r.pending[dnsKey{id, dst, src}]
+	r.mu.Unlock()
+	if remembered {
+		r.storeDNSCache(name, qtype, payload)
+	}
+}
+
+// buildDNSQuestion is a standard RD question for name/qtype,
+// for the prefetch ask. The ID is the ask's own; nothing else
+// matches on it.
+func buildDNSQuestion(name string, qtype uint16) []byte {
+	msg := make([]byte, 12)
+	binary.BigEndian.PutUint16(msg[0:], 0x3887)
+	binary.BigEndian.PutUint16(msg[2:], 0x0100) // RD
+	binary.BigEndian.PutUint16(msg[4:], 1)
+	for _, label := range strings.Split(name, ".") {
+		if label == "" {
+			continue
+		}
+		msg = append(msg, byte(len(label)))
+		msg = append(msg, label...)
+	}
+	msg = append(msg, 0)
+	msg = binary.BigEndian.AppendUint16(msg, qtype)
+	msg = binary.BigEndian.AppendUint16(msg, 1)
+	return msg
+}
+
 // refusedFlowTTL is how long a sent refusal covers its flow.
 // 3856: 300ms, not 3855's 2s -- long enough to absorb a churn
 // burst's repeats without spending bucket tokens, short enough
@@ -1215,9 +1669,13 @@ func (r *androidRouter) sendRefusal(kind string, dst netip.Addr, reply []byte, b
 		return false
 	}
 	if reply == nil || r.writeBack == nil {
+		r.nWriteBackFail.Add(1)
+		r.logRefusal("WRITEBACK", dst)
 		return false
 	}
 	if err := r.writeBack(reply); err != nil {
+		r.nWriteBackFail.Add(1)
+		r.logRefusal("WRITEBACK", dst)
 		return false
 	}
 	r.logRefusal(kind, dst)
@@ -1274,9 +1732,11 @@ func (r *androidRouter) route6(pkt []byte) bool {
 			r.nDrop.Add(1) // neither the tunnel nor a dial can carry these
 			return false
 		}
-		// A manual address rule places IPv6 too. Proxy is honoured only
-		// where the tunnel carries IPv6 (route.ipv6 = "tunnel"); under
-		// block or direct it falls through to that handling below.
+		// A manual address rule places IPv6 too, proxy included
+		// under every route.ipv6: a manual proxy name keeps its
+		// AAAA under block, so the address it learns (and a
+		// manually proxied range) must tunnel here or the two
+		// halves disagree (3886).
 		switch r.manual.cidrVerdict(dst) {
 		case names.Direct:
 			return r.injectDirect6(pkt, dst)
@@ -1290,9 +1750,10 @@ func (r *androidRouter) route6(pkt []byte) bool {
 			}
 			return false
 		case names.Proxy:
-			if r.ipv6 == routeIPv6Tunnel {
-				return r.tunnel6(pkt, dst)
-			}
+			return r.tunnel6(pkt, dst)
+		}
+		if r.learnedVerdict(dst) == names.Proxy {
+			return r.tunnel6(pkt, dst) // a manual proxy name's learned AAAA
 		}
 		if r.mode == androidDirect {
 			return r.injectDirect6(pkt, dst)
@@ -1306,10 +1767,12 @@ func (r *androidRouter) route6(pkt []byte) bool {
 		if isPrivate6(dst) {
 			return r.injectDirect6(pkt, dst)
 		}
-		switch r.ipv6 {
-		case routeIPv6Direct:
+		switch {
+		case r.ipv6 == routeIPv6Direct:
 			return r.injectDirect6(pkt, dst)
-		case routeIPv6Tunnel:
+		case r.ipv6 == routeIPv6Tunnel || r.pureV6:
+			// A pure-v6 exit tunnels IPv6 even if the config
+			// still says block: v6 is its only egress.
 			return r.tunnel6(pkt, dst)
 		}
 	} else if r.mode == androidDirect || r.ipv6 == routeIPv6Direct {
@@ -1335,6 +1798,21 @@ func (r *androidRouter) route6(pkt []byte) bool {
 	return false
 }
 
+// learnedVerdict is the unexpired learned placement for dst.
+func (r *androidRouter) learnedVerdict(dst netip.Addr) names.Verdict {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.learned[dst]; ok {
+		if now.After(e.until) {
+			delete(r.learned, dst)
+		} else {
+			return e.verdict
+		}
+	}
+	return names.None
+}
+
 // tunnel6 sends an IPv6 packet into the tunnel, with the same orphan
 // rule as tunnelled IPv4: a TCP packet with no SYN for a connection
 // this router never saw is a previous run's pooled socket and is reset
@@ -1344,7 +1822,238 @@ func (r *androidRouter) tunnel6(pkt []byte, dst netip.Addr) bool {
 	if r.orphan6(pkt, dst, names.Proxy) {
 		return false
 	}
+	if r.heGate6(pkt, dst) {
+		return false // held briefly, or refused as known-bad
+	}
 	return r.toTunnel(pkt)
+}
+
+// ---- Happy Eyeballs gate (3887A) ----
+//
+// The stream engine completes the application's handshake
+// locally, before the exit has dialled anything: connect()
+// succeeds in ~0ms for a candidate whose egress may be a
+// blackhole, and the application's Happy Eyeballs race commits
+// to whichever candidate the local stack answered first, not
+// to one known reachable. Under route.ipv6=block that was
+// dormant while AAAA was answered NODATA; retaining a manual
+// proxy name's AAAA (3886) armed it. The gate holds an
+// unproven candidate's SYN for one HE stagger so the other
+// family, started a stagger later, commits first; the held
+// SYN is then released as before, so a v6-only name still
+// connects, one stagger later, and its first data proves the
+// egress for ten minutes. A reset with no data marks the
+// address bad for a minute and later SYNs are refused in
+// place, the prompt fallback block mode always gave. Only
+// stream-terminated SYNs are gated: packet-form SYNs get no
+// local SYN-ACK and race honestly already. route.ipv6=tunnel
+// is the user's explicit v6 choice and is not gated; on a
+// pure-v6 exit the dead candidate is v4, so tunnel-bound v4
+// SYNs are held instead and v6 never is.
+
+const (
+	heHoldDefault = 300 * time.Millisecond // one HE stagger (RFC 8305: 250ms) and a margin
+	heProofTTL    = 10 * time.Minute
+	heBadTTL      = time.Minute
+	heWatchTTL    = 30 * time.Second
+)
+
+func (r *androidRouter) heHold() time.Duration {
+	if r.heHoldAfter > 0 {
+		return r.heHoldAfter
+	}
+	return heHoldDefault
+}
+
+// heGate6 reports whether pkt was dealt with by the gate: held,
+// dropped as a held flow's retransmit/abandon, or refused as a
+// known-bad v6 address.
+func (r *androidRouter) heGate6(pkt []byte, dst netip.Addr) bool {
+	if r.ipv6 != routeIPv6Block || r.pureV6 || r.streams == nil {
+		return false
+	}
+	k, flags, ok := tcpFlow(pkt)
+	if !ok || k.Dst.Port() == 53 {
+		return false
+	}
+	if flags&(tcpRST|tcpFIN) != 0 {
+		return r.heCancelHeld(k)
+	}
+	if flags&tcpSYN == 0 || flags&tcpACK != 0 {
+		return false
+	}
+	if !r.streams.available(k, false) {
+		return false // packet-form: no local SYN-ACK, honest race
+	}
+	now := r.now()
+	r.mu.Lock()
+	if _, held := r.heHeld[k]; held {
+		r.mu.Unlock()
+		return true // retransmit of a held SYN: the original is coming
+	}
+	if now.Before(r.v6ProvenUntil) {
+		r.mu.Unlock()
+		return false
+	}
+	if until, bad := r.v6Bad[dst]; bad && now.Before(until) {
+		r.mu.Unlock()
+		r.nDrop.Add(1)
+		if !r.recentlyRefused(pkt) {
+			reply, dropped := r.refuse6(pkt)
+			if r.sendRefusal("IPv6", dst, reply, dropped) {
+				r.rememberRefused(pkt)
+			}
+		}
+		return true
+	}
+	r.mu.Unlock()
+	r.heHoldSYN(k, pkt)
+	return true
+}
+
+// heGate4 is the pure-v6 mirror: tunnel-bound v4 is the dead
+// candidate there, held one stagger so v6 commits first. Data
+// back over a held v4 flow proves the mark wrong (dual-stack
+// egress) and the hold stops for heProofTTL.
+func (r *androidRouter) heGate4(pkt []byte, dst netip.Addr) bool {
+	if !r.pureV6 || r.streams == nil || privateRanges.contains(dst) ||
+		r.own4.IsValid() && r.own4.Contains(dst) {
+		return false
+	}
+	k, flags, ok := tcpFlow(pkt)
+	if !ok || k.Dst.Port() == 53 {
+		return false
+	}
+	if flags&(tcpRST|tcpFIN) != 0 {
+		return r.heCancelHeld(k)
+	}
+	if flags&tcpSYN == 0 || flags&tcpACK != 0 {
+		return false
+	}
+	if !r.streams.available(k, false) {
+		return false
+	}
+	now := r.now()
+	r.mu.Lock()
+	if _, held := r.heHeld[k]; held {
+		r.mu.Unlock()
+		return true
+	}
+	proven := now.Before(r.v4ProvenUntil)
+	r.mu.Unlock()
+	if proven {
+		return false
+	}
+	r.heHoldSYN(k, pkt)
+	return true
+}
+
+func (r *androidRouter) heCancelHeld(k flowKey) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, held := r.heHeld[k]; !held {
+		return false
+	}
+	delete(r.heHeld, k) // the application abandoned it; never inject
+	return true
+}
+
+// heHoldSYN releases pkt to the tunnel after one stagger,
+// unless the application abandons the flow meanwhile, and
+// watches the flow for its outcome (data proves, reset
+// condemns: heObserve).
+func (r *androidRouter) heHoldSYN(k flowKey, pkt []byte) {
+	held := append([]byte(nil), pkt...)
+	r.mu.Lock()
+	if r.heHeld == nil {
+		r.heHeld = make(map[flowKey]uint64)
+		r.heWatched = make(map[flowKey]time.Time)
+		r.v6Bad = make(map[netip.Addr]time.Time)
+	}
+	r.heSeq++
+	token := r.heSeq
+	r.heHeld[k] = token
+	r.mu.Unlock()
+	time.AfterFunc(r.heHold(), func() {
+		r.mu.Lock()
+		if r.heHeld[k] != token {
+			r.mu.Unlock()
+			return // abandoned while held
+		}
+		delete(r.heHeld, k)
+		if len(r.heWatched) >= 4096 {
+			now := r.now()
+			for wk, at := range r.heWatched {
+				if now.Sub(at) > heWatchTTL {
+					delete(r.heWatched, wk)
+					r.heWatching.Add(-1)
+				}
+			}
+		}
+		if len(r.heWatched) < 4096 {
+			if _, seen := r.heWatched[k]; !seen {
+				r.heWatching.Add(1)
+			}
+			r.heWatched[k] = r.now()
+		}
+		r.mu.Unlock()
+		r.toTunnel(held)
+	})
+}
+
+// heObserve reads a packet on its way back to the application
+// for a watched flow's outcome. Only payload counts as proof:
+// the local stack ACKs the application's data itself, so a
+// bare ACK says nothing about the exit's dial. A reset with
+// no payload first is the dial failing (or the target
+// refusing): while the egress is unproven the v6 address is
+// marked bad; once proven, one target's refusal must not
+// poison the family.
+func (r *androidRouter) heObserve(pkt []byte) {
+	if r.heWatching.Load() == 0 {
+		return // the common case: nothing held, no lock taken
+	}
+	k, b, ok := flowIn(pkt)
+	if !ok || k.UDP || len(b) < 20 {
+		return
+	}
+	out := flowKey{Src: k.Dst, Dst: k.Src} // the watched outbound tuple
+	r.mu.Lock()
+	at, watched := r.heWatched[out]
+	if !watched {
+		r.mu.Unlock()
+		return
+	}
+	if r.now().Sub(at) > heWatchTTL {
+		delete(r.heWatched, out)
+		r.heWatching.Add(-1)
+		r.mu.Unlock()
+		return
+	}
+	hdr := int(b[12]>>4) * 4
+	payload := hdr >= 20 && len(b) > hdr
+	remote := k.Src.Addr()
+	switch {
+	case payload:
+		delete(r.heWatched, out)
+		r.heWatching.Add(-1)
+		if remote.Is6() {
+			r.v6ProvenUntil = r.now().Add(heProofTTL)
+			delete(r.v6Bad, remote)
+		} else {
+			r.v4ProvenUntil = r.now().Add(heProofTTL)
+		}
+	case b[13]&tcpRST != 0:
+		delete(r.heWatched, out)
+		r.heWatching.Add(-1)
+		if remote.Is6() && !r.now().Before(r.v6ProvenUntil) {
+			if r.v6Bad == nil {
+				r.v6Bad = make(map[netip.Addr]time.Time)
+			}
+			r.v6Bad[remote] = r.now().Add(heBadTTL)
+		}
+	}
+	r.mu.Unlock()
 }
 
 // orphan6 is the IPv6 orphan rule shared by the direct and tunnel
@@ -1608,6 +2317,7 @@ func (r *androidRouter) RouteInbound(pkt []byte) bool {
 // steered answer's source is restored to the resolver the application
 // addressed.
 func (r *androidRouter) rewriteInbound(pkt []byte) {
+	r.heObserve(pkt)
 	// All four only act on a DNS answer (source port 53, UDP for
 	// learn/sniff, UDP or TCP for the steers); everything else was
 	// parsed four times to learn that. IPv6 keeps the old path.
@@ -1620,6 +2330,7 @@ func (r *androidRouter) rewriteInbound(pkt []byte) {
 	}
 	r.dnsAnswered(pkt)
 	r.learnNames(pkt)
+	r.cacheAskedAnswer(pkt)
 	r.sniffResponse(pkt)
 	r.dnsDirect.Reply(pkt)
 	r.dnsTunnel.Reply(pkt)
@@ -1694,6 +2405,9 @@ func (r *androidRouter) nameOf(ip string) string {
 // the refusal and keeps retrying reads as a count, which is itself the
 // diagnosis (it will not fall back).
 func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
+	if kind == "AAAA" || kind == "SVCB" {
+		r.noteAAAAForced() // exitcap.go suspected-pure-v6 evidence
+	}
 	now := r.now()
 	r.mu.Lock()
 	if now.Sub(r.refuseLogAt) < 30*time.Second {
@@ -1706,6 +2420,10 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 			r.refuseHeldOrphan++
 		case "AAAA":
 			r.refuseHeldAAAA++
+		case "SVCB":
+			r.refuseHeldSVCB++
+		case "WRITEBACK":
+			r.refuseHeldWB++
 		case "BUCKET":
 			r.refuseHeldBucket++
 		default:
@@ -1716,13 +2434,14 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 	}
 	heldVN, heldV6, heldBlock, heldOrphan := r.refuseHeldVN, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan
 	heldAAAA, heldBucket := r.refuseHeldAAAA, r.refuseHeldBucket
+	heldSVCB, heldWB := r.refuseHeldSVCB, r.refuseHeldWB
 	r.refuseHeldVN, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan = 0, 0, 0, 0
-	r.refuseHeldAAAA, r.refuseHeldBucket = 0, 0
+	r.refuseHeldAAAA, r.refuseHeldBucket, r.refuseHeldSVCB, r.refuseHeldWB = 0, 0, 0, 0
 	r.refuseLogAt = now
 	r.mu.Unlock()
-	if heldVN+heldV6+heldBlock+heldOrphan+heldAAAA+heldBucket > 0 {
-		log.Printf("[conn] 拒绝聚合: 期间另 VN拒绝QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次, AAAA NODATA %d 次, 限速桶丢弃(未发出拒绝) %d 次 (VN/RST 逼回退, 应用若不回退会一直重连)",
-			heldVN, heldV6, heldBlock, heldOrphan, heldAAAA, heldBucket)
+	if heldVN+heldV6+heldBlock+heldOrphan+heldAAAA+heldBucket+heldSVCB+heldWB > 0 {
+		log.Printf("[conn] 拒绝聚合: 期间另 VN拒绝QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次, AAAA NODATA %d 次, SVCB NODATA %d 次, 限速桶丢弃(未发出拒绝) %d 次, 写回失败 %d 次 (VN/RST 逼回退, 应用若不回退会一直重连)",
+			heldVN, heldV6, heldBlock, heldOrphan, heldAAAA, heldSVCB, heldBucket, heldWB)
 	}
 	if kind == "ORPHAN" {
 		log.Printf("[conn] 重置旧连接 tcp %s 原因=核心重启后旧连接已失效 (RST 逼应用重连, 不用重启应用)", dst)
@@ -1730,6 +2449,10 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 		log.Printf("[conn] 拦截 %s 原因=手动分流规则 block", dst)
 	} else if kind == "AAAA" {
 		log.Printf("[conn] AAAA NODATA %s 原因=IPv6拦截, 逼IPv4回退", dst)
+	} else if kind == "SVCB" {
+		log.Printf("[conn] SVCB NODATA %s 原因=IPv6拦截(ipv6hint), 逼A/AAAA回退", dst)
+	} else if kind == "WRITEBACK" {
+		log.Printf("[conn] 拒绝/应答写回适配器失败 %s (已计数, 应用等自身超时)", dst)
 	} else if kind == "BUCKET" {
 		log.Printf("[conn] 拒绝限速桶已空, 本次拒绝未发出 %s (应用等自身超时回退; 同流重复包不占桶)", dst)
 	} else if kind == "VN" {
@@ -1752,8 +2475,12 @@ func (r *androidRouter) sniffQuery(pkt []byte, verdict names.Verdict) {
 		return
 	}
 	id, name, qtype, ok := parseDNSQuery(payload)
-	if !ok || qtype != 1 || r.manual.nameVerdict(name) != verdict {
+	if !ok || r.manual.nameVerdict(name) != verdict {
 		return
+	}
+	if qtype != 1 && !((qtype == 28 || qtype == 65) && verdict == names.Proxy) {
+		return // a proxy name's AAAA is learned so route6 tunnels it under block;
+		// its SVCB is remembered so the answer may be cached (3887A)
 	}
 	now := r.now()
 	r.mu.Lock()
@@ -1955,7 +2682,7 @@ func parseDNSQuery(msg []byte) (id uint16, name string, qtype uint16, ok bool) {
 }
 
 // parseDNSResponse reads a response: its ID, its question's name, and the
-// A records of its answer section, whatever name each is under (an answer
+// A/AAAA records of its answer section, whatever name each is under (an answer
 // reached through aliases lists them under the last alias).
 func parseDNSResponse(msg []byte) (id uint16, name string, addrs []dnsAddr, ok bool) {
 	if len(msg) < 12 {
@@ -1983,8 +2710,11 @@ func parseDNSResponse(msg []byte) (id uint16, name string, addrs []dnsAddr, ok b
 		if data+rdlen > len(msg) {
 			return 0, "", nil, false
 		}
-		if typ == 1 && class == 1 && rdlen == 4 {
+		if class == 1 && typ == 1 && rdlen == 4 {
 			addrs = append(addrs, dnsAddr{netip.AddrFrom4([4]byte(msg[data : data+4])), ttl})
+		}
+		if class == 1 && typ == 28 && rdlen == 16 {
+			addrs = append(addrs, dnsAddr{netip.AddrFrom16([16]byte(msg[data : data+16])), ttl})
 		}
 		off = data + rdlen
 	}

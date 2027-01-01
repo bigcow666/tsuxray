@@ -379,7 +379,7 @@ public final class LogBus {
                 if (peerHi < myLo) {
                     return "服务端旧版 (空口 v" + peerHi + "), 本 App 空口 v"
                             + myLo + ": 旧服务端可连但速度/新功能需两端"
-                            + "同升, 请把服务端同步升级到 313.90"
+                            + "同升, 请把服务端同步升级到 " + Diagnostics.CORE_VERSION
                             + " (s.sh 一键更新)";
                 }
                 if (peerLo > myHi) {
@@ -388,9 +388,9 @@ public final class LogBus {
                 }
             }
         } catch (Exception ignored) {}
-        return "服务端与 App 空口版本不符 (本 App 核心 313.90,"
+        return "服务端与 App 空口版本不符 (本 App 核心 " + Diagnostics.CORE_VERSION + ","
                 + " 旧服务端可连但速度/新功能需两端同升,"
-                + " 请把服务端同步升级到 313.90)";
+                + " 请把服务端同步升级到 " + Diagnostics.CORE_VERSION + ")";
     }
 
     public static void add(String line) {
