@@ -3,6 +3,7 @@
 package yamabiko
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"net/netip"
@@ -27,6 +28,7 @@ type ruleSet struct {
 	who   *approute.Lines
 	lanes map[string]laneExits // the lanes, and for each exit that a line ends in one of its own
 	own   map[string]bool      // which are those
+	rest  string               // the lane that all goes by of which no line says otherwise; "": it goes by the server in use
 	odd   []string             // what a line ends in that is no lane and no exit there is
 	each  bool                 // it is for each connection to say where it goes, and not for its name or address alone
 	out   bool                 // and one may go direct then
@@ -39,6 +41,7 @@ var ways = []string{approute.Direct, approute.Proxy, approute.Block, approute.As
 // takeRules has a run go by the rules of d, by those about who connects (apps) and those about where to (desk),
 // the lists that they name read. It says whether they are others than before. The caller holds rulesMu.
 func takeRules(d *conf.Doc, cfgPath string, apps *appsRouter, desk *names.Desk, saved bool) (rs ruleSet, others bool, err error) {
+	d = inForce(d)
 	if rs, err = readRules(d, cfgPath, true); err != nil {
 		return rs, false, err
 	}
@@ -61,7 +64,7 @@ func (rs ruleSet) say() {
 
 // routing is which lane a connection goes by by rs.
 func (rs ruleSet) routing(apps *appsRouter, desk *names.Desk) *laneRouting {
-	return &laneRouting{apps: apps, desk: desk, alone: rs.where, own: rs.own, weighs: rs.who.Reads["rtt"]}
+	return &laneRouting{apps: apps, desk: desk, alone: rs.where, own: rs.own, rest: rs.rest, weighs: rs.who.Reads["rtt"]}
 }
 
 // ruleLines are the rules of a configuration as they are written now. One of up to 313.43 has the
@@ -114,7 +117,9 @@ func readRules(d *conf.Doc, cfgPath string, files bool) (rs ruleSet, err error) 
 		_, lane := rs.lanes[w]
 		return w, lane || slices.Contains(ways, w)
 	}
-	// way is the last field of a line, or what a line of Lua says: one of those, or an exit, which has a lane then.
+	// way is the last field of a line, or what a line of Lua says: one of those, or an exit, or those of a country,
+	// which has a lane then.
+	var wrong error
 	way := func(field string) string {
 		w, is := rs.who.Ways(field)
 		if is || w == "smart" { // which nobody reads
@@ -122,7 +127,9 @@ func readRules(d *conf.Doc, cfgPath string, files bool) (rs ruleSet, err error) 
 		}
 		name, there := exits[w]
 		if !there {
-			if name = strings.TrimSpace(field); !goesInside(name) {
+			if name = strings.TrimSpace(field); inCountry(name) != "" {
+				wrong = cmp.Or(wrong, checkCountry(d, name))
+			} else if !goesInside(name) {
 				rs.odd = append(rs.odd, name)
 			}
 		}
@@ -150,9 +157,15 @@ func readRules(d *conf.Doc, cfgPath string, files bool) (rs ruleSet, err error) 
 			goes[i] = way(field)
 		}
 	}
+	if active := strings.TrimSpace(d.Str("active", "")); noServer(d, active, rs.lanes) {
+		rs.rest = way(active)
+	}
 	rs.where = names.NewRules(laneNames(rs.lanes)...)
 	rs.where.Home, _ = domesticOf(d) // validated
 	rs.where.Categories = categoriesAt(d)
+	if err := readAds(d, cfgPath, files, rs.where); err != nil {
+		return rs, err
+	}
 	var led []string
 	for i, kind := range kinds {
 		what, to := whats[i], goes[i]
@@ -208,7 +221,7 @@ func readRules(d *conf.Doc, cfgPath string, files bool) (rs ruleSet, err error) 
 		default:
 			err = rs.where.Check(line, listsDir(cfgPath))
 		}
-		if err != nil {
+		if err = cmp.Or(err, wrong); err != nil {
 			return rs, err
 		}
 	}

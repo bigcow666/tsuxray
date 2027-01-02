@@ -48,6 +48,12 @@ var markSeed = maphash.MakeSeed()
 // and asks nothing while nothing does. look, if not zero, is how often to look
 // all the same, for what nobody tells of.
 func answer(w http.ResponseWriter, r *http.Request, n *news.News, look time.Duration, see func() map[string]any) {
+	answerAfter(w, r, n, look, 20*time.Millisecond, see) // for what comes together to have come
+}
+
+// answerAfter is answer, which lets a while pass between hearing of something
+// and looking at it: it looks no oftener, however much there is to hear.
+func answerAfter(w http.ResponseWriter, r *http.Request, n *news.News, look, while time.Duration, see func() map[string]any) {
 	since := r.URL.Query().Get("since")
 	if since != "" {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{}) // it may be long
@@ -70,10 +76,18 @@ func answer(w http.ResponseWriter, r *http.Request, n *news.News, look time.Dura
 		}
 		select {
 		case <-r.Context().Done():
-			return
+			if r.Context().Err() != context.DeadlineExceeded {
+				return
+			}
+			since = "" // it has waited long enough (Tunnel.Control): what there is will do
+			continue
 		case <-next:
 		case <-again:
 		}
-		time.Sleep(20 * time.Millisecond) // for what comes together to have come
+		select {
+		case <-r.Context().Done(): // who stops yamabiko does not wait for it
+			return
+		case <-time.After(while):
+		}
 	}
 }

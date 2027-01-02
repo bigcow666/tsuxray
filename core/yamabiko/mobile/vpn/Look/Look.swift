@@ -37,7 +37,7 @@ final class Look: XCTestCase {
   func testThroughItsPages() throws {
     app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
     app.launch()
-    see("所在国家", within: 60)
+    see("所在国家/地区", within: 60)
     shoot("01-first")
     let link = ProcessInfo.processInfo.environment["LINK"] ?? "tsubasa://pw@192.0.2.1:443#here"
     app.open(try XCTUnwrap(URL(string: link)))

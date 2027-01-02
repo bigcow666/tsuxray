@@ -238,6 +238,24 @@ func Running() bool {
 	return state.cancel != nil
 }
 
+// ClearStaleFlows resets flows idle for at least idleSeconds, for
+// every application, and leaves recently active flows alone (3913
+// old-flow cleanup). The shell calls it once when the screen wakes
+// after a real screen off: long-idle pooled connections, whose far
+// end or NAT state died while the phone slept, are reset so the
+// application reconnects at once instead of reusing a stale socket
+// and waiting out its timeouts. Tunnel restart and node switch need
+// no call: stopping a run clears its whole flow generation inside
+// the core. Nothing polls for this; it returns how many flows and
+// placements it took, and does nothing when no TUN run is going.
+func ClearStaleFlows(idleSeconds int64) int64 {
+	if idleSeconds <= 0 {
+		return 0
+	}
+	tcp, udp, placed := yamabiko.ClearStaleFlows(time.Duration(idleSeconds) * time.Second)
+	return int64(tcp + udp + placed)
+}
+
 // TunRunning reports whether the TUN run is going.
 func TunRunning() bool {
 	state.Lock()

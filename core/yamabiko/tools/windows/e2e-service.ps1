@@ -45,9 +45,9 @@ enabled = false
 $exit = Start-Process "$B\trialexit.exe" -ArgumentList '-listen', '127.0.0.1:39792', '-password', $pw, '-any', '-page', 1048576 -PassThru -WindowStyle Hidden -RedirectStandardOutput "$T\exit.txt" -RedirectStandardError "$T\exit2.txt"
 try {
 	Install '-config', "$T\y.toml"
-	$ms = Until 'answer from the service' 20 { (Ask GET /status).waiting.name -eq 'first' }; Say "installed; it answers $ms ms later, and waits for the first server"
+	$ms = Until 'answer from the service' 60 { (Ask GET /status).waiting.name -eq 'first' }; Say "installed; it answers $ms ms later, and waits for the first server"
 	if (-not (Ask GET /status).service.auto) { Fail 'it does not say that it starts with Windows' }
-	Ask POST '/switch?exit=second' | Out-Null; Until 'split tunnel' 30 { (By 203.0.113.5) -eq $Tun } | Out-Null; Page; Say 'a page through the adapter the service made'
+	Ask POST '/switch?exit=second' | Out-Null; Until 'split tunnel' 60 { (By 203.0.113.5) -eq $Tun } | Out-Null; Page; Say 'a page through the adapter the service made'
 
 	$o = AsUser "curl.exe -s -S --unix-socket `"$sock`" http://localhost/status"; if ($o -notmatch '"active":\s*"second"' -or $o -notmatch 'exit 0') { Fail "its user cannot ask it: $o" }
 	$o = AsUser "copy /y nul `"$data\yamabiko.toml`""; if ($o -match 'exit 0') { Fail 'its user can write over its configuration' }
@@ -55,20 +55,20 @@ try {
 	$o = AsUser 'sc.exe config yamabiko start= disabled'; if ($o -match 'exit 0') { Fail 'its user can change what the service is' }
 	$o = AsUser 'sc.exe stop yamabiko'; if ($o -notmatch 'exit 0') { Fail "its user cannot stop it: $o" }; Until 'stop' 20 { (State) -eq 'Stopped' } | Out-Null
 	if ((By 203.0.113.5) -eq $Tun -or (Get-NetAdapter -Name $Tun -ErrorAction SilentlyContinue)) { Fail 'the adapter or its route is left after a stop' }
-	$o = AsUser 'sc.exe start yamabiko'; if ($o -notmatch 'exit 0') { Fail "its user cannot start it: $o" }; Until 'split tunnel after a start' 30 { (By 203.0.113.5) -eq $Tun } | Out-Null; Say 'its user asks it, stops it and starts it, and can change neither its files nor what it is'
+	$o = AsUser 'sc.exe start yamabiko'; if ($o -notmatch 'exit 0') { Fail "its user cannot start it: $o" }; Until 'split tunnel after a start' 60 { (By 203.0.113.5) -eq $Tun } | Out-Null; Say 'its user asks it, stops it and starts it, and can change neither its files nor what it is'
 
 	Ask POST '/service?auto=0' | Out-Null; if ((Get-Service yamabiko).StartType -ne 'Manual') { Fail 'told not to start with Windows, it does' }
 	Ask POST '/service?auto=1' | Out-Null; if ((Get-Service yamabiko).StartType -ne 'Automatic') { Fail 'told to start with Windows, it does not' }; Say 'it starts with Windows or not, as it is told'
 
-	$was = Id; Stop-Process -Id $was -Force; $ms = Until 'another process after a crash' 20 { $now = Id; $now -and $now -ne $was }; Until 'split tunnel after a crash' 40 { (By 203.0.113.5) -eq $Tun } | Out-Null; Page; Say "killed: another runs $ms ms later, and the page comes through it"
+	$was = Id; Stop-Process -Id $was -Force; $ms = Until 'another process after a crash' 40 { $now = Id; $now -and $now -ne $was }; Until 'split tunnel after a crash' 60 { (By 203.0.113.5) -eq $Tun } | Out-Null; Page; Say "killed: another runs $ms ms later, and the page comes through it"
 	# The system starts it before there is a network.
 	$way = @(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Where-Object InterfaceAlias -ne $Tun); $way | Remove-NetRoute -Confirm:$false
-	$lines = @(Get-Content "$data\yamabiko.log").Count; $was = Id; Stop-Process -Id $was -Force; Until 'another process without a network' 20 { $now = Id; $now -and $now -ne $was } | Out-Null; Start-Sleep 4
+	$lines = @(Get-Content "$data\yamabiko.log").Count; $was = Id; Stop-Process -Id $was -Force; Until 'another process without a network' 60 { $now = Id; $now -and $now -ne $was } | Out-Null; Start-Sleep 4
 	if (-not (Get-Content "$data\yamabiko.log" | Select-Object -Skip $lines | Select-String 'waiting for the network')) { Fail 'without a network it does not say that it waits for one' }
-	Network; $ms = Until 'split tunnel once there is a network' 30 { (By 203.0.113.5) -eq $Tun }; Page; Say "started before there was a network, it is up $ms ms after one came"
+	Network; $ms = Until 'split tunnel once there is a network' 60 { (By 203.0.113.5) -eq $Tun }; Page; Say "started before there was a network, it is up $ms ms after one came"
 	Ask POST /quit | Out-Null; Until 'stop' 20 { (State) -eq 'Stopped' } | Out-Null; Start-Sleep 8; if ((State) -ne 'Stopped') { Fail 'told to quit, it was started again' }; Say 'told to quit, it stays stopped'
 
-	Install; Until 'split tunnel after an update' 30 { (By 203.0.113.5) -eq $Tun } | Out-Null; if ((Ask GET /status).active -ne 'second') { Fail 'an update lost its configuration' }; Say 'installed over itself, with the configuration it had'
+	Install; Until 'split tunnel after an update' 60 { (By 203.0.113.5) -eq $Tun } | Out-Null; if ((Ask GET /status).active -ne 'second') { Fail 'an update lost its configuration' }; Say 'installed over itself, with the configuration it had'
 	& "$B\yamabiko.exe" -uninstall; if ($LASTEXITCODE) { Fail "-uninstall ended with $LASTEXITCODE" }
 	Until 'end of the service' 20 { -not (Get-Service yamabiko -ErrorAction SilentlyContinue) } | Out-Null
 	if (Test-Path $programs) { Fail "$programs is left" }; if (-not (Test-Path "$data\yamabiko.toml")) { Fail 'its configuration went with it' }

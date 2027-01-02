@@ -133,6 +133,22 @@ status > /dev/null 2>&1 && fail "the one it was for can ask it still"
 says '"active": *"second"' || until_ "answer to its user again" 10 says '"active": *"second"'
 say "it is for whom it was installed for last, and nobody else"
 
+# It goes with its panel, and with that alone: moved it is followed, and replaced it is there again.
+panel=$T/Yamabiko.app; mkdir -p "$panel/Contents/MacOS" "$T/.Trash"
+tells() { user curl -s -o /dev/null -w '%{http_code}' --unix-socket "$data/keeper.sock" --data-binary "$1" http://localhost/panel; }
+[ "$(tells "$T/none")" = 400 ] || fail "it takes a panel that is not there"
+[ "$(tells "$panel")" = 204 ] || fail "it does not hear where its panel is"
+mv "$panel" "$T/Another.app"; sleep 12; up || fail "its panel was moved, and it went"
+rm -r "$T/Another.app"; sleep 2; mkdir -p "$T/Another.app/Contents/MacOS"; sleep 12; up || fail "its panel was replaced, and it went"
+k=$(keeper); began=$(ms); mv "$T/Another.app" "$T/.Trash/"
+taken() { clean && [ ! -e "$plist" ] && [ ! -e "$program" ] && [ -z "$(keeper)" ] && ! kill -0 "$k" 2> /dev/null; }
+until_ "end of the service, though its panel is in the trash" 20 taken; took=$(($(ms) - began)); sleep 3
+pgrep -f "$program" > /dev/null && fail "it was started again"
+[ -e "$data/yamabiko.toml" ] && [ ! -e "$data/panels" ] || fail "its configuration went with it"
+say "its panel was put into the trash: $took ms later there is no service, no program, no adapter and no route"
+"$B/yamabiko" -install -config "$data/yamabiko.toml" || fail "-install of what was left ended with $?"
+until_ "split tunnel of the next one" 30 up; sleep 12; up || fail "one that has no panel does not stay"
+
 was=$(kept)
 "$B/yamabiko" -uninstall || fail "-uninstall ended with $?"
 kill -0 "$was" 2> /dev/null && fail "yamabiko still runs"

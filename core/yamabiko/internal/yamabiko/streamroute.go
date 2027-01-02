@@ -72,6 +72,8 @@ type streamRouter struct {
 
 	// stand is what an address stands for that a program was given for a name (standin.go); nil: none does.
 	stand standsFor
+	// heard is what is known of the addresses that programs have from somebody else (hearsay.go); nil: they go by those.
+	heard *hearsay
 	// asked says of a connection that it is to begin here whatever becomes of it (appsRouter.asksAbout); nil: none is.
 	asked func(flowKey) bool
 	// elsewhere is what opens a connection that does not go as a stream from here; nil: it does.
@@ -80,6 +82,7 @@ type streamRouter struct {
 	mu        sync.Mutex
 	flows     map[flowKey]*flowState
 	lastSweep time.Time
+	gen       uint64 // run generation new flows are tagged with (3913)
 	// sweepRunning bounds the background sweep to one goroutine
 	// (3856: the periodic sweep no longer runs on a packet).
 	sweepRunning atomic.Bool
@@ -101,6 +104,10 @@ type flowState struct {
 	verdict names.Verdict // the android router's placement; the stream router leaves it None
 	closing bool
 	last    time.Time
+	// gen is the run generation that placed the flow (3913 old-flow
+	// cleanup): a restart or node switch clears the whole previous
+	// generation, a screen wake only the long-idle.
+	gen uint64
 }
 
 // datagramOpener is a transport that carries UDP as datagrams on streams.
@@ -155,17 +162,17 @@ func (r *streamRouter) setOpener(o streamOpener) {
 }
 
 // placedOpener is an opener with more than one client behind it: openerTo is
-// the one that k goes by, whose far end is at to, openerOf the one that pkt does, which is of
+// the one that k goes by, whose far end is at to and which is f in the book if it is there, openerOf the one that pkt does, which is of
 // none, and openerBy the one of a lane; nil when there is none to carry it.
 type placedOpener interface {
-	openerTo(k flowKey, to netip.Addr) relay.Transport
+	openerTo(f *flows.Flow, k flowKey, to netip.Addr) relay.Transport
 	openerOf(pkt []byte) relay.Transport
 	openerBy(lane string) relay.Transport
 }
 
 // openerAt is the client that k goes by, nil where nobody carries it.
-func (r *streamRouter) openerAt(k flowKey, to netip.Addr) any {
-	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerTo(k, to) })
+func (r *streamRouter) openerAt(f *flows.Flow, k flowKey, to netip.Addr) any {
+	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerTo(f, k, to) })
 }
 
 func (r *streamRouter) openerFor(which func(placedOpener) relay.Transport) any {
@@ -182,10 +189,15 @@ func (r *streamRouter) openerFor(which func(placedOpener) relay.Transport) any {
 	return b.streamOpener
 }
 
+// openerBy is the client of a lane.
+func (r *streamRouter) openerBy(lane string) any {
+	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerBy(lane) })
+}
+
 // takesNames says whether a connection by a lane can begin by a name.
 func (r *streamRouter) takesNames(lane string) bool {
 	tcp, _ := r.takes()
-	o, ok := r.openerFor(func(p placedOpener) relay.Transport { return p.openerBy(lane) }).(namedOpener)
+	o, ok := r.openerBy(lane).(namedOpener)
 	return tcp && ok && o.NamesAvailable()
 }
 
@@ -199,6 +211,28 @@ func (r *streamRouter) wayTo(k flowKey) flows.Way {
 	return flows.Way{}
 }
 
+// dealt is w, by which k goes, which is for name, by the exit that it is dealt to.
+func (r *streamRouter) dealt(w approute.Way, k flowKey, name string) approute.Way {
+	if b := r.opener.Load(); b != nil {
+		if o, ok := b.streamOpener.(interface {
+			dealt(approute.Way, flowKey, string) approute.Way
+		}); ok {
+			return o.dealt(w, k, name)
+		}
+	}
+	return w
+}
+
+// seenBy is w as somebody is to see it.
+func (r *streamRouter) seenBy(w approute.Way) flows.Way {
+	if b := r.opener.Load(); b != nil && w.To != approute.Direct && w.To != approute.Block {
+		if o, ok := b.streamOpener.(interface{ goesBy(approute.Way) flows.Way }); ok {
+			return o.goesBy(w)
+		}
+	}
+	return flows.Way{By: w.By, Line: w.Line}
+}
+
 // available says whether the client that has k carries what is of TCP, or of
 // UDP, as streams.
 func (r *streamRouter) available(k flowKey, udp bool) bool {
@@ -208,7 +242,7 @@ func (r *streamRouter) available(k flowKey, udp bool) bool {
 	if !udp && r.asked != nil && r.asked(k) {
 		return r.tcp // by whom, is known after that
 	}
-	o := r.openerAt(k, k.Dst.Addr()) // nobody: it goes on as a packet, to be refused
+	o := r.openerAt(nil, k, k.Dst.Addr()) // nobody: it goes on as a packet, to be refused
 	if udp {
 		d, ok := o.(datagramOpener)
 		return r.udp && ok && d.DatagramsAvailable()
@@ -314,12 +348,16 @@ func (r *streamRouter) DialContext(ctx context.Context, network, addr string) (n
 			return r.toItsName(ctx, network, s, k)
 		}
 	}
-	return r.opens(k, at)
+	if !k.UDP && r.heard.strange(at.Addr()) {
+		return r.toASite(ctx, network, k)
+	}
+	f, _ := ctx.Value(booked{}).(*flows.Flow)
+	return r.opens(f, k, at)
 }
 
-// opens opens what k is, to to, by the client that has it.
-func (r *streamRouter) opens(k flowKey, to netip.AddrPort) (net.Conn, error) {
-	switch o := r.openerAt(k, to.Addr()).(type) {
+// opens opens what k is, and f in the book, to to, by the client that has it.
+func (r *streamRouter) opens(f *flows.Flow, k flowKey, to netip.AddrPort) (net.Conn, error) {
+	switch o := r.openerAt(f, k, to.Addr()).(type) {
 	case nil:
 		return nil, errLaneClosed
 	case streamOpener:
@@ -388,7 +426,7 @@ func (r *streamRouter) RouteOutbound(pkt []byte) bool {
 			r.mu.Unlock()
 			return true // lost, there being nobody to carry it: it is placed when it is sent again
 		}
-		f = &flowState{stream: stream}
+		f = &flowState{stream: stream, gen: r.gen}
 		r.flows[k] = f
 	}
 	f.last = now
@@ -445,6 +483,39 @@ func (r *streamRouter) sweepLocked(now time.Time) {
 			delete(r.flows, k)
 		}
 	}
+}
+
+// clearStaleFlows drops placements idle since before idleBefore
+// (3913 screen-wake cleanup): the engine resets the same flows, and
+// a placement kept here would send the application's next packet
+// down the stale path instead of placing it afresh. Fresh placements
+// stay. Event-driven only; no timer.
+func (r *streamRouter) clearStaleFlows(idleBefore time.Time) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for k, f := range r.flows {
+		if f.last.Before(idleBefore) {
+			delete(r.flows, k)
+			n++
+		}
+	}
+	return n
+}
+
+// clearGenerationFlows drops every placement of generation gen
+// (3913 restart / node switch), however fresh.
+func (r *streamRouter) clearGenerationFlows(gen uint64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for k, f := range r.flows {
+		if f.gen == gen {
+			delete(r.flows, k)
+			n++
+		}
+	}
+	return n
 }
 
 // datagramConn is a UDP flow's datagrams as the engine's connection to its

@@ -62,12 +62,13 @@ var knownKeys = map[string]bool{
 	"cc.compete":   true, // read and not used: the panel wrote it into every file, until the rate control that had it was replaced
 	"obfs.enabled": true, "obfs.prefix": true,
 	"look": true, "look-name": true, "server-ports": true,
-	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.geosite": true, "route.ipv6": true, "route.split": true,
+	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.geosite": true, "route.mode": true, "route.ipv6": true, "route.split": true, "route.auto": true,
+	"ads.level": true, "ads.lists": true, "ads.allow": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
 	"apps.direct": true, "apps.smart": true, "apps.proxy": true,
 	"transport": true, "tcp-sni": true, "tcp-insecure": true, "via-password": true, // tcp-sni/tcp-insecure of the TCP channel that is gone: passed over
-	"mode": true, "let-in": true, "socks-listen": true, "reorder": true, "reorder-hold": true, "reorder-depth": true, "paths": true, "renew-flows": true,
+	"mode": true, "let-in": true, "socks-listen": true, "reorder": true, "reorder-hold": true, "reorder-depth": true, "paths": true, "renew-flows": true, "ask-where": true, "knock": true,
 	"subscription.url": true, "subscription.updated": true, "subscription.nodes": true,
 	"names.enabled": true, "names.auto": true, "names.domestic": true, "names.probe": true, "names.subnet": true,
 	"names.remember": true, "names.serve-stale": true, "names.at-once": true,
@@ -75,8 +76,8 @@ var knownKeys = map[string]bool{
 	"socks.allow": true, "socks.no-key": true, // and socks-keys.<device>, lanes.<lane>
 	"gateway.enabled": true, "gateway.lan": true, "mesh.dir": true, "mesh.find": true,
 	"android.mode": true, "android.rules": true, "android.smart-domains": true, "android.direct-domains": true,
-	"android.pure-v6": true,
-	"failover":        true, "diag": true, // read and not used: settings of the old tsubasa client, gone in 310; an old file that has them still starts
+	"android.pure-v6": true, "android.ring-segment": true,
+	"failover": true, "diag": true, // read and not used: settings of the old tsubasa client, gone in 310; an old file that has them still starts
 }
 
 // prepared is what a configuration comes to before anything is started.
@@ -224,13 +225,20 @@ func prepareResolving(doc *conf.Doc, verbose bool, resolve func(addr string) (*n
 		// (3875 negative optimisation; 3876 without renew much
 		// faster). Explicit renew-flows=true in a node re-enables
 		// the official behaviour for cut-after-few-packets networks.
+		// Knock (314.72) is wired at the official default true, but it
+		// hangs off renew-flows: with the default above it stays inert
+		// until a node explicitly sets renew-flows=true.
 		NoRenew:   !doc.Bool("renew-flows", false),
+		Knock:     doc.Bool("knock", true),
 		Rests:     doc.Bool("streams.tcp", true), // no TCP goes as packets, and nobody asks for a UDP flow of ours
 		BlockIPv6: blockIPv6(doc),
 		Transport: relayTransportForYamabiko(tp),
 		Autotune:  doc.Dur("autotune", 0), Report: doc.Dur("report", 0),
-		News: &sessionNews, Hellos: &hellos, Sites: &sites,
+		News: &sessionNews, Hellos: &hellos, Sites: &sites, Uplink: &uplink,
 	}
+	// Identity segment of the port ring (main/clone/coexist on one
+	// phone must not renew onto each other's ports); absent = whole ring.
+	sites.SetRingSegment(doc.Int("android.ring-segment", -1))
 	cfg.Measure = cfg.CC || cfg.Autotune > 0 || cfg.Report > 0
 	if memory.Short() {
 		cfg.StreamRoom = memory.Room
@@ -462,6 +470,7 @@ func run(path string, verbose bool) {
 	if err != nil {
 		anew.Fatalf("yamabiko: %v", err)
 	}
+	doc = inForce(doc)
 	keepHellos(&hellos, filepath.Join(cacheDir(), "servers"))
 	keepSites(&sites, filepath.Join(cacheDir(), "sites"))
 	defer flushHelloState() // the last save learned lands before the run returns
@@ -488,6 +497,11 @@ func run(path string, verbose bool) {
 		anew.Fatalf("yamabiko: open TUN (needs root on Linux / Administrator on Windows): %v", err)
 	}
 	defer dev.Close()
+	asksOnlyHere := func() {
+		if err := netcfg.AsksOnlyHere(dev.Name()); err != nil {
+			log.Printf("yamabiko: the network that this machine is in is told every name that is asked for: %v", err)
+		}
+	}
 	within := tunMTU(doc)
 	mtu := adapterMTU(doc, within)
 	if err := netcfg.SetupTun(dev.Name(), tunAddr, mtu); err != nil {
@@ -498,7 +512,7 @@ func run(path string, verbose bool) {
 	ctx, stop := untilStopped()
 	defer stop()
 	stops(ctx, stop)
-	if err := waitForNetwork(ctx, dev.Name()); err != nil {
+	if setsRoutes(doc) && waitForNetwork(ctx, dev.Name()) != nil {
 		return
 	}
 	go settle(ctx)
@@ -521,7 +535,9 @@ func run(path string, verbose bool) {
 		anew.Fatalf("yamabiko: routes: %v", err)
 	}
 	defer routes.Close()
-	defer netcfg.Shelter(dev.Name(), own4.Addr(), own6.Addr())()
+	if setsRoutes(doc) { // else the rules of this system are for others to set, as its routes are
+		defer netcfg.Shelter(dev.Name(), own4.Addr(), own6.Addr())()
+	}
 	outside := besideTunnel(routes.Out)
 	var desk *names.Desk
 	stands := func(a netip.Addr) (s names.Stand, ok bool) {
@@ -532,7 +548,7 @@ func run(path string, verbose bool) {
 	}
 
 	apps := &appsRouter{run: ctx, own: func(a netip.Addr) bool { return a == own4.Addr() || a == own6.Addr() }, self: uint32(os.Getpid()), asks: openAsks(askedFile(path))}
-	apps.view, apps.outside = view, bookedDialer{homeward{toNames{outside, stands}, apps}, view, netstack.Source, apps.beside}
+	apps.view, apps.outside = view, bookedDialer{strangers{homeward{toNames{outside, stands}, apps}, apps}, view, netstack.Source, apps.beside}
 	apps.open = func() (*netstack.Engine, error) {
 		if physIdx <= 0 {
 			return nil, errors.New("no physical interface found")
@@ -565,14 +581,16 @@ func run(path string, verbose bool) {
 	if own6.IsValid() {
 		streams.own6 = own6.Masked()
 	}
-	streams.stray = func(a netip.Addr) bool { return a != own4.Addr() && a != own6.Addr() }
+	if setsRoutes(doc) { // else whoever does has what stands behind this machine go here, and be come to from there
+		streams.stray = func(a netip.Addr) bool { return a != own4.Addr() && a != own6.Addr() }
+	}
 
 	// The names desk reads the DNS questions on the adapter and sends each name
 	// the way its rule or a probe says (internal/names).
 	var waitDesk = func() {}
 	var cache *namesCache
 	var hosts *netcfg.HostRoutes
-	var near func(name string) names.Resolver
+	var near func(name string, absent bool) names.Resolver
 	deskOf := func(d *conf.Doc, rules *names.Rules) (p deskParts, err error) {
 		nc, err := parseNamesConfig(d)
 		if err != nil {
@@ -581,12 +599,17 @@ func run(path string, verbose bool) {
 		if nc.SystemDomestic {
 			nc.Domestic = systemDomestic(physIdx, physName)
 		}
-		if to := dnsOrNone(d); len(to) > 0 && !slices.ContainsFunc(to, netip.Addr.IsPrivate) { // that of another network knows the names of that
-			p.near = near
+		if to := dnsOrNone(d); len(to) > 0 {
+			if p.alone = true; !slices.ContainsFunc(to, netip.Addr.IsPrivate) { // that of another network knows the names of that
+				if near == nil {
+					near = nearOf(domesticNow(plainResolvers(machineResolvers(physIdx, physName)), routes.Out), outside.DialContext)
+				}
+				p.near = near
+			}
 		}
 		return deskParts{
-			near: p.near,
-			cfg:  nc, rules: rules, direct: outsideNets(d), home: homeNets(d), refuse6: blockIPv6(d), carry6: carryIPv6(d),
+			near: p.near, alone: p.alone,
+			cfg: nc, rules: rules, direct: outsideNets(d), home: homeNets(d), refuse6: blockIPv6(d), carry6: carryIPv6(d),
 			skip: append(resolverAddrs(nc.Domestic, nc.Probe), dnsOrNone(d)...), server: servers.has,
 			physIndex: physIdx, physName: physName, out: routes.Out, domesticDial: outside.DialContext,
 			write: toDevice, hosts: hosts, logf: log.Printf,
@@ -597,9 +620,8 @@ func run(path string, verbose bool) {
 			ask: streams.askFor,
 		}, nil
 	}
-	if doc.Bool("names.enabled", true) {
+	if readsNames(doc) {
 		hosts = routes.Hosts() // which a move to a new node shares
-		near = nearOf(domesticNow(plainResolvers(machineResolvers(physIdx, physName)), routes.Out), outside.DialContext)
 		p, err := deskOf(doc, rs.where)
 		if err == nil {
 			desk, err = newDesk(p)
@@ -623,14 +645,34 @@ func run(path string, verbose bool) {
 		log.Printf("yamabiko: names desk ON — %d rules, domestic %v, %s, tunnel answers kept %v past their TTL",
 			rs.where.Len(), p.cfg.Domestic, p.cfg.probing(), p.cfg.ServeStale)
 	}
+	front, partsOf := desk, deskOf // front reads the questions on the adapter
+	if desk == nil && runtime.GOOS == "windows" {
+		partsOf = func(d *conf.Doc, _ *names.Rules) (deskParts, error) {
+			p, err := deskOf(d, nil)
+			return p.leftAlone(), err
+		}
+		p, err := partsOf(doc, nil)
+		if err == nil {
+			front, err = newDesk(p)
+		}
+		if err != nil {
+			anew.Fatalf("yamabiko: names: %v", err)
+		}
+		waitDesk = runDesk(ctx, front, nil, nil)
+	}
 	defer func() { stop(); waitDesk() }()
 	rs.say()
 	if err := apps.goBy(rs, doc.Bool("gateway.enabled", false), false); err != nil {
 		anew.Fatalf("yamabiko: %v", err)
 	}
-	eff.has(deskGoesBy(desk, cache, deskOf), ofDesk...)
+	eff.has(deskGoesBy(front, cache, partsOf), ofDesk...)
 
 	begin(streams.goBy, ofStreams...)
+	if desk != nil {
+		streams.heard = newHearsay(ctx, desk, apps, outside)
+		apps.streams.Store(streams)
+		begin(streams.heard.goBy, "dns", "names_probe")
+	}
 	streams.asked, apps.inside = apps.asksAbout, bookedDialer{streams, view, netstack.Source, streams.wayTo}
 	streamEngine, err := netstack.New(uint32(mtu), asksFirst{apps.inside, apps, approute.Proxy}, toDevice)
 	if err != nil {
@@ -648,8 +690,8 @@ func run(path string, verbose bool) {
 	eff.has(node.goBy, ofMesh...)
 	routers = append(routers, node) // what is for another of the owner's machines goes by no exit
 	routers = append(routers, linkOnly{own4})
-	if desk != nil {
-		routers = append(routers, desk)
+	if front != nil {
+		routers = append(routers, front)
 	}
 	streams.before = append(routers, apps)
 	routers = append(streams.before, streams)
@@ -690,10 +732,14 @@ func run(path string, verbose bool) {
 	} else {
 		log.Printf("yamabiko: %s <-> exits %v (active %s, calibrate=%v fec=%v obfs=%v)", dev.Name(), exitNames, pre.active, cfg.Calibrate, cfg.FEC.Enabled, cfg.Obfs)
 	}
+	keep := routes.Keep
+	if !setsRoutes(doc) {
+		keep = func(netip.Addr) error { return nil }
+	}
 	live := newMovingTunnel(ctx, mux, movingParts{
 		doc: doc, cfg: cfg, nodes: nodes, haveNode: haveNode, active: pre.active,
 		exitNames: exitNames, addrs: addrs, servers: servers, keepalive: doc.Dur("keepalive", defaultKeepalive),
-		keep: routes.Keep, devName: dev.Name(), via: pre.via,
+		keep: keep, devName: dev.Name(), via: pre.via,
 	})
 	cache.from(live.exits)
 	live.view, live.effect = view, eff
@@ -716,6 +762,8 @@ func run(path string, verbose bool) {
 	node.start()
 	defer node.stop()
 	live.goOutBy(node)
+	live.keepsWhere(filepath.Join(cacheDir(), "where"))
+	begin(live.asksWhere, "ask_where")
 	live.beginBy(rs, apps, desk)
 	// The control plane answers before the first session is up: an exit that
 	// does not answer is then said, and another can be chosen.
@@ -751,7 +799,7 @@ func run(path string, verbose bool) {
 	// tunnel's /1 halves, so they keep working untouched.
 	ranges, split := routes.Ranges(), false
 	defer routes.Close()
-	begin(func(d *conf.Doc) error {
+	splits := func(d *conf.Doc) error {
 		direct := outsideNets(d)
 		if split {
 			if err := routes.Direct(direct); err != nil {
@@ -785,15 +833,21 @@ func run(path string, verbose bool) {
 			}
 		}
 		return nil
-	}, ofRoutes...)
+	}
 	defer listRoutes.Store(nil)
-	routes.AnswerBack()
+	if setsRoutes(doc) {
+		begin(splits, ofRoutes...)
+		routes.AnswerBack()
+	} else {
+		eff.has(func(*conf.Doc) error { return nil }, ofRoutes...)
+		log.Printf("yamabiko: %s is there, and what goes into it is for the routes of this system to say, and not for yamabiko (route.auto = false)", dev.Name())
+	}
 
 	// Unless told otherwise, keep the host's IPv6 from leaving beside the
 	// tunnel: route it into the TUN, where the client refuses it and
 	// applications fall back to IPv4, or, with route.ipv6 = "tunnel", carries
 	// it. The route is the same one.
-	if blockIPv6(doc) || carryIPv6(doc) {
+	if sinksIPv6(doc) {
 		if undo, err := routes.SinkIPv6(); err != nil {
 			if leak := ipv6Leak(err, dev.Name(), netcfg.IPv6WayOut); leak != nil {
 				anew.Fatalf("yamabiko: %v", leak)
@@ -825,6 +879,7 @@ func run(path string, verbose bool) {
 				return nil
 			}
 			undoDNS = undo
+			asksOnlyHere()
 			log.Printf("yamabiko: DNS via the tunnel: %v (dns = [] leaves the system's resolvers alone)", to)
 			return nil
 		}
@@ -979,10 +1034,22 @@ func dnsOrNone(d *conf.Doc) []netip.Addr {
 	return out
 }
 
+// setsRoutes is route.auto: whether what this machine sends is led into the adapter, and its names with it. Without, there is
+// the adapter with its own network, and the rest is for whoever routes here, as on a router with tables of its own: no
+// route, no resolver unless one is named, and no names read, for some of them would have routes.
+func setsRoutes(d *conf.Doc) bool { return d.Bool("route.auto", true) }
+
+func readsNames(d *conf.Doc) bool { return setsRoutes(d) && d.Bool("names.enabled", true) }
+
+func sinksIPv6(d *conf.Doc) bool { return setsRoutes(d) && (blockIPv6(d) || carryIPv6(d)) }
+
 // dnsServers is the `dns` key: the resolvers to hand the TUN adapter. Unset means
 // defaultDNS; an empty list leaves the system's DNS alone.
 func dnsServers(d *conf.Doc) ([]netip.Addr, error) {
 	raw := defaultDNS
+	if !setsRoutes(d) {
+		raw = nil
+	}
 	if d.Has("dns") {
 		raw = d.Strs("dns")
 	}

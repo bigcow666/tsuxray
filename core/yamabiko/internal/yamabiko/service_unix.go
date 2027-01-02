@@ -141,6 +141,9 @@ func installService(config, whose string, withSystem bool) error {
 			return err
 		}
 	}
+	if err := os.Remove(panelsFile); err != nil && !errors.Is(err, fs.ErrNotExist) { // the panel says so again
+		return err
+	}
 	if err := load(u); err != nil {
 		return err
 	}
@@ -151,8 +154,7 @@ func installService(config, whose string, withSystem bool) error {
 	return nil
 }
 
-// uninstallService takes the service away, and its program. Its configuration
-// stays where it is.
+// uninstallService takes the service away.
 func uninstallService() error {
 	if os.Geteuid() != 0 {
 		return errors.New("a service is taken away with root's rights: run this by sudo")
@@ -160,16 +162,22 @@ func uninstallService() error {
 	if err := unload(); err != nil {
 		return err
 	}
+	return takeAway()
+}
+
+// takeAway does away with a service that does no more, and its program. Its configuration
+// stays where it is.
+func takeAway() error {
 	if err := forget(); err != nil {
 		return err
 	}
-	for _, path := range []string{serviceProgram, withSystemMark} {
+	if err := dropSockets(serviceData); err != nil {
+		return err
+	}
+	for _, path := range []string{withSystemMark, serviceProgram, panelsFile} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-	}
-	if err := dropSockets(serviceData); err != nil {
-		return err
 	}
 	log.Printf("yamabiko: the service is taken away; its configuration stays in %s", serviceData)
 	return nil
@@ -268,11 +276,32 @@ func runKeeper(uid string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	on, end := context.WithCancel(ctx)
+	defer end()
+	p := newPanels(panelsFile)
+	go func() {
+		if p.gone(on) {
+			end()
+		}
+	}()
 	k := newKeeper(func() *exec.Cmd { return exec.Command(exe, "-kept", "-for", uid) })
+	k.panel = p.said
 	srv := &http.Server{Handler: k, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8 << 10}
 	go srv.Serve(ln)
-	k.keep(ctx, startsWithSystem())
-	return nil
+	now, does := startsWithSystem(), "starts yamabiko"
+	if !now {
+		does = "waits: yamabiko is not to start with the system, and starts from the panel"
+	}
+	fmt.Fprintf(os.Stderr, "yamabiko: the service %s; its log is %s\n", does, logTo) // where the system keeps what a service says
+	if k.keep(on, now); ctx.Err() != nil {
+		return nil
+	}
+	log.Printf("yamabiko: there is no panel any more, and the service goes as well")
+	stop() // and nothing is in the way of the system ending this
+	if err := takeAway(); err != nil {
+		return err
+	}
+	return unload()
 }
 
 // runKept is yamabiko under the keeper.

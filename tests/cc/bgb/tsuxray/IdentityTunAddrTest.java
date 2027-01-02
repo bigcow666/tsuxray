@@ -50,5 +50,19 @@ public final class IdentityTunAddrTest {
         if (!CoreService.isOwnVpnOwner(-1, 10322, 28))
             throw new AssertionError("pre-29 unknown owner waits");
         System.out.println("PASS pre29-owner-wait=true");
+        // ownerUid 真机恒 -1, 快照含分身层: 本层拆除认
+        // 快照变少一层, 不等全空 (双开等满 5 秒事故)。
+        if (!CoreService.vpnDismantled(2, 1))
+            throw new AssertionError("dual-open own layer gone");
+        System.out.println("PASS vpn-dual-dismantled=true");
+        if (!CoreService.vpnDismantled(1, 0))
+            throw new AssertionError("single layer gone");
+        System.out.println("PASS vpn-single-dismantled=true");
+        if (CoreService.vpnDismantled(2, 2))
+            throw new AssertionError("nothing dismantled yet");
+        System.out.println("PASS vpn-not-yet=true");
+        if (CoreService.vpnDismantled(0, 0))
+            throw new AssertionError("empty snapshot is not a dismantle");
+        System.out.println("PASS vpn-empty-not-dismantle=true");
     }
 }

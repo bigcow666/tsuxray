@@ -5,10 +5,12 @@ import Foundation
 /// What the application and its tunnel extension agree on.
 enum Shared {
   /// Keys of the VPN configuration's providerConfiguration: yamabiko's
-  /// configuration as text, and the keys derived from its passwords
-  /// (MobileDeriveKeys), which the extension must not derive itself.
+  /// configuration as text, the keys derived from its passwords
+  /// (MobileDeriveKeys), which the extension must not derive itself, and the
+  /// word by which the application may ask by way of the tunnel (MobileAsk).
   static let configKey = "config"
   static let keysKey = "keys"
+  static let wordKey = "word"
 }
 
 /// What the application asks its extension (handleAppMessage): a request to yamabiko's

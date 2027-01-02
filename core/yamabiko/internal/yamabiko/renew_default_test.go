@@ -28,3 +28,25 @@ func TestRenewFlowsDefaultOffExplicitWins(t *testing.T) {
 		}
 	}
 }
+
+// li 2027-01-02: ask-where defaults OFF on Android (generated config
+// carries android.mode) so the cold probe does not compete with first
+// loads; an explicit value always wins; off Android the official
+// default stands.
+func TestAskWhereAndroidDefaultOffExplicitWins(t *testing.T) {
+	for _, c := range []struct {
+		name, doc string
+		want      bool
+	}{
+		{"android absent defaults off", "[android]\nmode = \"split\"\n", false},
+		{"android explicit true wins", "ask-where = true\n[android]\nmode = \"split\"\n", true},
+		{"android explicit false stays off", "ask-where = false\n[android]\nmode = \"split\"\n", false},
+		{"desktop absent keeps official", "", true},
+		{"desktop explicit false wins", "ask-where = false\n", false},
+	} {
+		d := mustDoc(t, c.doc)
+		if got := d.Bool("ask-where", askWhereElse(d)); got != c.want {
+			t.Errorf("%s: ask-where = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

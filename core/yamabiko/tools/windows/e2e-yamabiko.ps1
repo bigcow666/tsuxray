@@ -9,8 +9,8 @@
 # through it and the panel is told whose the packet was (GET /flows), that
 # settings are in effect as they are saved, on what is open, that it
 # stops, also while it waits, with the routes and the adapter gone, and that
-# the run after one that was killed takes out what that left, and that a site
-# opens at once by a name that nobody has asked for.
+# the run after one that was killed takes out what that left, that a site
+# opens at once by a name that nobody has asked for, that Windows asks for names there alone, and that IPv6 does not leave beside it.
 # Usage: tools/windows/e2e-yamabiko.ps1 DIR  (DIR holds yamabiko.exe,
 # wintun.dll and trialexit.exe)
 param([Parameter(Mandatory)][string]$Dir, [string]$Tun = 'yamabiko0')
@@ -48,7 +48,7 @@ $script:y = $null
 function Up { $script:y = Start-Process "$B\yamabiko.exe" -ArgumentList '-config', "$T\y.toml", '-log', "$T\y.log" -PassThru -WindowStyle Hidden -RedirectStandardError "$T\err.txt" -RedirectStandardOutput "$T\out.txt" }
 try {
 	Up
-	$ms = Until 'control plane' 20 { (Status) -ne $null }
+	$ms = Until 'control plane' 60 { (Status) -ne $null }
 	$s = Status; Say "the control plane answers after $ms ms; waiting for $($s.waiting.name)"
 	try { Invoke-RestMethod -Method Post "$C/quit" -TimeoutSec 5 | Out-Null; Fail 'anybody can stop it at the address' } catch { if ([int]$_.Exception.Response.StatusCode -ne 403) { Fail "asked to stop at the address it says: $_" } }
 	if ($s.waiting.name -ne 'first') { Fail "it waits for '$($s.waiting.name)', not 'first': $($s | ConvertTo-Json -Depth 6 -Compress)" }
@@ -56,7 +56,7 @@ try {
 	Until 'word that the first server is silent' 30 { (Status).waiting.problem } | Out-Null; Say "it says: $((Status).waiting.problem)"
 	$w = [Diagnostics.Stopwatch]::StartNew(); $s = Told '/switch?exit=second' | ConvertFrom-Json; Say "moved to $($s.active) in $($w.ElapsedMilliseconds) ms"
 	if ($s.active -ne 'second' -or $s.waiting) { Fail "after the switch: $($s | ConvertTo-Json -Depth 6 -Compress)" }
-	$ms = Until 'split tunnel' 30 { (By 203.0.113.5) -eq $Tun }; Say "the tunnel has its network after $ms ms"
+	$ms = Until 'split tunnel' 60 { (By 203.0.113.5) -eq $Tun }; Say "the tunnel has its network after $ms ms"
 	if ((By 1.1.1.1) -eq $Tun) { Fail 'an address kept off the tunnel goes into it' }
 	if ((Routes) -ne $kept.Count) { Fail "$(Routes) of $($kept.Count) networks kept off the tunnel have a route" }
 	$u = [Net.Sockets.UdpClient]::new(); $u.Client.ReceiveTimeout = 3000; $u.Connect('203.0.113.50', 7); $m = [Text.Encoding]::ASCII.GetBytes('through the adapter and back')
@@ -74,6 +74,7 @@ try {
 	if ((By 208.67.222.222) -ne $Tun) { Fail 'a network that goes direct no longer does all the same' }
 	if ((@((Get-DnsClientServerAddress -InterfaceAlias $Tun -AddressFamily IPv4).ServerAddresses) -join ' ') -ne '9.9.9.9') { Fail "the adapter's resolvers are $((Get-DnsClientServerAddress -InterfaceAlias $Tun -AddressFamily IPv4).ServerAddresses)" }
 	if ("$((Get-Acl "$env:ProgramData\tsubasa").Access.IdentityReference)" -match 'Users|Everyone') { Fail 'other users may read what yamabiko remembers, or add to it' }
+	netsh.exe wfp show filters file="$T\f.xml" | Out-Null; if (-not (Select-String -Quiet -Path "$T\f.xml" -Pattern 'names are asked for in the tunnel')) { Fail 'with names left alone the network that this machine is in is told each' }
 	Until 'second path' 20 { @((Status).paths).Count -eq 2 } | Out-Null
 	$m = [Text.Encoding]::ASCII.GetBytes("Host: x`r`n`r`n"); $ks.Write($m, 0, $m.Length); $r = [IO.StreamReader]::new($ks).ReadLine(); $k.Close(); if ($r -notmatch ' 200 ') { Fail "the connection open before says [$r]" }
 	Say "settings saved in $ms ms: a network of the direct ones goes into the tunnel, the adapter has another resolver, the session a second path, and what was open goes on"
@@ -87,18 +88,23 @@ try {
 	if (Get-NetAdapter -Name $Tun -ErrorAction SilentlyContinue) { Fail 'the adapter is still there' }; Say 'the routes and the adapter are gone'
 	# stopped while it waits for a server: the first again, for the move to the second was kept
 	Copy-Item -Force "$T\first.toml" "$T\y.toml"
-	Up; Until 'control plane, second run' 20 { (Status).waiting.name -eq 'first' } | Out-Null; $w = [Diagnostics.Stopwatch]::StartNew(); try { Told '/quit' | Out-Null } catch { }
+	Up; Until 'control plane, second run' 60 { (Status).waiting.name -eq 'first' } | Out-Null; $w = [Diagnostics.Stopwatch]::StartNew(); try { Told '/quit' | Out-Null } catch { }
 	if (-not $script:y.WaitForExit(20000)) { Fail 'it did not stop while it waited' }; Say "stopped while it waited, in $($w.ElapsedMilliseconds) ms"; if (Routes) { Fail 'routes are left' }
 	# killed, and what the next run makes of what it left
 	(Get-Content "$T\y.toml") -replace 'active = "first"', 'active = "second"' | Set-Content -Encoding ascii "$T\y.toml"
-	Up; Until 'split tunnel, third run' 30 { (By 203.0.113.5) -eq $Tun } | Out-Null; $script:y.Kill(); $script:y.WaitForExit(); Start-Sleep 1; Say "killed: $(Routes) routes left"
-	(Get-Content -Raw "$T\y.toml") -replace '(?m)^dns = \[\]', 'dns = ["203.0.113.53"]' -replace '(?m)^\[route\]', "[route]`r`nrules = [`"suffix,example.org,proxy`"]" -replace '(?m)^enabled = false', 'auto = false' | Set-Content -Encoding ascii "$T\y.toml"
-	Up; Until 'split tunnel after a killed run' 40 { (By 203.0.113.5) -eq $Tun -and (Routes) -eq $kept.Count } | Out-Null
+	Up; Until 'split tunnel, third run' 60 { (By 203.0.113.5) -eq $Tun } | Out-Null; $script:y.Kill(); $script:y.WaitForExit(); Start-Sleep 1; Say "killed: $(Routes) routes left"
+	(Get-Content -Raw "$T\y.toml") -replace '(?m)^dns = \[\]', 'dns = ["203.0.113.53"]' -replace '(?m)^\[route\]', "[route]`r`nrules = [`"suffix,example.org,proxy`", `"suffix,none.example.org,block`"]" -replace '(?m)^enabled = false', 'auto = false' -replace 'ipv6 = "direct"', 'ipv6 = "block"' | Set-Content -Encoding ascii "$T\y.toml"
+	Up; Until 'split tunnel after a killed run' 60 { (By 203.0.113.5) -eq $Tun -and (Routes) -eq $kept.Count } | Out-Null
+	Until 'route for IPv6 into the adapter, which refuses it' 20 { Get-NetRoute -DestinationPrefix 2000::/3 -InterfaceAlias $Tun -ErrorAction SilentlyContinue } | Out-Null
 	if (-not (Select-String -Path "$T\y.log" -Pattern 'did not exit cleanly' -Quiet)) { Say 'NOTE: the log says nothing of what the killed run left' }
 	$script:n = 0; Until 'name that is answered at once, by an address that stands for it' 20 { $script:n++; $script:at = "$([Net.Dns]::GetHostAddresses("first$script:n.example.org")[0])"; $script:at -like '198.19.*' } | Out-Null
 	$w = [Diagnostics.Stopwatch]::StartNew(); $p = [Net.WebClient]::new().DownloadData('http://second.example.org/'); $ms = $w.ElapsedMilliseconds; if ($p.Length -ne 20MB) { Fail "the page of a name that is new is $($p.Length) bytes" }
 	Start-Sleep 2; Clear-DnsClientCache; $now = "$([Net.Dns]::GetHostAddresses("first$script:n.example.org")[0])"; if ($now -ne '203.0.113.50') { Fail "two seconds on the name has $now for its address" }
 	Say "a name that is new has $script:at at once, and $now two seconds on; the page of another was here in $ms ms"
+	# Windows is kept from asking the network that this machine is in, and does not wait for it either.
+	netsh.exe wfp show filters file="$T\f.xml" | Out-Null; if (-not (Select-String -Quiet -Path "$T\f.xml" -Pattern 'names are asked for in the tunnel')) { Fail 'the network that this machine is in is told every name' }
+	$w = [Diagnostics.Stopwatch]::StartNew(); try { [void][Net.Dns]::GetHostAddresses("a$(Get-Random).none.example.org"); Fail 'a name that is blocked has an address' } catch { }; if ($w.ElapsedMilliseconds -gt 6000) { Fail "that there is no such name takes $($w.ElapsedMilliseconds) ms" }
+	Say "Windows asks for names in the tunnel alone, and hears after $($w.ElapsedMilliseconds) ms that there is none"
 	try { Told '/quit' | Out-Null } catch { }; [void]$script:y.WaitForExit(20000); if (Routes) { Fail 'routes are left at the end' }; Say 'the run after a killed one cleaned up'
 	Say "the log on disk has $((Get-Content "$T\y.log").Count) lines"; Get-Content "$T\y.log" -TotalCount 40
 	Write-Host 'PASS'

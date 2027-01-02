@@ -90,8 +90,8 @@ func newMeshNode(ctx context.Context, d *conf.Doc, cfgPath, dev string, adapter 
 		switch {
 		case !on:
 			return netcfg.SetNames(dev, insideSuffix, netip.Addr{})
-		case !d.Bool("names.enabled", true):
-			return errors.New("names.enabled = false")
+		case !readsNames(d):
+			return errors.New("names.enabled = false, or route.auto")
 		case !n.asked.IsValid():
 			return fmt.Errorf("tun-addr %v has no address beside its own to ask at", own)
 		}

@@ -41,7 +41,13 @@ skip = {"password", "via-password", "server", "tun-addr", "tun", "exits", "activ
         "route.refresh",
         # 死键/桌面专属/身份类: 安卓参数表不暴露 (3868 口径)
         "cc.compete", "tcp-sni", "tcp-insecure", "mode", "let-in",
-        "names.at-once", "mesh.dir", "mesh.find", "failover", "diag"}
+        "names.at-once", "mesh.dir", "mesh.find", "failover", "diag",
+        # 314.72 新功能不上 App UI (3909 处置): ads 默认 off 不暴露,
+        # route.mode/lane 核心合入不暴露, route.auto 安卓入口拒绝 false
+        "ads.level", "ads.lists", "ads.allow", "route.mode", "route.auto",
+        # server-ports 在 MainActivity advToml 白名单另有入口, 参数表不重复
+        # (3904 表即无此行; 此前守卫误报致生成器在基线就跑不通)
+        "server-ports", "android.pure-v6"}  # pure-v6 节点开关另有入口
 stale = skip - set(keys)
 if stale:
     sys.exit(f"错误: skip 名单有 knownKeys 里不存在的键 {sorted(stale)}, 名单过期先核对")

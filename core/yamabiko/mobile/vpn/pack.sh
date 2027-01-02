@@ -11,7 +11,8 @@
 # puts in its own: who the application is, and whose. Without those two the system runs
 # the tunnel and lets the application ask it nothing ("process ... is not entitled to
 # establish IPC with plugins of type ..."), and TrollStore adds them only to an
-# application that has no entitlement at all.
+# application that has no entitlement at all. The signature names the program as Apple's tools
+# have it do, by its bundle's identifier, and not by the name of its file.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -27,7 +28,8 @@ entitle() { # entitle FILE BUNDLE
   cp "$1" "$work/entitlements"
   /usr/libexec/PlistBuddy -c "Add :application-identifier string $team.$id" \
     -c "Add :com.apple.developer.team-identifier string $team" "$work/entitlements"
-  ldid "-S$work/entitlements" "$bin"
+  ldid "-I$id" "-S$work/entitlements" "$bin"
+  codesign -dv "$bin" 2>&1 | grep -qxF "Identifier=$id" || { echo "$bin is not named $id" >&2; exit 1; }
   for has in "<string>$team.$id</string>" "<string>$team</string>" packet-tunnel-provider; do
     ldid -e "$bin" | grep -qF "$has" || { echo "$bin does not carry $has" >&2; exit 1; }
   done

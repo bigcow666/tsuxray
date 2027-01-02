@@ -137,6 +137,23 @@ status > /dev/null 2>&1 && fail "the one it was for can ask it still"
 until_ "answer to its user again" 10 says '"active": *"second"'
 say "it is for whom it was installed for last, and nobody else"
 
+# It goes with its panel, and with that alone: moved it is followed, and replaced it is there again.
+panel=$T/apps/yamabiko; trash=$T/.local/share/Trash/files; mkdir -p "$panel" "$trash"; : > "$panel/yamabiko_gui"
+tells() { user curl -s -o "$T/said" -w '%{http_code}' --unix-socket "$data/keeper.sock" --data-binary "$1" http://localhost/panel; }
+[ "$(tells "$T/none")" = 400 ] || fail "it takes a panel that is not there"
+[ "$(tells "$panel/yamabiko_gui")" = 204 ] || fail "it does not hear where its panel is"
+mv "$panel" "$panel-2"; sleep 12; up || fail "its panel was moved, and it went"
+rm -r "$panel-2"; sleep 2; mkdir "$panel-2"; : > "$panel-2/yamabiko_gui"; sleep 12; up || fail "its panel was replaced, and it went"
+k=$(keeper); began=$(ms); mv "$panel-2" "$trash"
+taken() { clean && [ ! -e "$unit" ] && [ ! -e "$program" ] && ! kill -0 "$k" 2> /dev/null; }
+until_ "end of the service, though its panel is in the trash" 20 taken; took=$(($(ms) - began)); sleep 3
+pgrep -f "$program" > /dev/null && fail "it was started again"
+systemctl cat yamabiko > /dev/null 2>&1 && fail "the service is left"
+[ -e "$data/yamabiko.toml" ] && [ ! -e "$data/panels" ] || fail "its configuration went with it"
+say "its panel was put into the trash: $took ms later there is no service, no program, no adapter and no route"
+"$B/yamabiko" -install -config "$data/yamabiko.toml" || fail "-install of what was left ended with $?"
+until_ "tunnel of the next one" 20 up; sleep 12; up || fail "one that has no panel does not stay"
+
 was=$(kept)
 "$B/yamabiko" -uninstall || fail "-uninstall ended with $?"
 kill -0 "$was" 2> /dev/null && fail "yamabiko still runs"

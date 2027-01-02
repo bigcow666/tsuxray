@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build TsuXray APK (arm64). Tunnel core is built-in only: the gomobile
-# integrated core (mobile.aar, tsubasa/yamabiko 314.03 + Android TUN)
+# integrated core (mobile.aar, tsubasa/yamabiko 314.75 + Android TUN)
 # is built from core/ source with gomobile when missing; it is not
 # downloaded and not stored in git.
 # Xray core, hev-socks5-tunnel and geodata are downloaded at build time.
@@ -11,8 +11,12 @@ SRC=$ROOT/app
 WORK=$ROOT/build
 CORES=$ROOT/cores
 MOBILE_AAR=${MOBILE_AAR:-$CORES/mobile.aar}
-if [ ! -f "$MOBILE_AAR" ]; then
-  # Build the integrated core from core/ source (314.03).
+# 3910: stale-aar trap -- the aar must match core/ source (the
+# A core interface change would otherwise compile-fail or, worse,
+# silently ship an old core). Rebind when the source hash moved.
+CORE_HASH=$(find core -name '*.go' -type f | sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
+if [ ! -f "$MOBILE_AAR" ] || [ "$(cat "$MOBILE_AAR.stamp" 2>/dev/null)" != "$CORE_HASH" ]; then
+  # Build the integrated core from core/ source (314.75).
   # Toolchain: Go 1.27.5 (go.mod), gomobile/gobind, Android NDK r27c,
   # JDK 17+. Exact command:
   #   (cd core/yamabiko && gomobile bind -target=android/arm64 \
@@ -26,6 +30,7 @@ if [ ! -f "$MOBILE_AAR" ]; then
   command -v gomobile >/dev/null || { echo "error: gomobile not in PATH (go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init)" >&2; exit 1; }
   : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to Android NDK r27c}"
   (cd core/yamabiko && gomobile bind -target=android/arm64 -androidapi 26 -o "$MOBILE_AAR" ./mobile)
+  echo "$CORE_HASH" > "$MOBILE_AAR.stamp"
   echo "BIND_OK $MOBILE_AAR"
 fi
 rm -rf "$WORK"
@@ -127,9 +132,8 @@ cp "$CORES/libxray.so" "$CORES/libhev-socks5-tunnel.so" "$WORK/apk/lib/arm64-v8a
 KEYSTORE=${KEYSTORE:-$ROOT/debug.keystore}
 KEYSTORE_PASS=${KEYSTORE_PASS:-android}
 if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASS" \
-    -keypass "$KEYSTORE_PASS" -alias debug -keyalg RSA -keysize 2048 \
-    -validity 10000 -dname "CN=Debug,O=Local,C=CN"
+  echo "ERROR: keystore missing: $KEYSTORE (never generate a fresh one; set KEYSTORE to the existing signing keystore)" >&2
+  exit 1
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" \
   --key-pass "pass:$KEYSTORE_PASS" --out "$ROOT/tsuxray.apk" "$WORK/aligned.apk"

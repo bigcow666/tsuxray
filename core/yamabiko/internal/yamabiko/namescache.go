@@ -235,7 +235,11 @@ func (c *namesCache) where() string {
 
 // startExits is exitsOf as a run of d begins.
 func startExits(d *conf.Doc, exits []string) string {
-	at, _ := lanesFromDoc(d) // validated
+	rs, _ := readRules(d, "", false) // validated
+	at := map[string]laneExits{}
+	for lane, set := range rs.lanes {
+		at[lane], _, _ = set.words()
+	}
 	if nodes, err := nodesFromDoc(d); err == nil && len(nodes) > 0 {
 		n, _ := pickNode(nodes, configActive(d))
 		exits = []string{n.Name}
@@ -243,7 +247,9 @@ func startExits(d *conf.Doc, exits []string) string {
 	if start := strings.TrimSpace(d.Str("active", "")); goesInside(start) {
 		exits = []string{start}
 	}
-	if len(exits) > 0 {
+	if rs.rest != "" {
+		at[defaultLane] = at[rs.rest]
+	} else if len(exits) > 0 {
 		at[defaultLane] = exits[:1]
 	}
 	return exitsOf(at)

@@ -32,6 +32,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return
     }
     take(keys: conf[Shared.keysKey] as? String ?? "")
+    MobileLetAsk(conf[Shared.wordKey] as? String ?? "")
     adapter.flow = packetFlow
     adapter.change = { [weak self] json in self?.change(json) }
     let state = stateDirectory()

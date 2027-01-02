@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -224,7 +225,8 @@ type deskParts struct {
 	byName    func(from netip.Addr, lane string, resolver netip.Addr) bool // names.Options.ByName; nil: nothing is answered at once
 	ask       func(pkt []byte)
 	hosts     names.HostRouter
-	near      func(name string) names.Resolver // names.Options.Near
+	near      func(name string, absent bool) names.Resolver // names.Options.Near
+	alone     bool                                          // the system's own resolver asks by the adapter alone (netcfg.AsksOnlyHere)
 	logf      func(string, ...any)
 	// Where the two resolvers' sockets are opened: domestic ones outside the
 	// tunnel whatever the routes say; probes, if nil, as the system routes them
@@ -248,6 +250,14 @@ func domesticUpstream(p deskParts) *names.Upstream {
 		}
 	}
 	return up
+}
+
+// leftAlone is p where names are not read (names.enabled = false): none is sorted, kept, probed or refused. What is left is
+// for Windows, which is kept from telling them to the network that the machine is in all the same, and what comes of that
+// has to be seen to (netcfg.AsksOnlyHere).
+func (p deskParts) leftAlone() deskParts {
+	p.cfg, p.refuse6, p.carry6 = namesConfig{}, false, false
+	return p
 }
 
 // newDesk builds the desk and the two resolvers it asks.
@@ -303,27 +313,28 @@ func deskOptions(p deskParts) (names.Options, error) {
 		p.byName = nil
 	}
 	return names.Options{
-		Rules:      p.rules,
-		Direct:     set,
-		Home:       home,
-		Skip:       func(a netip.Addr) bool { return skip[a] || p.server != nil && p.server(a) },
-		Auto:       p.cfg.Auto,
-		Refuse6:    p.refuse6,
-		Carry6:     p.carry6,
-		Domestic:   domestic,
-		Tunnel:     probe,
-		Subnet:     p.cfg.Subnet,
-		Findings:   cacheFingerprint(p.cfg, p.home),
-		Own:        func(port uint16) bool { return probe.Owns(port) || domestic.Owns(port) },
-		Routes:     p.hosts,
-		Hosts:      insideNamed,
-		HostsAt:    func(a netip.Addr) bool { return insideAsked(a) && !skip[a] }, // a resolver may be there as well
-		Near:       p.near,
-		ServeStale: p.cfg.ServeStale,
-		ByName:     p.byName,
-		Ask:        p.ask,
-		ToApp:      p.write,
-		Logf:       p.logf,
+		Rules:       p.rules,
+		Direct:      set,
+		Home:        home,
+		Skip:        func(a netip.Addr) bool { return skip[a] || p.server != nil && p.server(a) },
+		Auto:        p.cfg.Auto,
+		Refuse6:     p.refuse6,
+		Carry6:      p.carry6,
+		Domestic:    domestic,
+		Tunnel:      probe,
+		Subnet:      p.cfg.Subnet,
+		Findings:    cacheFingerprint(p.cfg, p.home),
+		Own:         func(port uint16) bool { return probe.Owns(port) || domestic.Owns(port) },
+		Routes:      p.hosts,
+		Hosts:       insideNamed,
+		HostsAt:     func(a netip.Addr) bool { return insideAsked(a) && !skip[a] }, // a resolver may be there as well
+		Near:        p.near,
+		NoneIsEmpty: p.alone && runtime.GOOS == "windows",
+		ServeStale:  p.cfg.ServeStale,
+		ByName:      p.byName,
+		Ask:         p.ask,
+		ToApp:       p.write,
+		Logf:        p.logf,
 	}, nil
 }
 

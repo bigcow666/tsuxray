@@ -80,7 +80,7 @@
   "type": "s"
  },
  "look-name": {
-  "label": "look-name 伪装域名 (可空=核心自动选站; 多个逗号分隔须两端313.90; 不建议 google/youtube/facebook, 只提醒不拦截)",
+  "label": "look-name 伪装域名 (可空=核心自动选站; 多个逗号分隔须两端同版; 不建议 google/youtube/facebook, 只提醒不拦截)",
   "type": "s"
  },
  "route.china-direct": {
@@ -197,6 +197,14 @@
  },
  "streams.http3": {
   "label": "streams.http3 true/false (官方VN拒绝: 默认false=VN逼TCP回退; true=放行QUIC走隧道, 仅粘贴可达)",
+  "type": "b"
+ },
+ "knock": {
+  "label": "knock 服务端先发首包绕切连接网络 true/false (官方默认 true; 本机 renew-flows 默认 false 时惰性, 节点显式 renew-flows=true 才活, 须look+服务端314.75)",
+  "type": "b"
+ },
+ "ask-where": {
+  "label": "ask-where 经隧道探查出口国/背后延迟 true/false (安卓默认 false 防冷探查抢隧道, 官方默认 true; 显式 true 可开, lane/country 须开)",
   "type": "b"
  }
 }

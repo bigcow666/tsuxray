@@ -128,6 +128,10 @@ type TunnelOptions struct {
 	// before: an exit was chosen where there was none, or none in its place, or without one
 	// the machines of the network are others.
 	Changed func(TunnelSettings)
+	// Word, if there is one, has the tunnel answer as Tunnel.Control does at PanelAt as well, to who says it; what is
+	// sent to /keys there is for Keys.
+	Word string
+	Keys func([]byte) error
 }
 
 // Tunnel is a running tunnel, as RunTunnel's ready is given it.
@@ -143,7 +147,13 @@ type Tunnel struct {
 // its application; a port on the loopback would answer every application on
 // the phone.
 func (t *Tunnel) Control(method, target string, body []byte) (status int, answer []byte) {
-	req, err := http.NewRequestWithContext(t.ctx, method, "http://127.0.0.1"+target, bytes.NewReader(body))
+	ctx := t.ctx
+	if method == http.MethodGet {
+		var over context.CancelFunc
+		ctx, over = context.WithTimeout(ctx, longestWait)
+		defer over()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1"+target, bytes.NewReader(body))
 	if err != nil {
 		return http.StatusBadRequest, []byte(err.Error())
 	}
@@ -152,6 +162,11 @@ func (t *Tunnel) Control(method, target string, body []byte) (status int, answer
 	t.control.ServeHTTP(w, req)
 	return w.status, w.body.Bytes()
 }
+
+// longestWait is how long a question of Control's waits for news before it is answered with what there is. That who asked
+// is gone, the application put aside or ended, nobody says here, and each that waits holds a thread: an iPhone gives the
+// service 64, and with all of them held nobody is answered any more.
+var longestWait = 20 * time.Second
 
 // runsElsewhere stands for the yamabiko that goes by a configuration, where that runs in another
 // process or not at all.
@@ -213,6 +228,8 @@ func parseRouteSplit(raw string) (string, error) {
 // prepareForSystem is prepare where the adapter is the system's, with which some things cannot be had.
 func prepareForSystem(doc *conf.Doc) (*prepared, error) {
 	switch {
+	case !setsRoutes(doc):
+		return nil, errors.New("the configuration sets route.auto = false: that is for a machine whose own routes say what goes into the adapter, and here nobody's do")
 	case proxyListen(doc) != "":
 		return nil, errors.New("the configuration sets socks-listen: that is the proxy mode, which has no adapter")
 	case doc.Bool("gateway.enabled", false):
@@ -287,6 +304,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	if err != nil {
 		return err
 	}
+	doc = inForce(doc)
 	direct, _ := directNets(doc)
 	split, _ := parseRouteSplit(doc.Str("route.split", ""))
 	// The system keeps this program's own sockets outside its adapter: none is
@@ -328,15 +346,16 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 
 	// Direct connections end in a stack here and are opened again outside.
 	apps := &appsRouter{run: ctx} // no program is told from another here
-	apps.view, apps.outside = view, bookedDialer{outsideDialer, view, netstack.Source, apps.beside}
-	outside, err := netstack.New(uint32(mtu), asksFirst{apps.outside, apps, approute.Direct}, toApps)
+	apps.view, apps.outside = view, bookedDialer{strangers{outsideDialer, apps}, view, netstack.Source, apps.beside}
+	door := panelDoor{asksFirst{apps.outside, apps, approute.Direct}, ctx, make(chan net.Conn)}
+	outside, err := netstack.New(uint32(mtu), door, toApps)
 	if err != nil {
 		return fmt.Errorf("direct engine: %v", err)
 	}
 	go outside.Run(ctx)
 	defer outside.Close()
 	apps.direct.Store(outside)
-	dr := &directRouter{engine: outside, system: split == splitSystem, hosts: map[netip.Addr]bool{}}
+	dr := &directRouter{engine: outside, system: split == splitSystem, panel: opt.Word != "", hosts: map[netip.Addr]bool{}}
 	ofDirect := append([]string{"route_rules", "lanes"}, ofRoutes...)
 	if err := eff.begin(dr.goBy, ofDirect...); err != nil {
 		return err
@@ -417,6 +436,11 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		view.desk, apps.desk = desk, desk
 		dr.listed = desk.NetOut
 		streams.stand = desk.Stand
+		streams.heard = newHearsay(ctx, desk, apps, outsideDialer)
+		apps.streams.Store(streams)
+		if err := eff.begin(streams.heard.goBy, "dns", "names_probe"); err != nil {
+			return err
+		}
 		streams.elsewhere = func(k flowKey) netstack.Dialer {
 			to := k.Dst.Addr()
 			if w, _ := apps.way(k); w.To == approute.Direct || desk.Outside(to) || dr.outside(to) {
@@ -496,6 +520,10 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		return nil
 	}, append(served, spoken...)...)
 	eff.has(func(*conf.Doc) error { return nil }, ofRules...)
+	if opt.StateDir != "" {
+		live.keepsWhere(filepath.Join(opt.StateDir, "where"))
+	}
+	_ = eff.begin(live.asksWhere, "ask_where")
 	defer eff.end()
 	defer func() { // an exit is told that this client goes, and the system may end the program as soon as this returns
 		stop()
@@ -504,6 +532,9 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	cache.from(live.exits)
 	streams.setOpener(live)
 	control := newControl(live, live.names(), "", apps, desk, stop)
+	if opt.Word != "" {
+		defer answers(panelOnly(opt.Word, opt.Keys, control), "", door)()
+	}
 	node.keeper = keeps(control)
 	node.start()
 	defer node.stop()
@@ -545,6 +576,9 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 			all.Outside = append(all.Outside, direct...)
 		}
 		alone.DNS, alone.Outside, alone.Inside = []string{}, []string{}, []string{tunPrefix.Masked().String()}
+		if opt.Word != "" {
+			alone.Inside = append(alone.Inside, netip.PrefixFrom(PanelAt.Addr(), 32).String())
+		}
 		if node.asked.IsValid() && desk != nil {
 			alone.DNS, alone.Names = []string{node.asked.String()}, []string{insideSuffix}
 		}
@@ -852,6 +886,7 @@ type directRouter struct {
 	listed func(netip.Addr) (out, has bool) // names.Desk.NetOut; nil without the desk
 	engine interface{ Inject(pkt []byte) }
 	system bool // the system keeps the direct networks outside the adapter: their packets do not come here
+	panel  bool // what engine has at PanelAt is yamabiko
 
 	mu      sync.Mutex
 	static  *names.Set          // the direct networks
@@ -895,6 +930,9 @@ func (r *directRouter) Clear(addr netip.Addr) error {
 }
 
 func (r *directRouter) outside(addr netip.Addr) bool {
+	if r.panel && addr == PanelAt.Addr() {
+		return true
+	}
 	if names.StandIns.Contains(addr) {
 		return false // it stands for a name, whatever a list says of its network
 	}
