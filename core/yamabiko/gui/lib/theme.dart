@@ -185,6 +185,11 @@ const mono = TextStyle(
       'monospace'
     ]);
 
+/// How a button's menu comes and goes: on a desktop there is nothing to wait for.
+const quick = AnimationStyle(
+    duration: Duration(milliseconds: 100),
+    reverseDuration: Duration(milliseconds: 50));
+
 ThemeData buildTheme(Look l) {
   final line = l.lineOf.color;
   final night = l.night ?? false;
@@ -212,6 +217,8 @@ ThemeData buildTheme(Look l) {
   final radius = BorderRadius.circular(10);
   final field = OutlineInputBorder(
       borderRadius: radius, borderSide: BorderSide(color: scheme.outline));
+  final menu = RoundedRectangleBorder(
+      borderRadius: radius, side: BorderSide(color: scheme.outlineVariant));
   return ThemeData(
     colorScheme: scheme,
     useMaterial3: true,
@@ -258,6 +265,27 @@ ThemeData buildTheme(Look l) {
       backgroundColor: surface,
       side: BorderSide(color: scheme.outlineVariant),
     ),
+    menuTheme: MenuThemeData(
+        style: MenuStyle(
+            backgroundColor: WidgetStatePropertyAll(surface),
+            surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+            elevation: const WidgetStatePropertyAll(3),
+            shape: WidgetStatePropertyAll(menu),
+            padding: const WidgetStatePropertyAll(
+                EdgeInsets.symmetric(vertical: 6)))),
+    menuButtonTheme: const MenuButtonThemeData(
+        style: ButtonStyle(
+            minimumSize: WidgetStatePropertyAll(Size(112, 40)),
+            maximumSize: WidgetStatePropertyAll(Size(double.infinity, 40)),
+            padding:
+                WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 14)))),
+    popupMenuTheme: PopupMenuThemeData(
+        position: PopupMenuPosition.under,
+        color: surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 3,
+        menuPadding: const EdgeInsets.symmetric(vertical: 6),
+        shape: menu),
     dialogTheme: DialogThemeData(
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       backgroundColor: surface,

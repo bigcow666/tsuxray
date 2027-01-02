@@ -94,7 +94,7 @@ func (p *Packets) turn(pkt []byte, a netip.Addr, addrs []netip.Addr) bool {
 	if i < 0 {
 		return false
 	}
-	setAddr(pkt, 16, addrs[i])
+	checksum.Readdress(pkt, a, addrs[i])
 	l, _ := legOf(pkt, false)
 	now := p.desk.opt().Now()
 	p.mu.Lock()
@@ -131,13 +131,13 @@ func (p *Packets) RouteInbound(pkt []byte) (deliver bool) {
 	number.id = uint32(binary.BigEndian.Uint16(pkt[4:]))
 	if !first {
 		if a, ok := p.pieces[number]; ok {
-			setAddr(pkt, 12, a)
+			checksum.Readdress(pkt, l.to, a)
 		}
 		return true
 	}
 	if w := p.legs[l]; w != nil {
 		w.last = p.desk.opt().Now()
-		setAddr(pkt, 12, w.to)
+		checksum.Readdress(pkt, l.to, w.to)
 		if pkt[6]&0x20 != 0 { // more of it is to come
 			if len(p.pieces) >= maxPieces {
 				clear(p.pieces)
@@ -152,9 +152,7 @@ func (p *Packets) RouteInbound(pkt []byte) (deliver bool) {
 		return true
 	}
 	if l, _ = legOf(icmp[8:], false); p.legs[l] != nil {
-		setAddr(icmp[8:], 16, p.legs[l].to)
-		icmp[2], icmp[3] = 0, 0
-		binary.BigEndian.PutUint16(icmp[2:], checksum.Of(0, icmp))
+		checksum.Readdress(pkt, l.to, p.legs[l].to)
 	}
 	return true
 }
@@ -184,30 +182,4 @@ func legOf(pkt []byte, back bool) (l leg, first bool) {
 		l.id = uint32(binary.BigEndian.Uint16(b[4:]))
 	}
 	return l, true
-}
-
-// setAddr writes a at at in an IPv4 packet, and has the checksums it is in be right again.
-func setAddr(pkt []byte, at int, a netip.Addr) {
-	was, is := [4]byte(pkt[at:]), a.As4()
-	copy(pkt[at:], is[:])
-	head := int(pkt[0]&15) * 4
-	checksum.Header(pkt)
-	sum := head + 6
-	if pkt[9] == 6 {
-		sum = head + 16
-	}
-	if pkt[9] != 6 && pkt[9] != 17 || binary.BigEndian.Uint16(pkt[6:])&0x1fff != 0 || len(pkt) < sum+2 {
-		return
-	}
-	s := binary.BigEndian.Uint16(pkt[sum:])
-	if s == 0 && pkt[9] == 17 {
-		return // it has none
-	}
-	for i := range was {
-		was[i] = ^was[i]
-	}
-	if s = checksum.Of(uint32(^s), was[:], is[:]); s == 0 && pkt[9] == 17 { // RFC 1624
-		s = 0xffff
-	}
-	binary.BigEndian.PutUint16(pkt[sum:], s)
 }

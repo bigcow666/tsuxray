@@ -15,6 +15,7 @@ import 'l10n.dart';
 import 'main.dart';
 import 'rail.dart';
 import 'things.dart';
+import 'tray.dart';
 
 /// Whether a release is newer than a version, and the two can speak with one
 /// another: every tenth generation both ends have to be of. Nothing is newer
@@ -39,7 +40,7 @@ Future<void> Function() reopenPanel = () async {
       // On Linux one that runs would come in front, and this one end.
       ? startProgram(exe, [if (Platform.isLinux) '--gapplication-replace'])
       : startProgram('/usr/bin/open', ['-n', exe.substring(0, app + 4)]));
-  await windowManager.destroy();
+  await endPanel();
 };
 
 /// The strip that says that there is a newer release, and has it taken.

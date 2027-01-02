@@ -8,6 +8,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'countries.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
@@ -40,7 +41,7 @@ class FirstStart extends StatefulWidget {
 
 class _FirstStartState extends State<FirstStart> {
   final _pasted = TextEditingController();
-  final _home = TextEditingController();
+  String _here = '', _home = ''; // this machine's country, and what is chosen
   // On Windows that saves being asked for rights at every start after this one.
   late bool _withSystem = widget.canStartWithSystem && !onMac && !onLinux;
   bool _busy = false;
@@ -50,7 +51,7 @@ class _FirstStartState extends State<FirstStart> {
   void initState() {
     super.initState();
     widget.home().then((code) {
-      if (mounted && _home.text.isEmpty) _home.text = code.toUpperCase();
+      if (mounted && _home.isEmpty) setState(() => _here = _home = code);
     }).ignore();
     widget.pasted?.addListener(_given);
     WidgetsBinding.instance.addPostFrameCallback((_) => _given());
@@ -67,7 +68,6 @@ class _FirstStartState extends State<FirstStart> {
   void dispose() {
     widget.pasted?.removeListener(_given);
     _pasted.dispose();
-    _home.dispose();
     super.dispose();
   }
 
@@ -83,7 +83,7 @@ class _FirstStartState extends State<FirstStart> {
     });
     try {
       await widget.begin(
-          pasted.trim(), _home.text.trim().toLowerCase(), _withSystem);
+          pasted.trim(), _home == 'none' ? '' : _home, _withSystem);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     }
@@ -122,21 +122,14 @@ class _FirstStartState extends State<FirstStart> {
                     const SizedBox(height: 18),
                     Row(children: [
                       SizedBox(
-                        width: 130,
-                        child: Field(
-                          key: const ValueKey('first-home'),
-                          controller: _home,
-                          enabled: !_busy,
-                          maxLength: 2,
-                          textCapitalization: TextCapitalization.characters,
-                          style: const TextStyle(fontSize: 13),
-                          decoration: InputDecoration(
-                              labelText: tr('Home country'),
-                              // In the field it is too long for it.
-                              floatingLabelBehavior:
-                                  FloatingLabelBehavior.always,
-                              counterText: ''),
-                        ),
+                        width: 220,
+                        child: CountryField(_home,
+                            key: const ValueKey('first-home'),
+                            here: _here,
+                            label: tr('Home country'),
+                            onChanged: _busy
+                                ? null
+                                : (v) => setState(() => _home = v)),
                       ),
                       const SizedBox(width: 14),
                       Expanded(

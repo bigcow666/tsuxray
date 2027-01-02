@@ -236,7 +236,9 @@ func (k *listKeeper) look(ctx context.Context) (every time.Duration, failed bool
 			log.Printf("yamabiko: names: list %s %s", l.Value, note)
 		}
 	}
-	k.sweep(filepath.Join(filepath.Dir(k.cfgPath), "fetched"), inUse)
+	others, missing := k.ads(ctx, d, every, inUse)
+	changed, failed = changed || others, failed || missing
+	k.sweep(fetchedDir(k.cfgPath), inUse)
 	if !changed {
 		return every, failed
 	}

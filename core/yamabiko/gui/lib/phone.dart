@@ -74,7 +74,11 @@ class PhoneClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final path = request.url.path, on = vpn.value.$1 == Vpn.on;
-    final chooses = path == '/switch', own = _own.contains(path);
+    // An exit is chosen in the VPN, at once; whether the rules have a say, and
+    // what all else goes by, is written down, and the VPN is told.
+    final chooses = path == '/switch',
+        own = _own.contains(path) ||
+            chooses && !request.url.queryParameters.containsKey('exit');
     final whom = own || !on && _too.contains(path) ? 'settings' : 'tunnel';
     final what = {
       'method': request.method,
@@ -97,7 +101,7 @@ class PhoneClient extends http.BaseClient {
       var body = answer['body']! as Uint8List;
       if (request.method == 'POST' && status < 300 && (own || chooses)) {
         // What was chosen in the VPN is the choice for its next start too.
-        if (chooses && on) await ask('settings');
+        if (!own && on) await ask('settings');
         final took = await _app.invokeMethod<String>('apply');
         // The application says that it was saved, and the VPN whether it is in effect.
         if (path.startsWith('/config')) {

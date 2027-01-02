@@ -7,10 +7,13 @@ package yamabiko
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -19,11 +22,13 @@ import (
 // administrator. It is there all the time, and has a socket that the service's
 // user may connect to: told so there (POST /start), it starts yamabiko, as a
 // process of its own, of which nothing is left once it has stopped. One that
-// fails is started again; one that ends was told to.
+// fails is started again; one that ends was told to. And a panel says there where
+// it is (POST /panel).
 type keeper struct {
 	command func() *exec.Cmd
 	waits   []time.Duration // before the first time that one that failed is started again, the second, and every one after
 	asked   chan chan error
+	panel   chan<- string
 }
 
 // steady is how long one has to run for the next failure to count as the first.
@@ -38,12 +43,26 @@ var errRuns = errors.New("yamabiko runs")
 // ServeHTTP starts yamabiko. Where one runs that says so (409): one that was told
 // to stop does until its adapter is closed.
 func (k *keeper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/start" {
+	if r.URL.Path != "/start" && (r.URL.Path != "/panel" || k.panel == nil) {
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Path == "/panel" {
+		said, _ := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		at, err := filepath.EvalSymlinks(string(said))
+		if err != nil || !filepath.IsAbs(at) || strings.Contains(at, "\n") {
+			http.Error(w, "there is none", http.StatusBadRequest)
+			return
+		}
+		select {
+		case k.panel <- at:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
 		return
 	}
 	answer := make(chan error, 1)

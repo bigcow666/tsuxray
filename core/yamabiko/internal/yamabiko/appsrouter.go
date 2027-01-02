@@ -60,6 +60,8 @@ type appsRouter struct {
 	tried   []approute.File        // as they were when they were last read again
 	wrong   atomic.Pointer[string] // what is wrong with them since: what was before holds
 
+	streams atomic.Pointer[streamRouter] // whom what goes direct is asked for its name by (strangers); nil: it is not
+
 	reading atomic.Bool // while any waits
 	next    time.Time   // read's: the next reading begins no sooner
 	mu      sync.Mutex

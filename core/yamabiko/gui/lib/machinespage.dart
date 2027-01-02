@@ -658,6 +658,7 @@ class _MachinesViewState extends State<MachinesView> with Follow {
                         style: small),
                 n.admits && context.narrow
                     ? PopupMenuButton<VoidCallback>(
+                        popUpAnimationStyle: quick,
                         key: ValueKey('more:${m.name}'),
                         tooltip: tr('Edit or remove'),
                         icon: Icon(Icons.more_vert,

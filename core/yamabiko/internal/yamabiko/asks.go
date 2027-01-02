@@ -268,7 +268,7 @@ func (a *appsRouter) nod(ctx context.Context, f flowKey, began string) error {
 			a.put(w, f)
 		case approute.Wait:
 		case approute.Block:
-			a.view.refused(f, w, a)
+			a.view.refused(f, "", w, a)
 			return errMayNot
 		default:
 			return nil
@@ -301,13 +301,18 @@ func nameSaid(ctx context.Context, first func(context.Context, int) []byte) stri
 	defer cancel()
 	for b := first(ctx, 0); b != nil; b = first(ctx, len(b)) {
 		if name, whole := nameIn(b); whole {
-			if _, err := netip.ParseAddr(name); err == nil {
-				return "" // that is said already
-			}
-			return strings.ToLower(strings.TrimSuffix(name, "."))
+			return aName(name)
 		}
 	}
 	return ""
+}
+
+// aName is what a program has said, if that is a name and no address.
+func aName(said string) string {
+	if _, err := netip.ParseAddr(said); err == nil {
+		return "" // that is said already
+	}
+	return strings.ToLower(strings.TrimSuffix(said, "."))
 }
 
 // heard is the driver of a TLS server that is to read a hello and no more: a connection of which this is all that has

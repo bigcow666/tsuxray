@@ -16,6 +16,9 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
+// uplink is what the streams of all servers and machines go out by, and max-rate is its speed.
+var uplink relay.Uplink
+
 // hellos is which servers take a browser's hello, for all the clients and checks of this process.
 var hellos relay.Hellos
 

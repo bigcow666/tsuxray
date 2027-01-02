@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"route.direct": true, "route.rules": true,
 		"apps.direct": true, "apps.smart": true, "apps.proxy": true,
 		"subscription.nodes": true,
-		"names.domestic":     true, "names.probe": true,
+		"names.domestic":     true, "names.probe": true, "ads.lists": true, "ads.allow": true,
 		"socks.allow": true, "socks.no-key": true,
 		"gateway.lan": true, "android.rules": true,
 		"android.smart-domains": true, "android.direct-domains": true,
@@ -94,9 +95,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		}
 	}
 	for _, key := range []string{
-		"calibrate", "pmtu", "verbose", "reorder", "renew-flows",
+		"calibrate", "pmtu", "verbose", "reorder", "renew-flows", "ask-where", "knock",
 		"fec.enabled", "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
-		"route.china-direct", "apps.enabled", "names.enabled", "names.auto", "names.remember",
+		"route.china-direct", "route.auto", "apps.enabled", "names.enabled", "names.auto", "names.remember",
 		"streams.tcp", "streams.udp", "streams.http3", "let-in", "gateway.enabled", "android.pure-v6",
 	} {
 		if _, err := docBool(d, key); err != nil {
@@ -190,6 +191,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	case !carry && tun6.IsValid():
 		return fmt.Errorf("tun-addr has an IPv6 address (%v), which the adapter has only where IPv6 goes through the tunnel: route.ipv6 = %q", tun6, routeIPv6Tunnel)
 	}
+	if m := d.Str("route.mode", modeRules); m != modeRules && m != modeGlobal {
+		return fmt.Errorf("route.mode is %q or %q", modeRules, modeGlobal)
+	}
 	if _, err := parseRouteSplit(d.Str("route.split", "")); err != nil {
 		return err
 	}
@@ -257,6 +261,9 @@ func usableIPv4Host(pfx netip.Prefix) bool {
 }
 
 func validateEndpointList(d *conf.Doc) error {
+	if err := checkCountry(d, strings.TrimSpace(d.Str("active", ""))); err != nil {
+		return fmt.Errorf("active: %w", err)
+	}
 	if noExit(d) {
 		if active := configActive(d); active != "" {
 			return fmt.Errorf("active exit %q does not exist", active)
@@ -346,13 +353,22 @@ func noExit(d *conf.Doc) bool {
 }
 
 // configActive is the exit of the config that a run starts on, "" for its first: the
-// one it names, unless that is a machine of the network (meshexit.go), of which the
-// config cannot say whether there is one.
+// one it names, or the first of a lane that it names, unless that is a machine of the
+// network (meshexit.go), of which the config cannot say whether there is one.
 func configActive(d *conf.Doc) string {
-	if active := strings.TrimSpace(d.Str("active", "")); !goesInside(active) {
-		return active
+	active := strings.TrimSpace(d.Str("active", ""))
+	lanes, _ := lanesFromDoc(d)
+	switch {
+	case goesInside(active):
+		return ""
+	case noServer(d, active, lanes): // the first of a lane's that there is
+		named, set := exitsNamed(d), lanes[strings.ToLower(active)]
+		if i := slices.IndexFunc(set, func(exit string) bool { return slices.Contains(named, exit) }); i >= 0 {
+			return set[i]
+		}
+		return ""
 	}
-	return ""
+	return active
 }
 
 func validateHostPort(addr string) error {

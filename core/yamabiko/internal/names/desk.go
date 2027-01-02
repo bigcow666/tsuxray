@@ -95,9 +95,13 @@ type Options struct {
 	// those names alone. Another name asked for there is one the system would have
 	// asked the machine's own resolvers for: it goes direct.
 	HostsAt func(a netip.Addr) bool
-	// Near is who may know a name that no rule is about, of the network that the machine is in, or nil: that one is asked
-	// for it then, and it goes direct.
-	Near func(name string) Resolver
+	// Near is who may know a name that no rule is about, of the networks that the machine is in, or nil: that one is asked
+	// for it then, and it goes direct. absent is said of one that was asked for in the tunnel and does not
+	// exist. It is called for each packet that is a question, or says so of a name.
+	Near func(name string, absent bool) Resolver
+	// NoneIsEmpty has an answer that there is no such name say that there is nothing of the kind asked for. Windows
+	// takes that from one resolver, and the other from no fewer than all that it has (netcfg.AsksOnlyHere).
+	NoneIsEmpty bool
 	// ServeStale keeps the answers that come through the tunnel and gives
 	// them again, until their TTL and for this long after, while a question
 	// renews them (cache.go). Zero keeps none.
@@ -150,6 +154,9 @@ type Stats struct {
 	Stale         uint64 `json:"stale"`          // answered from one kept past its TTL, while renewed
 	Renewed       uint64 `json:"renewed"`        // answers kept anew by a renewing question
 	StoodIn       uint64 `json:"stood_in"`       // answered by a stand-in, while the answer was on its way
+	Wrong         uint64 `json:"wrong"`          // addresses that a program had for a site from somebody else, and that were not the site's
+	WrongName     string `json:"wrong_name"`     // the last such site
+	WrongAddr     string `json:"wrong_addr"`     // and address
 	Conflicts     uint64 `json:"conflicts"`      // a name ruled direct on an address held in the tunnel
 	LaneConflicts uint64 `json:"lane_conflicts"` // a lane's name on an address another lane's name holds
 	RoutesTunnel  int    `json:"routes_tunnel"`
@@ -243,7 +250,11 @@ type Desk struct {
 	standNext uint16                // the last one's
 	stood     map[holdKey]*stand    // questions whose answers say what one stands for
 	homes     map[string]*home      // what the home country's resolvers have said for who goes direct (home.go)
+	lookups   sync.Map              // what each Seek waits by, by holdKey
+	sought    map[string]*home      // and what they have found
 	stats     Stats
+	ads       Adverts            // what was blocked today,
+	adsBy     map[string]*Advert // and by which entry (adverts.go)
 	queue     []job
 	pending   int // route changes queued and not yet made
 	wake      chan struct{}
@@ -281,6 +292,8 @@ func New(opt Options) *Desk {
 		standAt:   map[netip.Addr]*stand{},
 		standNext: uint16(rand.Uint32()),
 		stood:     map[holdKey]*stand{},
+		ads:       Adverts{Since: opt.Now()},
+		adsBy:     map[string]*Advert{},
 		wake:      make(chan struct{}, 1),
 		workers:   make(chan struct{}, maxWorkers),
 		sweeper:   time.NewTimer(time.Hour),
@@ -318,6 +331,7 @@ func (d *Desk) GoBy(next Options) {
 	d.how.Store(&both)
 	d.table.direct, d.table.skip = next.Direct, next.Skip
 	clear(d.homes)
+	clear(d.sought)
 	if next.Findings != was.Findings {
 		clear(d.classes)
 		clear(d.sites)
@@ -368,6 +382,7 @@ func (d *Desk) SetRules(r *Rules) bool {
 	}
 	d.againLocked(r)
 	clear(d.renewals)
+	clear(d.sought)
 	return true
 }
 
@@ -621,6 +636,9 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 	switch verdict {
 	case Block:
 		d.count(func(s *Stats) { s.Questions++; s.Blocked++ })
+		if q.Type == typeA { // one of two or three for a name
+			d.advert(q.Name, rule)
+		}
 		dec := Decision{Verdict: "block", By: rule.Text}
 		if d.rules.Load().Open(q.Name, false) { // not for everybody: who connects is refused, or not
 			return d.onward(u, q, dec, now)
@@ -640,7 +658,12 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 		d.count(func(s *Stats) { s.Questions++; s.Proxy++ })
 		return d.onward(u, q, Decision{Verdict: "proxy", Lane: rule.Lane, By: rule.Text}, now)
 	}
-	if near := d.near(q.Name); near != nil {
+	if ownDNS[q.Name] {
+		d.count(func(s *Stats) { s.Questions++; s.Blocked++ })
+		d.answer(u, reply(u.Payload, q, rcodeNXDomain))
+		return false
+	}
+	if near := d.near(q.Name, false); near != nil {
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
 		d.resolve(near, u, q, Direct, ofTheNetwork, false)
 		return false
@@ -783,6 +806,17 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 		return true
 	}
 	now, key := d.opt().Now(), holdKey{u.Dst, u.Src, id}
+	if rcode == rcodeNXDomain {
+		if verdict, _ := d.rules.Load().Match(q.Name); verdict == None {
+			if near := d.near(q.Name, true); near != nil {
+				d.resolve(near, datagram{Src: u.Dst, Dst: u.Src, Payload: questionOf(u.Payload, q)}, q, Direct, ofTheNetwork, false)
+				return false
+			}
+		}
+		if d.opt().NoneIsEmpty && u.Src.Addr().Is4() && emptied(u.Payload) {
+			pkt[len(pkt)-len(u.Payload)-2], pkt[len(pkt)-len(u.Payload)-1] = 0, 0 // no checksum, as IPv4 allows
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.renewedLocked(key, q, u.Payload, now) {
@@ -823,13 +857,13 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 		return false
 	}
 	if len(changes) == 0 && d.pending == 0 {
-		return true
+		return !d.looked(pkt)
 	}
 	// Either this answer needs a route, or a route is still to be made that
 	// it may need (the table counts a route from when it is queued): it goes
 	// behind them.
 	held := append([]byte(nil), pkt...)
-	d.enqueue(changes, func() { _ = d.opt().ToApp(held) })
+	d.enqueue(changes, func() { d.toApp(held) })
 	return false
 }
 
@@ -961,7 +995,7 @@ func (d *Desk) probe(site, name string) {
 			d.resolve(d.opt().Domestic, datagram{Src: w.from.Src, Dst: w.from.Dst, Payload: w.query}, w.q, None, by, by == "site")
 		case w.resp != nil:
 			if d.RouteInbound(w.resp) { // sorted now: this reads it and lets it go
-				_ = d.opt().ToApp(w.resp)
+				d.toApp(w.resp)
 			}
 		}
 		// A foreign name whose answer has not come yet: it passes when it does.
@@ -979,11 +1013,20 @@ func (d *Desk) settledLocked(key holdKey, name string) {
 // ofTheNetwork is why a name goes direct that Near has somebody for.
 const ofTheNetwork = "a name of this network's own"
 
-func (d *Desk) near(name string) Resolver {
+func (d *Desk) near(name string, absent bool) Resolver {
 	if near := d.opt().Near; near != nil {
-		return near(name)
+		return near(name, absent)
 	}
 	return nil
+}
+
+// emptied has a DNS message that there is no such name say that there is nothing of the kind, if it is one.
+func emptied(msg []byte) bool {
+	if is := len(msg) >= dnsHeader && msg[3]&0x0F == rcodeNXDomain; !is {
+		return false
+	}
+	msg[3] &^= 0x0F
+	return true
 }
 
 // resolve gets a question answered by from, the domestic resolvers or a network's own (Near), and gives the
@@ -1071,8 +1114,11 @@ func (d *Desk) resolve(from Resolver, u datagram, q question, verdict Verdict, b
 // answer sends a DNS message to the application that asked u, as from the
 // resolver it asked.
 func (d *Desk) answer(u datagram, msg []byte) {
+	if d.opt().NoneIsEmpty {
+		emptied(msg)
+	}
 	if pkt, ok := buildUDP(u.Dst, u.Src, msg); ok {
-		_ = d.opt().ToApp(pkt)
+		d.toApp(pkt)
 	}
 }
 
@@ -1100,7 +1146,7 @@ func typeName(t uint16) string {
 		return "TXT"
 	case 33:
 		return "SRV"
-	case 65:
+	case typeHTTPS:
 		return "HTTPS"
 	}
 	return strconv.Itoa(int(t))
@@ -1322,7 +1368,7 @@ func (d *Desk) Try(name string) (verdict, by string) {
 	if v, rule := d.rules.Load().Match(name); v != None {
 		return v.String(), rule.Text
 	}
-	if d.near(name) != nil {
+	if d.near(name, false) != nil {
 		return Direct.String(), ofTheNetwork
 	}
 	return d.Found(name)

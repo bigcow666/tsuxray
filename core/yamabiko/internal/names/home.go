@@ -67,7 +67,11 @@ func (d *Desk) askHome(opt *Options, name string, h *home) {
 	for _, a := range addrs {
 		if opt.home().Contains(a.Addr) {
 			h.addrs = append(h.addrs, a.Addr)
-			h.until = opt.Now().Add(min(max(time.Duration(a.TTL)*time.Second, homeAtMin), homeAtMax))
+			h.until = opt.Now().Add(keepsFor(a))
 		}
 	}
+}
+
+func keepsFor(a addrTTL) time.Duration {
+	return min(max(time.Duration(a.TTL)*time.Second, homeAtMin), homeAtMax)
 }

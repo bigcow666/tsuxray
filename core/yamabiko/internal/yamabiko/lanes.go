@@ -22,6 +22,9 @@ import (
 //	[lanes]
 //	work = "backup"
 //	video = ["here", "there"]   # the nearest of them (among.go)
+//	tv = "country:jp"           # of those that come out in Japan
+//	files = ["by:connection", "here", "there"]   # not as one: each connection by one of them
+//	backup = ["goes:last", "here"]               # after all else that goes there
 //
 //	[route]
 //	rules = ["suffix,example.org,work", "app,game.exe,work", "cidr,203.0.113.0/24,work"]
@@ -52,10 +55,20 @@ func lanesFromDoc(d *conf.Doc) (map[string]laneExits, error) {
 			if exit = strings.TrimSpace(exit); slices.Contains(exits, exit) {
 				return nil, fmt.Errorf("[lanes]: lane %q has %q twice", name, exit)
 			}
+			if err := checkCountry(d, exit); err != nil {
+				return nil, fmt.Errorf("[lanes]: lane %q: %v", name, err)
+			}
 			exits = append(exits, exit)
 		}
-		if len(exits) == 0 || slices.Contains(exits, "") {
+		switch on, by, _ := exits.words(); {
+		case len(on) == 0 || slices.Contains(on, ""):
 			return nil, fmt.Errorf("[lanes]: lane %q is set to no node", name)
+		case slices.ContainsFunc(on, func(w string) bool { return strings.HasPrefix(w, "by:") || strings.HasPrefix(w, "goes:") }):
+			return nil, fmt.Errorf("[lanes]: lane %q: the words are %q, %q and %q", name, bySite, byConnection, goesLast)
+		case by != "" && len(on) == 1 && inCountry(on[0]) == "":
+			return nil, fmt.Errorf("[lanes]: lane %q is to be dealt out %s, and has one exit", name, by)
+		case slices.Contains(exits, bySite) && slices.Contains(exits, byConnection):
+			return nil, fmt.Errorf("[lanes]: lane %q is dealt out %s or %s", name, bySite, byConnection)
 		}
 		if _, dup := out[name]; dup {
 			return nil, fmt.Errorf("[lanes]: lane %q is there twice", name)
@@ -63,6 +76,12 @@ func lanesFromDoc(d *conf.Doc) (map[string]laneExits, error) {
 		out[name] = exits
 	}
 	return out, nil
+}
+
+// noServer says whether what stands where a server's name may is a lane's, or a country.
+func noServer(d *conf.Doc, name string, lanes map[string]laneExits) bool {
+	_, lane := lanes[strings.ToLower(name)]
+	return (lane || inCountry(name) != "") && !slices.Contains(exitsNamed(d), name)
 }
 
 // laneNames lists the lanes, in order.
@@ -93,7 +112,10 @@ func setLaneInConfig(cfgPath, lane, node string) error {
 		if _, ok := f.Lanes[lane]; !ok {
 			return fmt.Errorf("the config has no lane %q", lane)
 		}
-		f.Lanes[lane] = laneExits{node}
+		_, _, last := f.Lanes[lane].words()
+		if f.Lanes[lane] = (laneExits{node}); last {
+			f.Lanes[lane] = laneExits{goesLast, node}
+		}
 		return nil
 	})
 }
@@ -110,8 +132,17 @@ type laneRouting struct {
 	desk  *names.Desk     // nil: names are not read (names.enabled = false)
 	alone *names.Rules    // and the rules are these
 	own   map[string]bool // the lanes that are an exit's, which a rule names itself
+	rest  string          // the lane of what no rule sends by one; "": the default's
 	// weighs is whether a line of Lua goes by how far the exits are, which apps is told then.
 	weighs bool
+}
+
+// rests is w, by the lane that has what no rule sends by one.
+func (r *laneRouting) rests(w approute.Way) approute.Way {
+	if r != nil && r.rest != "" && (w.To == "" || w.To == approute.Proxy) {
+		w.To = r.rest
+	}
+	return w
 }
 
 func (r *laneRouting) ofPacket(pkt []byte) string {

@@ -10,6 +10,7 @@ import (
 	"hash"
 	"io/fs"
 	"iter"
+	"maps"
 	"math"
 	"net/netip"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
@@ -68,8 +70,10 @@ type Rule struct {
 	// Lane is the lane a name ruled into the tunnel goes by, when the rule
 	// names one ("suffix,example.com,work"): the exit that lane is set to
 	// carries it. Empty, the name goes by the exit in use.
-	Lane string
-	at   int // which of the lines it is
+	Lane   string
+	at     int    // which of the lines it is
+	Ad     string // what a list of adverts has that the name is under, where it is for that
+	AdList string // and which list
 }
 
 // Rules are the lines of route.rules that say where a connection goes by where it is to: by its
@@ -105,6 +109,10 @@ type Rules struct {
 	nets6     []netRule // those of IPv6, the narrowest first
 	countries []countryRule
 	home      *Rule // that of the home country, if a line has it
+	// Ads are the names of adverts and trackers, and Allow those that are open all the same, each with all under it. They are
+	// asked before any line: whether something is an advert is another question than which way it goes.
+	Ads   []*Ads
+	Allow map[string]bool
 }
 
 type netRule struct {
@@ -281,7 +289,7 @@ func (r *Rules) add(line, dir string, read bool) error {
 	text := kind + "," + value + "," + cmp.Or(lane, verdict.String())
 	fmt.Fprintf(r.sum, "%s\n", text)
 	r.line++
-	rule := &Rule{verdict, text, lane, r.line}
+	rule := &Rule{Verdict: verdict, Text: text, Lane: lane, at: r.line}
 	switch kind {
 	case "domain", "full":
 		name := cleanName(value)
@@ -397,7 +405,7 @@ func (r *Rules) add(line, dir string, read bool) error {
 
 // of is a list's rule for one entry of it.
 func (r *Rule) of(entry string) *Rule {
-	return &Rule{r.Verdict, r.Text + " (" + entry + ")", r.Lane, r.at}
+	return &Rule{Verdict: r.Verdict, Text: r.Text + " (" + entry + ")", Lane: r.Lane, at: r.at}
 }
 
 func (r *Rules) netRule(rule *Rule) (of uint16) {
@@ -459,6 +467,14 @@ func (r *Rules) ofNet(addr netip.Addr) iter.Seq[*Rule] {
 func (r *Rules) About(name string, addr netip.Addr) (is, known bool) {
 	rule, _ := r.Closest(name, addr, false)
 	return rule != nil, rule != nil || addr.IsValid() || !r.HasNets()
+}
+
+// Names says whether one of them is about addr, and no other.
+func (r *Rules) Names(addr netip.Addr) (is bool) {
+	if r != nil && addr.Is4() {
+		_, is = r.nets[32][netKey(addr)]
+	}
+	return is
 }
 
 // HasNets says whether one is about a network.
@@ -605,6 +621,10 @@ func (r *Rules) ListsIn(lines []string, dir string) (out []ListUse, err error) {
 // Same reports whether r and o are the same rules, read the same way: the
 // same lines in the same order, and lists of the same names.
 func (r *Rules) Same(o *Rules) bool {
+	if r != nil && o != nil && (!maps.Equal(r.Allow, o.Allow) ||
+		!slices.EqualFunc(r.Ads, o.Ads, func(a, b *Ads) bool { return a.List == b.List && a.Path == b.Path })) {
+		return false
+	}
 	if r == nil || o == nil {
 		return r == o
 	}
@@ -631,13 +651,44 @@ func (r *Rules) Match(name string) (Verdict, *Rule) {
 	return None, nil
 }
 
+// advert is the rule of an advert's name, unless it is allowed or a line that is written out is about it and no other: a list
+// has no say in that.
+func (r *Rules) advert(name string) *Rule {
+	if len(r.Ads) == 0 || AdsPaused().After(time.Now()) {
+		return nil
+	}
+	var entry, list string
+	for _, a := range r.Ads {
+		e, open := a.Hit(name)
+		if open {
+			return nil
+		}
+		if len(e) > len(entry) {
+			entry, list = e, a.List
+		}
+	}
+	if entry == "" || r.exact[name] != nil {
+		return nil
+	}
+	for rest := name; rest != ""; {
+		if r.Allow[rest] || len(rest) >= len(entry) && r.suffix[rest] != nil {
+			return nil
+		}
+		_, rest, _ = strings.Cut(rest, ".")
+	}
+	return &Rule{Verdict: Block, Text: "ads," + list + " (" + entry + ")", Ad: entry, AdList: list}
+}
+
 // ofName are the rules that have name, the closest first.
 func (r *Rules) ofName(name string) iter.Seq[*Rule] {
 	return func(yield func(*Rule) bool) {
-		if r == nil || r.count == 0 || name == "" {
+		if r == nil || r.count == 0 && len(r.Ads) == 0 || name == "" {
 			return
 		}
 		name = strings.Trim(strings.ToLower(name), ".")
+		if ad := r.advert(name); ad != nil && !yield(ad) {
+			return
+		}
 		if rule := r.exact[name]; rule != nil && !yield(rule) {
 			return
 		}

@@ -5,6 +5,7 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import 'choosing.dart';
 import 'editing.dart';
 import 'joining.dart';
 import 'l10n.dart';
@@ -178,14 +179,11 @@ class _ShareDialogState extends State<ShareDialog> {
         label(tr('Shared with')),
         SizedBox(
           width: 280,
-          child: DropdownButtonFormField<String>(
+          child: MenuField({
+            '': tr('Someone new'),
+            for (final g in widget.net.guests) g.id: g.name,
+          }, _to?.id ?? '',
               key: const ValueKey('share-to'),
-              initialValue: '',
-              items: [
-                DropdownMenuItem(value: '', child: Text(tr('Someone new'))),
-                for (final g in widget.net.guests)
-                  DropdownMenuItem(value: g.id, child: Text(g.name)),
-              ],
               onChanged: (id) => setState(() => _to =
                   widget.net.guests.where((g) => g.id == id).firstOrNull)),
         ),

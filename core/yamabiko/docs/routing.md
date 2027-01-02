@@ -1,24 +1,24 @@
-# Routing: what goes through the tunnel and what does not
+# Routing
 
-How yamabiko decides where each connection goes, and how to write the rules
-that tell it. Run with its adapter (`tun-addr`), yamabiko does the whole of
-this by itself, for every program on the machine: no other client is needed in
-front of it. (As a proxy, `socks-listen`, it does none of it.)
+yamabiko decides for each connection whether it goes through the tunnel, by which server, straight out, or
+nowhere. Rules tell it what you want. In the panel they are a table under *Settings*, *Routing*; in the file
+they are `rules` under `[route]`.
 
 - [An example](#an-example)
-- [Which rule has a connection](#which-rule-has-a-connection)
 - [Writing a rule](#writing-a-rule)
-- [Asking first](#asking-first)
+- [Which rule wins](#which-rule-wins)
+- [Your country](#your-country)
+- [Everything through the server](#everything-through-the-server)
+- [Several servers at once](#several-servers-at-once)
+- [Be asked first](#be-asked-first)
 - [Rules in Lua](#rules-in-lua)
 - [Lists](#lists)
 - [Categories](#categories)
-- [The home country](#the-home-country)
-- [Names no rule covers](#names-no-rule-covers)
-- [Another server for some of it: lanes](#another-server-for-some-of-it-lanes)
-- [When it is decided, and what that costs](#when-it-is-decided-and-what-that-costs)
-- [Finding out why something went where it did](#finding-out-why-something-went-where-it-did)
+- [Sites that no rule names](#sites-that-no-rule-names)
+- [Why did it go there?](#why-did-it-go-there)
 - [Rules you already have](#rules-you-already-have)
-- [What it does not do](#what-it-does-not-do)
+- [How it is done, and what it costs](#how-it-is-done-and-what-it-costs)
+- [Limits](#limits)
 
 ## An example
 
@@ -28,177 +28,226 @@ active = "Tokyo"                 # where everything goes that no rule is about
 
 [lanes]
 video = ["Tokyo", "Osaka"]       # of several servers, the nearest that answers
+tv    = "country:jp"             # or of all that come out in Japan
 
 [route]
-domestic = "cn"                  # this country's networks stay on your ordinary connection
+domestic = "none"                # or your country, whose addresses then stay outside the tunnel
 rules = [                        # from the top: the first that fits
   "app,mail.exe,Home",           # a program, always by the same server
   "suffix,example.com,direct",   # a site
-  "geosite,netflix,video",       # a whole kind of site
+  "geosite,netflix,video",       # a whole service
   "list,https://lists.example.org/ads.txt,block",
   "port,22,Osaka",               # a port
-  "device,192.168.1.50,video",   # a TV, where this machine is its gateway
+  "device,192.168.1.50,video",   # a TV that uses this machine as its gateway
   "lua,app == 'chrome.exe' and udp and port == 443,block",   # several things at once
   "lua,site == 'example.net' and hour < 7,Osaka",            # the time of day
 ]
 ```
 
-Releases up to 301.01 want the whole of `rules` on one line, and otherwise
-refuse the configuration with `array missing closing ]`.
-
-## Which rule has a connection
-
-**From the top, the first rule that fits.** Put what is to win higher up. In the panel
-the rules are a table (*Settings*, *Routing*), in which a line is dragged to its place by its
-number:
-
 ![The rules in the panel, with a connection tried by them](../gui/docs/rules.png)
-
-**Rules about names and networks count as one.** Where the first that fits is
-one of those, the one that says it most closely has the connection, wherever it
-is written, so that a rule for one site need not be put above that for a whole
-list:
-
-1. a `domain` rule for the name itself;
-2. the longest `suffix` that covers it, from a rule, a list or a category;
-3. the first keyword it contains, or pattern it fits, in the order written;
-4. the narrowest network that its address is in;
-5. a `country`.
-
-For one and the same name or network a rule written out wins over a list, and of
-two lists the later one.
-
-**The home country comes before all of them.** What is in its networks, or is
-sorted as a site of it, goes direct and never enters yamabiko, and no rule about
-a program, a port or a device is asked. A rule about the name of such a site is.
-To have it otherwise, write the country's rule in the place that it is to have (in the
-panel drag its line, the one with a house, below another):
-
-```toml
-rules = ["app,mail.exe,Home", "country,cn,direct"]
-```
-
-Now the mail goes by `Home` whatever country it connects to, and what else is of
-`cn` goes direct. All of that country's traffic comes into yamabiko then, which
-has to look at who sends it. The same is needed for a rule that is to stop a program,
-or have it asked about, there too.
-
-A device behind this machine that a rule names to `block` or to `ask` is the exception:
-all that it sends comes in, of the home country too, and the rule holds wherever it
-connects to. What others send goes as before.
 
 ## Writing a rule
 
-A rule is three fields with commas between them, `kind,what,way`. (One in Lua may
-be without the last.)
+A rule has three parts with commas between them: what kind it is, what it is about, and where that goes.
 
-| kind | also written | what it covers |
-|---|---|---|
-| `suffix,example.com,…` | `domain-suffix` | the name and every name under it |
-| `domain,www.example.com,…` | `full` | that name alone |
-| `keyword,tracker,…` | `domain-keyword` | every name with the word in it |
-| `list,FILE,…` or `list,https://…,…` | | every name and network in the [list](#lists) |
-| `geosite,netflix,…` | | the names of a [category](#categories) |
-| `cidr,203.0.113.0/24,…` | `ip-cidr`, `ip` | an address range |
-| `country,jp,…` | | the networks registered in a country |
-| `app,chrome.exe,…` | `process-name` | a program, by its file name (Windows, Linux). A script is known by its own, too: `app,fetch.py,…` |
-| `tree,claude.exe,…` | | a program and whatever it has started |
-| `port,22,…` | | a port that is connected to; `6881-6999` is several, `*` any |
-| `tcp,…,…` and `udp,…,…` | | the same, of TCP or of UDP alone |
-| `device,192.168.1.50,…` | | a device, or a network of them, that has this machine for its gateway (Linux) |
-| `lua,CONDITION,…` | | whatever a condition [in Lua](#rules-in-lua) is true of |
-| `lua,FILE.lua` or `lua,TEXT` | | what it says itself [where to](#rules-in-lua) |
-
-| way | |
+| kind | about |
 |---|---|
-| `direct` | outside the tunnel; a name is asked of the domestic resolvers |
+| `suffix,example.com,…` | the site and every name under it |
+| `domain,www.example.com,…` | that name alone |
+| `keyword,tracker,…` | every name with the word in it |
+| `list,FILE,…`, `list,https://…,…` | every name and network in a [list](#lists) |
+| `geosite,netflix,…` | the names of a [category](#categories) |
+| `cidr,203.0.113.0/24,…` | an address range |
+| `country,jp,…` | the networks of a country |
+| `app,chrome.exe,…` | a program, by its file name. A script counts by its own name: `app,fetch.py,…` |
+| `tree,claude.exe,…` | a program and everything that it starts |
+| `port,22,…` | a port. `6881-6999` is several, `*` is any. `tcp,…` and `udp,…` for one of the two alone |
+| `device,192.168.1.50,…` | a device that uses this machine as its [gateway](home.md#as-the-gateway) |
+| `lua,CONDITION,…` | whatever a [condition](#rules-in-lua) is true of |
+
+| where | |
+|---|---|
+| `direct` | outside the tunnel |
 | `proxy` | through the tunnel, by the server in use |
-| `block` (or `reject`) | nowhere: there is no such name, or the connection is refused |
-| the name of a server | by that server, whichever is in use |
-| the name of a [lane](#another-server-for-some-of-it-lanes) | by the lane's |
-| `ask` | it waits until you have said whether it [may be](#asking-first) |
+| `block` | nowhere |
+| a server's name | by that server, whichever is in use |
+| a [lane's](#several-servers-at-once) name | by the lane's server |
+| `ask` | it waits until you have [said yes](#be-asked-first) |
 
-Capitals do not matter. `*.example.com`, `+.example.com` and `.example.com`
-all mean `example.com` and what is under it. A server that does not answer has
-its connections fail, and they do not leave by another.
+Capitals do not matter. If a server does not answer, its connections fail; they do not go by another one.
 
-On a Mac and on FreeBSD what goes `direct` has to be ruled by its name or its
-network, above any rule about who connects: there yamabiko cannot send a single
-connection out beside the tunnel. A phone does not say which program a connection
-is of, and has no `app` and no `tree`.
+`app` and `tree` work on Windows and Linux, `device` on Linux. On macOS, FreeBSD and phones, what goes
+`direct` has to be named by site, list, network or country.
 
-## Asking first
+## Which rule wins
 
-A rule about who connects (`app`, `tree`, `device`, `port`, `tcp`, `udp`, `lua`) may
-end in `ask`. What it is about waits then until you have said whether it may be:
+**The first that fits, from the top.** In the panel you drag a rule by its number.
+
+**Rules about sites and networks count as one**, though. Among them the one that says it most closely wins,
+wherever it stands, so a rule for one site need not stand above the list that contains it. The order is: the
+name itself, the longest suffix, a keyword, the smallest network, a country. A rule that you wrote wins over a
+list, and a later list over an earlier one.
+
+**Your country comes before all of them.** What is in its networks goes straight out and never reaches
+yamabiko, so rules about programs, ports and devices do not see it. Nor does a rule about a site, where a
+program has found the address by itself, without asking yamabiko. To have all of them see it, write the
+country's rule below one about who connects:
+
+```toml
+rules = ["app,mail.exe,Home", "country,jp,direct"]
+```
+
+Now the mail goes by `Home` wherever it connects to, and the rest of the country goes direct. That passes
+through yamabiko on its way, which costs some processor time and no speed. You need this too for a rule that
+is to `block` a program there, or to `ask` about it. The one exception is a `device` rule with `block` or
+`ask`, which always sees everything.
+
+## Your country
+
+`domestic = "jp"` under `[route]` keeps the addresses of that country outside the tunnel. **Left out, it is
+`"cn"`**; `"none"` is no country.
+
+The table of countries is built in. It says who holds a network, not where its machines stand, so a foreign
+company's servers in the country go through the tunnel until a rule says otherwise. It has IPv4 networks only.
+
+## Everything through the server
+
+```toml
+[route]
+mode = "global"
+```
+
+Everything goes by the server in use then, whatever your rules say and whichever country it is in. Only the
+networks you are in and those of `route.direct` stay outside. It is a key on the panel's front page, and takes
+effect at once. Your rules are kept, and hold again when you go back to them.
+
+## Several servers at once
+
+A lane is a name for a choice of server. Rules send things to the lane, and you change the server behind it
+without touching the rules.
+
+```toml
+nodes  = ["tsubasa://…#home", "tsubasa://…#far"]
+active = "home"
+
+[lanes]
+video = "far"
+
+[route]
+rules = ["suffix,example.org,video", "list,https://lists.example.org/video.txt,video"]
+```
+
+A server's own name does as well, where one rule wants one server.
+
+- **Of several servers the nearest is used**: `video = ["far", "farther"]`. yamabiko keeps a session with each
+  and goes by the one through which a new connection has its first answer soonest. That is not always the one
+  with the shortest round trip: a server at the near end of a private line comes out at the far end, and all
+  of the line lies between it and the sites. What lies behind a server is found out by
+  [one page asked for through it](settings.md#servers). It moves only when another is nearer by more than 10
+  ms, so that sites do not see your address change for nothing, and within seconds when the one in use stops
+  answering. Open connections stay where they began.
+- **Or all that come out in one country**: `video = "country:jp"` is the nearest of those that sites see in
+  Japan, whatever you call them. A rule can say so itself, as in `"geosite,netflix,country:jp"`. Where a
+  server comes out is known once yamabiko has gone by it, and is kept. Until one is known to come out there,
+  such a lane is closed.
+- **Or all of them at once**, each connection going out by one of them:
+
+  ```toml
+  [lanes]
+  daily = ["by:site", "line", "far", "farther"]
+  files = ["by:connection", "far", "farther"]
+  ```
+
+  Whatever begins goes by the server through which it is done first. A site of which little comes goes by the
+  nearest. One of which much comes goes where the line has the most to spare, so two downloads do not share
+  one line while another is idle, and a private line is left to what is small. How much comes of a site,
+  yamabiko sees as you use it.
+  - `by:site`: a site stays with its server for as long as you use it, and an hour more. It sees one address,
+    and you stay logged in. It goes to another when its own has got clearly slower. One of which much comes
+    also does when its own server is busy with something else and another is not. That is seen to soon after
+    it began, and later once a minute at most.
+  - `by:connection`: a download in several parts goes by several servers. The site sees several addresses, and
+    some do not like that. It sees one where they are
+    [small machines in front of one server](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/server.md#small-machines-in-front-of-a-server).
+
+  Take servers that come out in one country: a site's address is asked for from there. In the panel: Settings,
+  Routing, under the lane's servers.
+- <a id="what-nobody-waits-for"></a>**What nobody waits for goes last**, as updates, backups and copies to a
+  cloud:
+
+  ```toml
+  [lanes]
+  backup = ["goes:last", "far"]
+  ```
+
+  It has what all else by that server leaves: the whole line while nothing else wants it, and a sixteenth
+  beside a download that would take all. A film beside eight such downloads does not stop. It holds for what
+  you send too, and goes together with several servers: `["goes:last", "by:connection", "far", "farther"]`.
+  Pages need no such lane, they go first anyway. Datagrams (calls, games, HTTP/3) go as they come. In the
+  panel: Settings, Routing, under the lane's servers.
+- **A lane whose servers do not answer is closed.** Its connections fail and go by no other server.
+- **The site's name is asked by the lane's server too**, so you get the addresses that are right for there.
+- **Change it** beside the lane on the panel's front page. New connections go there once the server answers.
+- **What no rule is about can go by a lane too**: `active = "daily"` puts the lane in the place of the server
+  in use, and `active = "country:jp"` the servers of a country. On the front page it is the row "All else".
+- **One of your own machines** can be one: `video = "attic.internal"`.
+
+Lanes need `nodes` and the network adapter.
+
+## Be asked first
+
+A rule about who connects (`app`, `tree`, `device`, `port`, `tcp`, `udp`, `lua`) can end in `ask`. The
+connection then waits until you have said whether it may be made. This shows what a program does, an AI agent
+for example, and stops what you did not mean.
 
 ```toml
 rules = [
-  "suffix,github.com,proxy",   # known, and not asked about
-  "tree,claude.exe,ask",       # an agent, and whatever it starts
-  "geosite,netflix,video",
+  "suffix,github.com,proxy",   # known, not asked about
+  "tree,claude.exe,ask",       # the agent, and everything that it starts
 ]
 ```
 
-It is asked once for a program and a site, and what you say holds from then on,
-after a restart as well. With a yes the rules below say where the connection goes,
-as if this one were not there. With a no it is refused. Change your mind, and what is
-open by the old word ends.
+You are asked once for each program and site, and your answer is kept. After a yes, the rules below decide
+where the connection goes.
 
 ![What is asked, above the panel's page, and what was said before](../gui/docs/asks.png)
 
-- **To answer**, have the panel run; in the tray is enough. A question is above every page
-  until it is answered, and while the window is not in front Windows shows a notification
-  with both answers on it. (A Mac's Dock has the icon jump, and on a phone it is seen in
-  the application alone.) What you have said is on the *Connections* page, under *Asked*,
-  where each can be changed, or taken back to be asked again.
-- **Without the panel** `yamabiko -ask` in a terminal has the questions as they arise, and
-  `/asks` at the control address has them for other programs.
-- **The program sees a slow connection.** It has begun, and what the program has
-  sent is kept. One that gives up after ten seconds, say, finds the way open when it tries
-  again.
-- **Nothing else waits.** Other programs have what any rule about a program costs
-  ([below](#when-it-is-decided-and-what-that-costs)), and what is under way nothing.
-- **Which site it is** the program says itself, in the first words of TLS or HTTP:
-  one address may be that of many. Where it says nothing, it is the name last asked for with that
-  address.
-- **It is no wall.** It shows what a program does, and stops what you did not mean.
-  One that means harm can go by another program, or answer in your place: it is you to the system.
-- What the system itself sends outside, as the home country's networks, does not come
-  by here and is not asked about ([above](#which-rule-has-a-connection)).
-- A script is asked about by its own name, `fetch.py`, whatever runs it: a yes to one is none to another.
+- **Answer in the panel**, which may be in the tray: Windows and Linux show a notification with both answers.
+  Without the panel, `yamabiko -ask` in a terminal. What you have said is on the *Connections* page under
+  *Asked*, where you can change it.
+- **The program sees a slow connection.** If it gives up, it finds the way open when it tries again.
+- **It is for what you did not mean, and no wall against malware**, which can use another program, or answer
+  in your place.
+- What goes to [your country](#your-country) is not asked about, unless its rule stands below.
 
 ## Rules in Lua
 
-What the other kinds cannot say, a line of Lua can. With a way behind it, it is a
-condition, and what it is true of goes there:
+A line of Lua can say what the other kinds cannot. With a place to go behind it, it is a condition:
 
 ```toml
 rules = [
   "lua,app == 'chrome.exe' and udp and port == 443,block",
   "lua,path:find('/steamapps/'),direct",
-  "lua,host:match('^ads%d+%.'),block",
   "lua,(hour >= 23 or hour < 7) and weekday < 6,Osaka",
 ]
 ```
 
-With none it says itself where to, in the line or in a file beside the
-configuration:
+Without one, it says itself where to go. That can be a line, or a file beside the configuration:
 
 ```toml
 rules = [
-  "lua,route.lua",
   "lua,country == 'jp' and (hour >= 19 and 'Osaka' or 'Tokyo')",
+  "lua,route.lua",
 ]
 ```
 
 ```lua
 -- route.lua
 
--- never by this machine's own line
+-- by Home, and if that does not answer, not at all
 if app == 'qbittorrent.exe' then return { 'Home', 'block' } end
 
--- an agent, and whatever it starts; at night there is nobody to answer
+-- an agent and everything that it starts; at night there is nobody to answer
 if tree('claude.exe') and not suffix('github.com') then
   if time >= '23:30' or time < '08:00' then return 'block' end
   return 'ask'
@@ -208,66 +257,44 @@ end
 -- device=192.168.1.50 host=www.example.com time=22:00 -> block
 if device == '192.168.1.50' and (time >= '21:30' or time < '07:00') then return 'block' end
 
--- films by whichever is nearer
+-- films by whichever server is nearer
 if geosite('netflix') then return rtt('Osaka') < rtt('Tokyo') and 'Osaka' or 'Tokyo' end
 ```
 
-- It says a way as the last field of a rule has it: `'direct'`, `'proxy'`, `'block'`,
-  `'ask'`, a server's name or a lane's.
-- Of several, `{ 'Home', 'Tokyo', 'direct' }`, the first counts whose server answers.
-- Where it says nothing (`nil`, `false`, or to the end without a `return`) the next
-  rule is looked at.
-
-These words are there:
+It returns what the last part of a rule can be. Of several, `{ 'Home', 'Tokyo' }`, the first counts whose
+server answers. If it returns nothing, the next rule is looked at.
 
 | word | |
 |---|---|
-| `host`, `site` | the name asked for, and its registered part: `www.example.com`, `example.com`. Empty where none is known |
+| `host`, `site` | the name, `'www.example.com'`, and its site, `'example.com'`. Empty where no name is known |
 | `addr`, `country` | where it goes: `'203.0.113.9'`, `'jp'` |
-| `port`, `tcp`, `udp` | a number, and true or false |
-| `app`, `path` | the program: its file name, `'chrome.exe'`, and where that is, `'c:/program files/google/chrome/application/chrome.exe'`. With `/` on Windows too |
-| `script` | what an interpreter runs: with `app == 'python3.13'` say `'/home/me/fetch.py'`, as it was started. Empty for any other program |
-| `device` | the address of the device behind this one; empty for this machine itself |
-| `time` | the time here, `'07:30'`: always two digits and two, so that `time >= '21:30'` is what it looks like |
-| `hour`, `minute`, `weekday` | the same as numbers; Monday is 1 |
-
-What is text is in small letters, all of it. And these questions, each with what it is about
-written out in quotes:
+| `port`, `tcp`, `udp` | a number; true or false |
+| `app`, `path` | the program, `'chrome.exe'`, and its whole path, with `/` on Windows too |
+| `script` | the script that an interpreter runs |
+| `device` | the device behind this machine; empty for this machine itself |
+| `time` | `'07:30'`, always with two digits, so it can be compared |
+| `hour`, `minute`, `weekday` | numbers; Monday is 1 |
 
 | question | |
 |---|---|
-| `suffix('example.com')`, `list('work.txt')`, `geosite('netflix')`, `cidr('203.0.113.0/24')`, `tree('claude.exe')` | whether a rule of that kind would be about the connection |
-| `up('Tokyo')` | whether a server, or a lane's, answers |
-| `rtt('Tokyo')` | how far it is, in milliseconds as its session measures it by now; more than any number while it does not answer |
+| `suffix('example.com')`, `list('work.txt')`, `geosite('netflix')`, `cidr('203.0.113.0/24')`, `tree('claude.exe')` | would a rule of that kind be about this connection? |
+| `up('Tokyo')` | does that server, or lane, answer? |
+| `rtt('Tokyo')` | how far is it, in milliseconds, with what lies behind it? Very large while it does not answer |
 
-- To compare is `==`, and unlike is `~=`; `and`, `or` and `not` join them.
-- Text stands in single quotes, for the rule itself has double ones; or the other way round.
-- **A line of the script can say what must hold**, as the one about the tablet does:
-  `-- device=192.168.1.50 host=www.example.com time=22:00 -> block`. Such lines are tried by all
-  the rules each time those are saved or the script is edited, and what breaks one is not gone by. Before the
-  arrow there may be `host`, `addr`, `port`, `udp=1`, `app`, `path`, `script`, `device`, `time` and `weekday`.
-- **What is wrong is said as you save**: a word that there is not, a comparison that never holds
-  (`app == 'Steam.exe'`, `port == '443'`), a server's name with a letter off, and a script that
-  fails for connections of some sort, which are all tried before.
-- **A file that you edit is gone by at once**, from a connection or two later, with nothing to save. If
-  there is a mistake in it, what was before holds, and the log and `/status` say what is wrong.
-- **To see what it does**, try a connection ([below](#finding-out-why-something-went-where-it-did)):
-  the answer has the line of the script. `print(app, host)` writes a line in the log, or in that answer.
-- It is asked once for a connection, and what it says holds as long as that lasts. But a script
-  that says `'block'` from some time on ends what is open as that comes. The time is that of the machine's
-  own clock, also after its zone has changed, and on a router that has it in `/etc/TZ`.
-- A server that has not answered yet, as yamabiko starts, is waited for, for five seconds at most: nothing goes
-  by the second of several, or straight, only because it was early.
-- yamabiko keeps a session with each server that a script names.
-- It keeps nothing from one connection to the next, opens no file and runs no program. A long list of names
-  belongs in a file for `list('…')`, for what is written out in a script is made anew each time.
-- `find`, `match`, `gmatch` and `gsub` take time only as the text is long, whatever name a page asks for. For that
-  `%b`, `%f` and `%1` within a pattern are not there.
+- Equal is `==`, unequal is `~=`. Join them with `and`, `or` and `not`.
+- All text is in small letters: `'chrome.exe'`, not `'Chrome.exe'`. Mistakes of this kind, unknown words and
+  misspelt servers are reported when you save.
+- **A line in the script can say what must hold**, like the one about the tablet above. These lines are tried
+  whenever the rules or the script change, and a script that breaks one is not used.
+- **A script that you edit counts at once.** If it has a mistake, the one before stays in use and the log says
+  why.
+- `print(app, host)` writes to the log, or into the answer when you [try a connection](#why-did-it-go-there).
+- A script keeps nothing between connections, opens no files and runs no programs. Put long lists of names
+  into a file for `list('…')`. `%b`, `%f` and `%1` are not available in patterns.
 
 ## Lists
 
-A list is a text file with one entry to a line. These forms are read, and may
-be mixed:
+A list is a text file with one entry on each line. These forms can be mixed:
 
 ```text
 example.com
@@ -282,208 +309,130 @@ IP-CIDR,203.0.113.0/24
 server=/example.com/192.0.2.53
 ```
 
-That covers plain lists of names, the rule sets published as text or YAML
-for rule-based clients, and dnsmasq configurations. Blank lines, comments (`#`, `//`, `;`) and
-the line `payload:` are skipped.
+That covers plain lists, rule sets in text or YAML for other clients, and dnsmasq files. A name always covers
+what is under it. Entries of other kinds (`IP-CIDR6`, `PROCESS-NAME`, `IP-ASN`, `GEOSITE`) are skipped and
+counted in the log. A line that is none of these makes the whole list fail, because half a list would send
+things the wrong way. `.mrs` and `.srs` files are not read.
 
-- **Every name in a list covers what is under it**, `DOMAIN` lines too.
-- **Rules of other kinds are passed over and counted in the log**: `IP-CIDR6`,
-  `PROCESS-NAME`, `IP-ASN`, `GEOSITE`.
-- **A line that is none of these fails the whole list**, and the error gives
-  the line. A list half read would send the names it lost the wrong way.
-- **`.mrs` and `.srs` are binary and are not read.** What they have is in the
-  categories, or published as text or YAML.
+**A file** stands beside the configuration. **An address** has to be `https`. It is fetched through the
+tunnel, kept in `fetched/` beside the configuration, and fetched again after a day; `refresh = "6h"` changes
+that. If a fetch fails, the copy stays in use.
 
-**A file** is looked for beside the configuration, unless its path is
-absolute. It is read at the start and when rules are saved from the panel or
-the control address.
+## Adverts
 
-**An address** has to be `https`. The list is fetched once the tunnel is up.
-A copy is kept in `fetched/` beside the configuration and fetched again when
-it is a day old. `refresh = "6h"` names another age, `"0s"` fetches once and
-never again. A start reads the copy and waits for nothing; before there is
-one, the rule covers no names. A fetch that fails, or gives something that is
-not a list, is said in the log and leaves the copy as it was.
+```toml
+[ads]
+level = "ultra"
+```
+
+Adverts and trackers are then refused by their names, for every program on this device and for the devices that
+have it for their gateway. In the panel it is **Settings**, **Adverts**, where you also see what was blocked today.
+
+| level | |
+|---|---|
+| `off` | nothing, which is how it is until you choose |
+| `standard` | adverts, and the trackers that come with them |
+| `ultra` | also what reports about you: the telemetry of systems, televisions and applications |
+
+203 pages of news, shops and forums asked for 444 things of adverts and trackers each, on average. With
+`standard` it is 19, with `ultra` 11. Of 101 that were timed, half had loaded after 2.0 s, and after 1.3 and 1.1
+with them; nine of ten after 29 s, and after 2.4 and 2.0.
+
+**If something is missing**, let its site through with `allow = ["example.com"]`, which is for all names under it
+too, or with **Allow** in the panel. A few sites ask you to turn the blocking off, and have a button to read on.
+
+The rules have no say in what is an advert: one that sends all of a company somewhere does not open its adverts.
+Only a rule about that very name does.
+
+The lists come from those who keep them: [HaGeZi](https://github.com/hagezi/dns-blocklists),
+[AdGuard](https://github.com/AdguardTeam/AdGuardSDNSFilter),
+[anti-AD](https://github.com/privacy-protection-tools/anti-AD) and [EasyList](https://easylist.to/). They are
+fetched through the tunnel and again after a day, as `refresh` says. `lists = ["https://…", "mine.txt"]` adds
+more: a name on each line, a hosts file, or the forms of AdGuard and dnsmasq.
+
+Adverts that come from the site itself cannot be told by a name: those in videos on YouTube, among search results,
+and between the posts of a social network. In a browser an extension takes care of them, and of the empty places
+that are left on some pages.
 
 ## Categories
 
-`geosite,netflix,video` is about all names of a category, of the
-[community's lists](https://github.com/v2fly/domain-list-community), where
-[each file](https://github.com/v2fly/domain-list-community/tree/master/data) is one:
-`netflix`, `openai`, `category-ads-all`. `google@cn` is those of `google` that are
-marked `cn` there.
+`geosite,netflix,video` covers all names of a service, from the
+[community's lists](https://github.com/v2fly/domain-list-community). Each
+[file there](https://github.com/v2fly/domain-list-community/tree/master/data) is a category: `netflix`,
+`openai`, `category-ads-all`. `google@cn` is the part of `google` that is marked `cn`.
 
-They come in one file, `geosite.dat`, which is fetched and kept as a list is, once a
-rule asks for one. `geosite = "https://…"` or `geosite = "geosite.dat"` under
-`[route]` names another, or one beside the configuration.
+yamabiko fetches them once a rule asks for one. `geosite = "geosite.dat"` under `[route]` names a file of your
+own.
 
-## The home country
+## Sites that no rule names
 
-`route.domestic` takes a country's two-letter code. The networks registered to
-that country get routes outside the tunnel. **Left out, it is `"cn"`**;
-`"none"` keeps no country's networks out.
+If you have named a country, yamabiko finds out for each new site whether it is served there. It asks a
+resolver, through the tunnel, what somebody in that country would be told. If that is an address in the
+country, the site goes direct and its names are asked of your country's resolvers; otherwise it goes through
+the tunnel. The answer holds for the whole site, is kept for the next start, and is looked at again after six
+hours. The first question for a new site waits for this, about one round trip.
 
-The table is built in, from what the five regional registries publish. It says
-who holds a network, not where its machines are: a foreign company's servers
-inside the country go through the tunnel, a domestic company's abroad do not,
-until a rule or a probe says otherwise. It has IPv4 networks only.
+If it gets a site wrong, write a rule for it. `auto = false` under `[names]` turns this off.
 
-## Names no rule covers
+Names that only your own network knows, such as `nas.lan`, are asked there and go direct.
 
-yamabiko asks a resolver, through the tunnel, what a client inside the home
-country would be told. If the answer is an address that goes direct, the name
-is taken for domestic: it is asked of the domestic resolvers and reached
-outside the tunnel. Any other name stays inside. That holds for the other
-names of the same site as well, and across restarts. After six hours another
-probe looks, and nobody waits for it unless the site was not asked for in
-more than a day.
+## Why did it go there?
 
-A name that only your own network can know, `nas.lan` or one under `.home.arpa`, `.local` and
-the like, is asked of that network's resolver and goes direct.
-
-A site it gets wrong needs one rule. `[names]` has `auto = false` to turn the
-probe off, after which only rules decide about names. More on it is in the
-README, under *How names are sorted*.
-
-## Another server for some of it: lanes
-
-```toml
-nodes    = ["tsubasa://PASSWORD@main.example:15300?obfs=tls#main", "tsubasa://PASSWORD@media.example:15300?obfs=tls#far"]
-active   = "main"
-tun-addr = "10.9.0.2/24"
-
-[lanes]
-video = "far"
-
-[route]
-rules = [
-  "list,https://lists.example.org/video.txt,video",
-  "suffix,example.org,video",
-  "cidr,198.51.100.0/24,video",
-]
-```
-
-A lane is a name for a choice of server, here `video` for the node called
-`far`. A rule that ends in the lane's name sends what it covers there; the
-rest goes by `active`. Lanes need `nodes` (not `exits`) and the adapter. A
-lane whose server does not answer is closed: its connections fail, and do not
-leave by another server.
-
-A lane's name is of letters, digits, `-` and `_`. One with letters that are not
-English stands in quotes: `"vidéo" = "far"`.
-
-**Of several servers the nearest is taken**: `video = ["far", "farther"]`. yamabiko
-keeps a session with each and goes by the shortest round trip of those that answer.
-It leaves one for another that is nearer by more than 10 ms and by more than what
-either varies by, so that a site does not see your address change for nothing; and
-within a few seconds where the one in use answers no more. What is under way stays
-where it began. Choosing a server for the lane on the panel sets it to that one alone.
-
-In a network of your own machines a lane may be set to one of those that take the
-others' traffic out: `video = "attic.internal"`, or `"home>attic.internal"`, by way of
-another.
-
-## When it is decided, and what that costs
-
-As early as it can be, for what is decided early costs nothing later:
-
-- **When a name is asked for**, if its rule is about the name and none above it is
-  about who connects. A route is made where one is needed. What goes direct is
-  carried by the system from then on and never enters yamabiko.
-- **By the system's routes** for networks: the home country's, `route.direct`, and
-  those that a rule or a list has go direct.
-- **At a connection's first packet**, once, for all others. What was decided holds
-  as long as the connection lasts.
-
-A rule is looked at only if none above it fits, and what it asks for is found out only
-then. A name, a port or a time takes a few millionths of a second. Whose a connection
-is the system is asked, and a new one waits for the answer: a tenth of a millisecond on
-Linux, a third on Windows with a few hundred connections open. (On a Linux without
-sock_diag or control groups, a small router's say, some milliseconds.)
-
-What goes direct by a rule about who connects, or below one, is sent out by yamabiko
-itself, and not by the system alone.
-
-Such a program had its sites' addresses through the tunnel, for nobody knew yet who asked, and those
-are near the server. So for HTTP and HTTPS yamabiko asks the domestic resolvers too, by the name that the program
-says as it connects. If the site is in the home country as well, both addresses are tried
-at once, and the first that answers is taken: a game is downloaded from next door, and nothing takes longer.
-
-A rule about a program holds for all it opens, except to the home country (see above).
-On the panel's Connections page each program has the choice in its row, and what it has
-under way begins again there. Up to 313.43 the table `[apps]` had this,
-in three lists. `direct` is still read, and written as rules when the panel saves the
-configuration.
-
-## Finding out why something went where it did
-
-- **The panel's Names page** lists the names asked for, which way each went,
-  and the rule or probe that decided. Its Connections page has what each program is
-  connected to, and under a site the rule that it goes by (`/flows` at the control address). A connection
-  that a rule has go nowhere is there for a minute, with the rule and the script's line.
-- **Ask where a connection would go**: in the panel above the table of rules, which answers
-  by the lines as they stand there, saved or not; or, with `control = "127.0.0.1:9301"` in the
-  configuration:
+- **The panel's *Names* page** lists the names asked for, which way each went, and the rule that decided. A
+  site that goes the wrong way is sent another way right there.
+- **The *Connections* page** shows what each program is connected to, by which server and which rule. What a
+  rule blocked stays there for a minute.
+- **Try a connection** above the table of rules, before you save them. The same from a [script](control.md):
 
   ```sh
-  curl "http://127.0.0.1:9301/route/try?name=www.example.com&app=chrome.exe&port=443"
+  curl --unix-socket yamabiko.sock "http://localhost/route/try?name=www.example.com&app=chrome.exe&port=443"
   ```
 
-  answers `{"by":"suffix,example.com,far","exit":"far","problem":"","way":"far", …}`.
-  `udp=1`, `addr=`, `device=`, `script=`, `time=21:30` and `weekday=6` may be said too. `by` is the rule, or `probe` or
-  `site` for what a probe found; empty, no rule is about it. Of a script `line` is where in it that
-  was decided, and `printed` what it has printed; `at` is the time that it was tried for. Sent as a POST with what
-  `/config/fields` takes, it answers by those rules, and nothing is saved.
-- **The log** says at the start how many rules were read, and of each list
-  fetched how many names and networks it held and how many lines were passed
-  over.
+  The answer has `way`, where it would go, and `by`, the rule. `udp=1`, `addr=`, `device=`, `script=`,
+  `time=21:30` and `weekday=6` can be given too.
 
-A name that is not there at all was never seen. The application has encrypted
-DNS of its own, or connects to an address without asking for a name; such a
-connection goes by its address alone.
-
-Rules saved from the panel or the control address take effect at once. After
-editing the file by hand, restart yamabiko.
+A name that is not listed was never asked here: the program has DNS of its own, or connects to an address. For
+HTTPS and HTTP the name is then read from the connection; anything else goes by its address.
 
 ## Rules you already have
 
-Rule-based clients write their rules in much the same way, and most of a set
-carries over. yamabiko then takes that client's place rather than standing
-behind it.
+Most rules of other rule-based clients carry over. yamabiko then takes that client's place; it is not meant to
+run behind one.
 
 | there | here |
 |---|---|
-| `DOMAIN-SUFFIX`, `DOMAIN` and `DOMAIN-KEYWORD` lines with `DIRECT` or `REJECT` | the same lines, as they are |
-| the same with a proxy or a group | the same, ending in `proxy` or a lane's name |
-| `IP-CIDR,192.0.2.0/24,DIRECT,no-resolve` | the same, without `no-resolve` |
-| `GEOIP,CN,DIRECT` | `domestic = "cn"`, or `country,cn,direct` in the place it is to have |
-| `GEOIP,JP,…` | `country,jp,…` |
-| `RULE-SET` with a `rule-providers` entry | `list,https://…,way`, for a set in text or YAML |
-| `GEOSITE,netflix,…` | the same line |
-| `PROCESS-NAME,game.exe,…` | the same line |
-| `DST-PORT,22,…` and `NETWORK,udp,…` | `port,22,…` and `udp,*,…` |
+| `DOMAIN-SUFFIX`, `DOMAIN`, `DOMAIN-KEYWORD`, `GEOSITE`, `PROCESS-NAME` with `DIRECT` or `REJECT` | the same lines |
+| the same with a proxy or a group | the same, ending in `proxy`, a server's name or a lane's |
+| `IP-CIDR,192.0.2.0/24,DIRECT,no-resolve` | the same without `no-resolve` |
+| `GEOIP,JP,…` | `country,jp,…`, or `domestic = "jp"` for what goes direct |
+| `RULE-SET` with a provider | `list,https://…,…`, for a set in text or YAML |
+| `DST-PORT,22,…`, `NETWORK,udp,…` | `port,22,…`, `udp,*,…` |
 | `SRC-IP-CIDR,192.168.1.50/32,…` | `device,192.168.1.50,…` |
-| `AND,((…),(…)),…`, `PROCESS-PATH,…` | a `lua` rule |
+| `AND,((…),(…)),…`, `PROCESS-PATH,…` | a [`lua`](#rules-in-lua) rule |
 | a `select` group | a lane, or the server itself |
 | a `url-test` group | a lane of several servers |
-| a `fallback` group | several ways that a `lua` rule says |
-| `MATCH,…` | nothing to write: the rest goes through the tunnel |
+| a `fallback` group | a `lua` rule that returns several |
+| `MATCH,…` | nothing: the rest goes through the tunnel |
 
-Rules there are read from the top and the first that matches wins. So are they here,
-but that among names and networks the closest does.
+There are no made-up addresses (fake-ip) to live with. Programs are told real ones. Only a new name is
+answered at once, for one second, with an address in 198.19.0.0/16, while the real one is found out.
 
-There are no made-up addresses to live with (fake-ip): an address an application
-is told is one a resolver gave. Only a name that was not asked for in the last
-hour is answered before the resolver has: at once, for one second, with an
-address in 198.19.0.0/16 that stands for it. A connection to that begins by the
-name, and the server asks the same resolver where to; whoever asks next is told
-the real address. `at-once = false` in `[names]` has every name waited for.
+## How it is done, and what it costs
 
-## What it does not do
+Each thing is decided as early as possible:
 
-- **No other protocols.** A rule or a lane sends traffic to a tsubasa server.
-  It cannot hand it to a SOCKS or HTTP proxy, or to a server of another kind.
-- **No choosing a server by how fast a site is from there.** A lane of several
-  goes by how far the servers are from you.
-- **No IPv6 networks in lists or in `route.direct`.** What goes direct goes by
-  IPv4.
+- **A site, when its name is asked for.** What goes direct is then carried by the system and never enters
+  yamabiko.
+- **A network, by the system's routes.**
+- **Everything else, at a connection's first packet**, once. What was decided holds as long as the connection
+  lasts.
+
+A rule about a name, a port or a time takes a few millionths of a second. For a rule about a program the
+system is asked once for each connection: a tenth of a millisecond on Linux, a third on Windows.
+
+## Limits
+
+- Rules send traffic to tsubasa servers. They cannot hand it to a SOCKS proxy or a server of another kind.
+- What goes direct goes by IPv4, and lists have no IPv6 networks. A rule for a server may name one:
+  `cidr,2001:db8::/32,office`.
+- As a [proxy](home.md#as-a-proxy) yamabiko has no rules, and blocks no adverts.

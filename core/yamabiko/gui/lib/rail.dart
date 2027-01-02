@@ -8,10 +8,12 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'choosing.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
 import 'theme.dart';
+import 'whereabouts.dart';
 
 /// How something is running. The marks are the ones a railway's notice board
 /// uses: a ring for normal service, a triangle for delays, a cross for none.
@@ -266,6 +268,9 @@ class StationSign extends StatelessWidget {
 
   /// Asks for another way to it.
   final VoidCallback? onRoute;
+
+  /// How far its machine is, in ms; 0: that is not known.
+  final int rttMs;
   const StationSign(
       {super.key,
       required this.exits,
@@ -275,7 +280,8 @@ class StationSign extends StatelessWidget {
       this.onSwitch,
       this.address,
       this.secured = false,
-      this.finishing = const {}});
+      this.finishing = const {},
+      this.rttMs = 0});
 
   @override
   Widget build(BuildContext context) {
@@ -316,7 +322,7 @@ class StationSign extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
+          padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _Numbering(code: 'YB', number: at < 0 ? 0 : at + 1),
             const SizedBox(width: 8),
@@ -369,7 +375,7 @@ class StationSign extends StatelessWidget {
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                   fontSize: 38,
-                                  height: 1.1,
+                                  height: 1.25, // for what hangs below the line
                                   fontWeight: heavy,
                                   letterSpacing: 1.5,
                                   color: context.ink)),
@@ -418,26 +424,6 @@ class StationSign extends StatelessWidget {
                             )
                           : const SizedBox(width: double.infinity),
                 ),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 300),
-                  curve: Curves.easeOut,
-                  child: finishing.isEmpty
-                      ? const SizedBox(width: double.infinity)
-                      : Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              alignment: WrapAlignment.center,
-                              children: [
-                                for (final f in finishing.entries)
-                                  _FinishingChip(
-                                      key: ValueKey('finishing:${f.key}'),
-                                      exit: exits.words(f.key),
-                                      connections: f.value),
-                              ]),
-                        ),
-                ),
               ]),
             ),
             const SizedBox(width: 8),
@@ -455,6 +441,38 @@ class StationSign extends StatelessWidget {
                           color: line),
                     )
                   : null,
+            ),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
+          child: Column(children: [
+            if (exits.where[one] case final where?
+                when pending == null && rttMs > 0)
+              Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 460),
+                      child: WayThrough(where, rttMs))),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOut,
+              child: finishing.isEmpty
+                  ? const SizedBox(width: double.infinity)
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final f in finishing.entries)
+                              _FinishingChip(
+                                  key: ValueKey('finishing:${f.key}'),
+                                  exit: exits.words(f.key),
+                                  connections: f.value),
+                          ]),
+                    ),
             ),
           ]),
         ),
@@ -1122,7 +1140,8 @@ class Ruled extends StatelessWidget {
   @override
   Widget build(BuildContext context) => DecoratedBox(
         decoration: BoxDecoration(
-            border: lined ? Border(top: BorderSide(color: context.rule)) : null),
+            border:
+                lined ? Border(top: BorderSide(color: context.rule)) : null),
         child: Container(
           // As tall as an empty row, and taller where larger text needs it.
           constraints: BoxConstraints(minHeight: tallest),
@@ -1359,6 +1378,18 @@ class CarriedPainter extends CustomPainter {
       old.rail != rail;
 }
 
+/// The words for how a lane of several is dealt out, as the configuration has
+/// that; '' where it goes as one.
+String dealtBy(String word) => switch (word) {
+      'by:site' => tr('Shared by site'),
+      'by:connection' => tr('Shared by connection'),
+      _ => tr('The nearest')
+    };
+
+/// And for when a lane goes, by the configuration's word for that.
+String goesAs(String word) =>
+    word == 'goes:last' ? tr('Lets the rest go first') : word;
+
 /// A lane, as the core reports it: a name for a choice of exit, which a rule
 /// names to send what it rules by that exit.
 class Lane {
@@ -1370,11 +1401,19 @@ class Lane {
   final int refused; // packets refused while it was closed
   final List<String> among; // the nodes that it goes by the nearest of
   final bool own; // it is a node's own, for the rules that name that
+  final String country; // it is set to the exits that come out there; or ''
+  final String by; // by what it is dealt out among those; or ''
+  final Map<String, int> over; // and how many connections each has then
+  final bool last; // what goes by it goes after all else
   const Lane(
       {required this.name,
       required this.exit,
       this.among = const [],
       this.own = false,
+      this.country = '',
+      this.by = '',
+      this.over = const {},
+      this.last = false,
       this.on = '',
       this.closed = false,
       this.loss = 0,
@@ -1389,19 +1428,41 @@ class Lane {
         refused: (j['refused'] as num?)?.toInt() ?? 0,
         among: [for (final e in (j['among'] as List?) ?? const []) '$e'],
         own: j['own'] == true,
+        country: '${j['in'] ?? ''}',
+        by: '${j['by'] ?? ''}',
+        last: j['last'] == true,
+        over: {
+          for (final MapEntry(:key, :value)
+              in ((j['over'] as Map?) ?? const {}).entries)
+            '$key': (value as num).toInt()
+        },
       );
+
+  /// What it is set to, as the configuration has it.
+  String get set => country.isEmpty ? exit : exitsIn(country);
 
   /// A closed lane carries nothing; one still on another node than the one
   /// it is set to is waiting for that node to answer.
   Service get service => closed
       ? Service.suspended
-      : (on != exit ? Service.delayed : Service.normal);
+      : (on != exit && country.isEmpty ? Service.delayed : Service.normal);
 
-  String get state => closed
-      ? tr('Closed: {exit} has not answered', {'exit': exit})
-      : (on != exit
-          ? tr('At {on} until {exit} answers', {'on': on, 'exit': exit})
-          : tr('In service'));
+  String get state => country.isNotEmpty || by.isNotEmpty && !closed
+      ? (closed
+          ? tr('Closed: no server is known to come out there')
+          : '${tr('In service')}  ·  $_by')
+      : closed
+          ? tr('Closed: {exit} has not answered', {'exit': exit})
+          : (on != exit
+              ? tr('At {on} until {exit} answers', {'on': on, 'exit': exit})
+              : tr('In service'));
+
+  /// The exits that have its new connections: all of them where it is dealt
+  /// out, and how many each has.
+  String get _by => by.isEmpty
+      ? on
+      : [for (final e in among) (over[e] ?? 0) > 0 ? '$e ${over[e]}' : e]
+          .join('  ·  ');
 
   /// What the lane's node loses, or what the lane refused while closed; none
   /// when there is nothing to say.
@@ -1415,6 +1476,9 @@ class Lane {
 /// LaneBoard lists the lanes: where each is set, how it is doing, and the
 /// choice of the node to set it to.
 class LaneBoard extends StatelessWidget {
+  static const _dealt = '\u0000'; // which no exit is called
+  static const _lane =
+      '\u0001'; // before a lane's name, where it is among exits
   final List<Lane> lanes;
 
   /// The nodes a lane can be set to.
@@ -1426,12 +1490,27 @@ class LaneBoard extends StatelessWidget {
 
   /// Asks for a lane's way out, by way of another machine too.
   final void Function(Lane lane)? onRoute;
+
+  /// The lane, or the country, that has all that no rule is about, '' where the
+  /// server in use has that ([active]); null: it is not for this board to say.
+  final String? rest;
+  final String active;
+
+  /// The rules have no say: it has everything.
+  final bool global;
+  final void Function(String rest)? onRest;
+  final void Function(String exit)? onServer;
   const LaneBoard(this.lanes,
       {super.key,
       this.exits = const Exits(),
       this.busy,
       this.onSet,
-      this.onRoute});
+      this.onRoute,
+      this.rest,
+      this.active = '',
+      this.global = false,
+      this.onRest,
+      this.onServer});
 
   @override
   Widget build(BuildContext context) {
@@ -1445,9 +1524,11 @@ class LaneBoard extends StatelessWidget {
     Widget state(Lane l, double size) => Text.rich(
         TextSpan(children: [
           TextSpan(text: l.state),
-          if (l.among.length > 1)
+          if (l.among.length > 1 && l.country.isEmpty && l.by.isEmpty)
             TextSpan(
                 text: '  ·  ${tr('nearest of {n}', {'n': l.among.length})}'),
+          if (l.last && !l.closed)
+            TextSpan(text: '  ·  ${goesAs('goes:last')}'),
           if (l.figure != null)
             TextSpan(
                 text: '  ·  ${l.figure}',
@@ -1458,6 +1539,115 @@ class LaneBoard extends StatelessWidget {
         maxLines: 1,
         style: cell(color: l.closed ? context.stopped : context.inkSoft)
             .copyWith(fontSize: size));
+    // A lane, and at the end of its row what it is set to.
+    Widget row(Lane l, String id, Widget choice, VoidCallback? route) =>
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          child: Row(children: [
+            SizedBox(width: 22, child: ServiceMark(l.service, size: 20)),
+            const SizedBox(width: 10),
+            if (context.narrow)
+              Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [name(l), state(l, 11)]))
+            else ...[
+              SizedBox(width: 110, child: name(l)),
+              Expanded(
+                  child: Stack(alignment: Alignment.centerLeft, children: [
+                Positioned.fill(
+                    child: CustomPaint(
+                        key: ValueKey('reach:$id'),
+                        painter: ReachPainter(l.service,
+                            color: switch (l.service) {
+                              Service.normal => context.lineColor,
+                              Service.delayed => context.late,
+                              _ => context.stopped,
+                            }))),
+                Container(
+                    color: context.board,
+                    padding: const EdgeInsets.only(right: 12),
+                    child: state(l, 13)),
+              ])),
+            ],
+            const SizedBox(width: 10),
+            SizedBox(
+              width: context.narrow ? 140 : 170,
+              child: busy == id
+                  ? const Center(
+                      child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2)))
+                  : choice,
+            ),
+            if (route != null)
+              IconButton(
+                  key: ValueKey('route:$id'),
+                  tooltip: tr('Choose a route'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: busy == null ? route : null,
+                  icon: Icon(Icons.alt_route, size: 18, color: context.inkSoft))
+            else if (onRoute != null)
+              const SizedBox(width: 40),
+          ]),
+        );
+    final of = lanes.where((l) => l.name == rest).firstOrNull;
+    final rows = [
+      if (rest case final rest?)
+        row(
+            Lane(
+                name: global ? tr('Everything') : tr('All else'),
+                exit: active,
+                on: active,
+                closed: of?.closed ?? false),
+            '',
+            MenuField<String>(
+              {
+                for (final l in lanes) '$_lane${l.name}': l.name,
+                for (final e in {...exits.countries, ...exits.all, active})
+                  e: exits.words(e)
+              },
+              rest.isEmpty
+                  ? active
+                  : countryOf(rest) != null
+                      ? rest
+                      : '$_lane$rest',
+              key: const ValueKey('rest'),
+              bare: true,
+              onChanged: onRest == null || onServer == null || busy != null
+                  ? null
+                  : (to) => to.startsWith(_lane)
+                      ? onRest!(to.substring(_lane.length))
+                      : countryOf(to) != null
+                          ? onRest!(to)
+                          : onServer!(to),
+            ),
+            null),
+      for (final l in lanes)
+        if (!global || l.name == rest)
+          row(
+              l,
+              l.name,
+              MenuField<String>(
+                {
+                  if (l.by.isNotEmpty) _dealt: dealtBy('by:${l.by}'),
+                  // The node it is set to is offered even when the
+                  // configuration no longer has it.
+                  for (final e in {...exits.countries, ...exits.all, l.set})
+                    e: exits.words(e)
+                },
+                // (Of several it is to be that one alone.)
+                l.by.isNotEmpty ? _dealt : l.set,
+                again: l.among.length > 1 && l.country.isEmpty && l.by.isEmpty,
+                key: ValueKey('lane:${l.name}'),
+                bare: true,
+                onChanged: onSet == null || busy != null
+                    ? null
+                    : (e) => onSet!(l.name, e),
+              ),
+              onRoute == null ? null : () => onRoute!(l)),
+    ];
     return Container(
       decoration: BoxDecoration(
           color: context.board,
@@ -1465,86 +1655,7 @@ class LaneBoard extends StatelessWidget {
           border: Border.all(color: context.rule)),
       clipBehavior: Clip.antiAlias,
       child: Column(children: [
-        for (var i = 0; i < lanes.length; i++) ...[
-          if (i > 0) const Divider(),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            child: Row(children: [
-              SizedBox(
-                  width: 22, child: ServiceMark(lanes[i].service, size: 20)),
-              const SizedBox(width: 10),
-              if (context.narrow)
-                Expanded(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [name(lanes[i]), state(lanes[i], 11)]))
-              else ...[
-                SizedBox(width: 110, child: name(lanes[i])),
-                Expanded(
-                    child: Stack(alignment: Alignment.centerLeft, children: [
-                  Positioned.fill(
-                      child: CustomPaint(
-                          key: ValueKey('reach:${lanes[i].name}'),
-                          painter: ReachPainter(lanes[i].service,
-                              color: switch (lanes[i].service) {
-                                Service.normal => context.lineColor,
-                                Service.delayed => context.late,
-                                _ => context.stopped,
-                              }))),
-                  Container(
-                      color: context.board,
-                      padding: const EdgeInsets.only(right: 12),
-                      child: state(lanes[i], 13)),
-                ])),
-              ],
-              const SizedBox(width: 10),
-              SizedBox(
-                width: context.narrow ? 140 : 170,
-                child: busy == lanes[i].name
-                    ? const Center(
-                        child: SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2)))
-                    : DropdownButton<String>(
-                        key: ValueKey('lane:${lanes[i].name}'),
-                        isExpanded: true,
-                        isDense: true,
-                        underline: const SizedBox.shrink(),
-                        value: lanes[i].exit,
-                        items: [
-                          // The node it is set to is offered even when the
-                          // configuration no longer has it.
-                          for (final e in {...exits.all, lanes[i].exit})
-                            DropdownMenuItem(
-                                value: e,
-                                child: Text(exits.words(e),
-                                    overflow: TextOverflow.ellipsis,
-                                    style: cell()))
-                        ],
-                        onChanged: onSet == null || busy != null
-                            ? null
-                            : (e) {
-                                // (Of several it is to be that one alone.)
-                                if (e != null &&
-                                    (e != lanes[i].exit ||
-                                        lanes[i].among.length > 1)) {
-                                  onSet!(lanes[i].name, e);
-                                }
-                              },
-                      ),
-              ),
-              if (onRoute != null)
-                IconButton(
-                    key: ValueKey('route:${lanes[i].name}'),
-                    tooltip: tr('Choose a route'),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: busy == null ? () => onRoute!(lanes[i]) : null,
-                    icon: Icon(Icons.alt_route,
-                        size: 18, color: context.inkSoft)),
-            ]),
-          ),
-        ],
+        for (final (i, r) in rows.indexed) ...[if (i > 0) const Divider(), r],
       ]),
     );
   }
@@ -1783,6 +1894,7 @@ class CorePill extends StatelessWidget {
     );
     if (!menu) return pill;
     return PopupMenuButton<String>(
+      popUpAnimationStyle: quick,
       key: const ValueKey('core-menu'),
       tooltip: tr('Service'),
       position: PopupMenuPosition.under,

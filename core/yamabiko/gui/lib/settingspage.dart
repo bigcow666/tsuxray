@@ -10,6 +10,10 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'ads.dart';
+// TsuXray: official appspage.dart/choosing.dart not taken (per-app stays
+// in the Android app, as in 3904); ads/countries are official 314.72.
+import 'countries.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
@@ -21,7 +25,16 @@ import 'ruletable.dart';
 import 'theme.dart';
 
 /// The sections of the form, in the order the page lists them.
-enum SettingsSection { servers, routing, names, mode, wire, repair, upkeep }
+enum SettingsSection {
+  servers,
+  routing,
+  names,
+  ads,
+  mode,
+  wire,
+  repair,
+  upkeep
+}
 
 /// An exit's name and address, which are edited in a row.
 class Pair {
@@ -34,7 +47,20 @@ class LaneSet {
   String name;
   String called; // by the rules
   final List<String> servers;
-  LaneSet(this.name, this.servers) : called = name;
+  String by; // the word by which it is dealt out among them, or ''
+  final Set<String> goes; // and those that say when it goes
+  LaneSet(this.name, List<String> set)
+      : called = name,
+        servers = [
+          for (final s in set)
+            if (!s.startsWith('by:') && !s.startsWith('goes:')) s
+        ],
+        by = set.where((s) => s.startsWith('by:')).firstOrNull ?? '',
+        goes = {...set.where((s) => s.startsWith('goes:'))};
+
+  /// It has several, by itself or because all of a country are meant.
+  bool get several =>
+      servers.length > 1 || servers.any((s) => countryOf(s) != null);
 }
 
 /// A length of time as the file writes it, taken apart: "15s" is (15, "s"),
@@ -112,7 +138,7 @@ Map<String, String> disguises() => {
 Map<String, String> transports() => {
       'udp': 'UDP',
       'faketcp': tr('Fake-TCP'),
-      'faketcp-auto': tr('UDP, or fake-TCP where it is faster'),
+      'faketcp-auto': tr('The faster of both'),
     };
 
 /// The name a visit to a site goes by over [transport]: QUIC where it opens
@@ -155,6 +181,9 @@ class SettingsView extends StatefulWidget {
   final Exits exits;
   final Map<String, String> failed;
 
+  /// The country that this machine is set to, by its code.
+  final Future<String> Function()? home;
+
   /// yamabiko is a service of Windows, whose control address is its own.
   final bool service;
   final bool readOnly;
@@ -170,6 +199,7 @@ class SettingsView extends StatefulWidget {
       this.onSection,
       this.exits = const Exits(),
       this.failed = const {},
+      this.home,
       this.onSaved});
   @override
   State<SettingsView> createState() => _SettingsViewState();
@@ -190,6 +220,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   /// is nothing to that is left out, and what the application is set to is
   /// here too.
   late final bool _phone = onPhone && !widget.api.afar;
+  String _here = ''; // the country of this machine
 
   final TextEditingController _raw = TextEditingController();
   String _rawRead = ''; // the file as it was read
@@ -226,6 +257,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   void initState() {
     super.initState();
     _goes();
+    widget.home?.call().then((code) => _here = code).ignore();
     _load().then((_) => _linked());
   }
 
@@ -389,7 +421,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     // A name that is none of what yamabiko can start on is let go, and the
     // first is started on. A machine of the network is not for the form to know.
     final active = '${out['active'] ?? ''}';
-    if (!_startable.contains(active) && insideExit(active) == null) {
+    if (!_startable.contains(active) &&
+        insideExit(active) == null &&
+        !_noServer(active)) {
       out['active'] = '';
     }
     final lanes = <String, List<String>>{};
@@ -399,7 +433,11 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         throw _Problem(
             SettingsSection.routing, tr('A lane needs a name and a server.'));
       }
-      lanes[l.name.trim()] = l.servers;
+      lanes[l.name.trim()] = [
+        ...l.goes,
+        if (l.several && l.by.isNotEmpty) l.by,
+        ...l.servers
+      ];
     }
     if (lanes.isEmpty) {
       out.remove('lanes');
@@ -689,29 +727,18 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             // The file as it is written is not for another machine: one that
             // does not come up with it would be out of reach.
             if (!widget.api.afar)
-              SegmentedButton<bool>(
-                showSelectedIcon: !narrow,
-                segments: [
-                  ButtonSegment(
-                      value: false,
-                      label: Text(tr('Form')),
-                      icon: narrow ? null : const Icon(Icons.tune)),
-                  ButtonSegment(
-                      value: true,
-                      label: Text(narrow ? 'TOML' : tr('Raw TOML')),
-                      icon: narrow ? null : const Icon(Icons.code)),
-                ],
-                selected: {_rawMode},
-                onSelectionChanged: (_saving || _rawLoading)
-                    ? null
-                    : (s) {
-                        // Each side is read again, but for one with changes
-                        // of its own.
-                        setState(() => _rawMode = s.first);
-                        if (_rawMode && !_rawEdited) _enterRaw();
-                        if (!_rawMode && !_formEdited) _load();
-                      },
-              ),
+              KeyRow<bool>(
+                  {false: tr('Form'), true: narrow ? 'TOML' : tr('Raw TOML')},
+                  _rawMode,
+                  onChanged: (_saving || _rawLoading)
+                      ? null
+                      : (raw) {
+                          // Each side is read again, but for one with changes
+                          // of its own.
+                          setState(() => _rawMode = raw);
+                          if (_rawMode && !_rawEdited) _enterRaw();
+                          if (!_rawMode && !_formEdited) _load();
+                        }),
             const Spacer(),
             if (!_phone) // its file is this application's alone
               MediaQuery.sizeOf(context).width < 700
@@ -782,6 +809,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         SettingsSection.servers => (Icons.dns_outlined, tr('Servers')),
         SettingsSection.routing => (Icons.alt_route, tr('Routing')),
         SettingsSection.names => (Icons.sell_outlined, tr('Names')),
+        SettingsSection.ads => (Icons.front_hand_outlined, tr('Adverts')),
         SettingsSection.mode => (
             Icons.lan_outlined,
             _phone ? tr('Tunnel') : tr('Adapter or proxy')
@@ -826,6 +854,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   SettingsSection.servers => _servers(),
                   SettingsSection.routing => _routing(),
                   SettingsSection.names => _names(),
+                  SettingsSection.ads => [_ads()],
                   SettingsSection.mode => _mode(),
                   SettingsSection.wire => _wire(),
                   SettingsSection.repair => _repair(),
@@ -846,7 +875,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Wrap(spacing: 6, runSpacing: 6, children: [
-                for (final s in SettingsSection.values)
+                for (final s in _shown)
                   ChoiceChip(
                     key: ValueKey('to:${s.name}'),
                     showCheckmark: false, // it would move those after it
@@ -864,7 +893,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
           width: 196,
           child: SingleChildScrollView(
             child: Column(children: [
-              for (final s in SettingsSection.values) _sectionTile(s),
+              for (final s in _shown) _sectionTile(s),
             ]),
           ),
         ),
@@ -873,6 +902,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       ]);
     });
   }
+
+  Iterable<SettingsSection> get _shown => SettingsSection.values.where(
+      (s) => s != SettingsSection.ads || _adsLevels.isNotEmpty && !_proxyMode);
 
   Widget _sectionTile(SettingsSection s) {
     final (icon, title) = _sectionLook(s);
@@ -919,37 +951,16 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               value: (_f[key] as bool?) ?? whenAbsent,
               onChanged: (v) => _set(key, v)));
 
-  Widget _dropdown(
-          String now, Map<String, String> options, ValueChanged<String> set,
-          {Key? key, double width = 280}) =>
-      SizedBox(
-        width: width,
-        child: DropdownButtonFormField<String>(
-          key: key,
-          isExpanded: true,
-          initialValue: now,
-          decoration: const InputDecoration(isDense: true),
-          items: [
-            // What the file says now is offered whatever it is, so that it
-            // can be shown.
-            for (final o in {...options.keys, now})
-              DropdownMenuItem(
-                  value: o,
-                  child: Text(options[o] ?? o, overflow: TextOverflow.ellipsis))
-          ],
-          onChanged: (v) => set(v!),
-        ),
-      );
-
   Widget _choice(
           String key, String label, String? help, Map<String, String> options,
           {String? whenAbsent}) =>
       Setting(
           label: label,
           help: help,
-          control: _dropdown('${_f[key] ?? whenAbsent ?? options.keys.first}',
-              options, (v) => _set(key, v),
-              key: ValueKey('set:$key#$_loads')));
+          control: Choice(
+              options, '${_f[key] ?? whenAbsent ?? options.keys.first}',
+              key: ValueKey('set:$key#$_loads'),
+              onChanged: (v) => _set(key, v)));
 
   Widget _text(String key, String label, String? help, {String hint = ''}) =>
       Setting(
@@ -1100,10 +1111,19 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   bool get _hasServers =>
       _nodes.isNotEmpty || _links.any((l) => l.trim().isNotEmpty);
 
+  /// Whether it is a lane or a country, in the place of a server.
+  bool _noServer(String active) =>
+      countryOf(active) != null ||
+      _lanes.any((l) => l.name.trim().toLowerCase() == active.toLowerCase());
+
   String get _startsOn {
     final active = '${_f['active'] ?? ''}'.trim();
     final names = _startable;
-    if (names.contains(active) || insideExit(active) != null) return active;
+    if (names.contains(active) ||
+        insideExit(active) != null ||
+        _noServer(active)) {
+      return active;
+    }
     return names.isEmpty ? '' : names.first;
   }
 
@@ -1377,7 +1397,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
           ..._nodeNames,
           // A machine of the network may take what others send out.
           for (final e in widget.exits.all)
-            if (insideExit(e) != null) e
+            if (insideExit(e) != null) e,
+          ...widget.exits.countries
         ], first: asksFirst(_f), exits: widget.exits),
         failed: widget.failed,
         readOnly: widget.readOnly,
@@ -1425,16 +1446,18 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   /// its place; of several the lane goes by the nearest.
   Widget _lane(LaneSet lane) {
     Widget choice(String key, Widget child, ValueChanged<String> set) =>
-        PopupMenuButton<String>(
+        MenuUnder<String>({
+          for (final n in [...widget.exits.countries, ..._nodeNames])
+            if (!lane.servers.contains(n)) n: const Exits().words(n)
+        }, null,
             key: ValueKey(key),
-            tooltip: tr('a server'),
-            onSelected: (v) => setState(() => set(v)),
-            itemBuilder: (_) => [
-                  for (final n in _nodeNames)
-                    if (!lane.servers.contains(n))
-                      PopupMenuItem(value: n, child: Text(n))
-                ],
-            child: child);
+            onChanged: (v) => setState(() => set(v)),
+            builder: (_, open, show) => Tooltip(
+                message: tr('a server'),
+                child: InkWell(
+                    onTap: show,
+                    borderRadius: BorderRadius.circular(18),
+                    child: child)));
     return Padding(
       key: ObjectKey(lane),
       padding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
@@ -1451,6 +1474,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               if (now.isNotEmpty &&
                   !_lanes.any((l) => l != lane && l.name.trim() == now)) {
                 _rename(lane.called, now);
+                if ('${_f['active'] ?? ''}' == lane.called) _f['active'] = now;
                 lane.called = now;
               }
               lane.name = v;
@@ -1470,7 +1494,10 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   choice(
                       'lane-node:${lane.name}:$s',
                       Chip(
-                          label: Text(const Exits().words(s)),
+                          label: Text(switch (countryOf(s)) {
+                            final cc? => countryName(cc),
+                            _ => const Exits().words(s)
+                          }),
                           onDeleted: () =>
                               setState(() => lane.servers.removeAt(i))),
                       (v) => lane.servers[i] = v),
@@ -1484,6 +1511,25 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                             : Icon(Icons.add,
                                 size: 18, color: context.inkSoft)),
                     lane.servers.add),
+                if (lane.servers.isNotEmpty)
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    if (lane.several && _strs(_defaults['by']).isNotEmpty)
+                      KeyRow({
+                        for (final w in ['', ..._strs(_defaults['by'])])
+                          w: dealtBy(w)
+                      }, lane.by,
+                          key: ValueKey('lane-by:${lane.name}'),
+                          height: 32,
+                          onChanged: (v) => setState(() => lane.by = v)),
+                    if (_strs(_defaults['goes']).isNotEmpty)
+                      KeyRow.several({
+                        for (final w in _strs(_defaults['goes'])) w: goesAs(w)
+                      }, lane.goes,
+                          key: ValueKey('lane-goes:${lane.name}'),
+                          height: 32,
+                          onChanged: (v) => setState(
+                              () => lane.goes.remove(v) || lane.goes.add(v))),
+                  ]),
               ]),
         ),
         _remove(() => setState(() => _lanes.remove(lane))),
@@ -1495,27 +1541,30 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         Group(
             title: tr('Lanes'),
             note: _phone
-                ? tr('A name for a server that rules go by, or for the nearest '
-                    'of several.')
-                : tr('A name for a server that rules go by, or for the nearest '
-                    'of several. It needs servers and the adapter.'),
+                ? tr(
+                    'A name for a server that rules go by. Of several it is the '
+                    'nearest, or they share what goes there.')
+                : tr(
+                    'A name for a server that rules go by. Of several it is the '
+                    'nearest, or they share what goes there. It needs servers '
+                    'and the adapter.'),
             children: [
               for (final l in _lanes) _lane(l),
               _addButton('add-lane', tr('Add a lane'),
                   () => setState(() => _lanes.add(LaneSet('', [])))),
             ]),
         Group(title: tr('What stays off the tunnel'), children: [
-          _choice(
-              'domestic',
-              tr('Home country'),
-              tr('The networks registered to it are kept off the tunnel, and '
-                  'names are sorted as for a client there.'),
-              {
-                'none': tr('None'),
-                for (final c in _strs(_defaults['countries']))
-                  c: c.toUpperCase()
-              },
-              whenAbsent: 'cn'),
+          Setting(
+              label: tr('Home country'),
+              help: tr('The networks registered to it are kept off the tunnel, '
+                  'and names are sorted as for a client there.'),
+              control: SizedBox(
+                  width: 240,
+                  child: CountryField('${_f['domestic'] ?? 'cn'}',
+                      key: ValueKey('set:domestic#$_loads'),
+                      codes: _strs(_defaults['countries']),
+                      here: _here,
+                      onChanged: (v) => _set('domestic', v)))),
           _choice(
               'route_ipv6',
               tr('IPv6'),
@@ -1526,8 +1575,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   'server gives its clients, and what goes direct goes by '
                   'IPv4.'),
               {
-                'block': tr('Refused while the tunnel is up'),
-                'direct': tr('Left to the network'),
+                'block': tr('Refused'),
+                'direct': tr('Left alone'),
                 'tunnel': tr('Through the tunnel'),
               },
               whenAbsent: 'block'),
@@ -1557,16 +1606,13 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                       : tr(
                           'With resolvers of its own, the adapter asks through '
                           'the tunnel.'),
-                  control: _dropdown(
-                      _dnsMode,
-                      {
-                        'default': tr('The usual ones'),
-                        'own': tr('These'),
-                        'system': tr('The system\'s, left as they are'),
-                      },
-                      (v) => setState(() => _dnsMode = v),
+                  control: Choice({
+                    'default': tr('The usual ones'),
+                    'own': tr('These'),
+                    'system': tr('The system\'s'),
+                  }, _dnsMode,
                       key: ValueKey('set:dns-mode#$_loads'),
-                      width: 260),
+                      onChanged: (v) => setState(() => _dnsMode = v)),
                   below: switch (_dnsMode) {
                     'own' => ListEditor(
                         key: const ValueKey('set:dns'),
@@ -1659,24 +1705,18 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                     : tr('A network adapter: everything on this machine goes '
                         'through the tunnel but what the routing keeps direct. '
                         'Needs administrator rights.'),
-                control: SegmentedButton<bool>(
-                  key: const ValueKey('set:mode'),
-                  showSelectedIcon: false,
-                  segments: [
-                    ButtonSegment(value: false, label: Text(tr('Adapter'))),
-                    ButtonSegment(value: true, label: Text(tr('Proxy'))),
-                  ],
-                  selected: {_proxyMode},
-                  onSelectionChanged: (s) => setState(() {
-                    // What is set for either waits while it is the other.
-                    _f['mode'] = s.first ? 'proxy' : 'adapter';
-                    if (s.first &&
-                        '${_f['socks_listen'] ?? ''}'.trim().isEmpty) {
-                      _loads++; // the address field shows what is set here
-                      _f['socks_listen'] = '127.0.0.1:1080';
-                    }
-                  }),
-                ),
+                control: Choice(
+                    {false: tr('Adapter'), true: tr('Proxy')}, _proxyMode,
+                    key: const ValueKey('set:mode'),
+                    onChanged: (proxy) => setState(() {
+                          // What is set for either waits while it is the other.
+                          _f['mode'] = proxy ? 'proxy' : 'adapter';
+                          if (proxy &&
+                              '${_f['socks_listen'] ?? ''}'.trim().isEmpty) {
+                            _loads++; // the address field shows what is set here
+                            _f['socks_listen'] = '127.0.0.1:1080';
+                          }
+                        })),
                 below: _proxyMode && _nodes.isNotEmpty
                     ? Text(
                         tr('As a proxy yamabiko does not go by servers yet: it '
@@ -1819,21 +1859,21 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 label: tr('Transport'),
                 help: takenBy(transport) ??
                     tr('UDP unless the path does not pass it.'),
-                control: _dropdown(
-                    transport, transports(), (v) => dress(disguise, v),
-                    key: ValueKey('set:transport#$_loads'))),
+                control: Choice(transports(), transport,
+                    key: ValueKey('set:transport#$_loads'),
+                    onChanged: (v) => dress(disguise, v))),
           Setting(
               label: tr('Disguise'),
               help: tr('A server from 312.25 on follows it.'),
-              control: _dropdown(
-                  disguise, disguises(), (v) => dress(v, transport),
-                  key: ValueKey('set:disguise#$_loads'))),
+              control: Choice(disguises(), disguise,
+                  key: ValueKey('set:disguise#$_loads'),
+                  onChanged: (v) => dress(v, transport))),
           // Only where a file says it: as it is, the connection decides.
           if (disguise == 'obfs' && '${_f['obfs_prefix'] ?? ''}'.isNotEmpty)
             _choice('obfs_prefix', tr('Each datagram begins'), null, {
-              '': tr('As suits the connection'),
-              'none': tr('With nothing fixed'),
-              'tls': tr('As a TLS record')
+              '': tr('Automatic'),
+              'none': tr('Nothing fixed'),
+              'tls': tr('A TLS record')
             }),
           if (disguise == 'look')
             _text('look_name', tr('Site'),
@@ -1891,6 +1931,16 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               tr('Some networks end each after a few dozen packets. Off, the '
                   'session is made anew.'),
               whenAbsent: true),
+        if (looks)
+          _switch(
+              'knock',
+              tr('Have the server begin them where that helps'),
+              tr('Some networks end only what begins at your side. The server '
+                  'has to be new.'),
+              whenAbsent: true),
+        _switch('ask_where', tr('Find out where each server comes out'),
+            tr('Asks 1.1.1.1 once through each.'),
+            whenAbsent: true),
         _duration('keepalive', tr('Keepalive every'),
             tr('What an idle session sends so that the path keeps it.')),
         _number('mtu', tr('Largest datagram'), null, unit: 'B'),
@@ -1914,17 +1964,13 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         Setting(
             label: tr('Sizes to keep out of'),
             help: tr('Some paths drop datagrams of certain sizes.'),
-            control: SegmentedButton<String>(
-              key: const ValueKey('set:window'),
-              showSelectedIcon: false,
-              segments: [
-                ButtonSegment(value: 'auto', label: Text(tr('Measured'))),
-                ButtonSegment(value: 'none', label: Text(tr('None'))),
-                ButtonSegment(value: 'range', label: Text(tr('These'))),
-              ],
-              selected: {_windowMode},
-              onSelectionChanged: (s) => setState(() => _windowMode = s.first),
-            ),
+            control: Choice({
+              'auto': tr('Measured'),
+              'none': tr('None'),
+              'range': tr('These'),
+            }, _windowMode,
+                key: const ValueKey('set:window'),
+                onChanged: (v) => setState(() => _windowMode = v)),
             below: _windowMode != 'range'
                 ? null
                 : Row(children: [
@@ -1943,7 +1989,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             tr('A datagram of a dropped size'),
             null,
             {
-              'auto': tr('Whichever costs less'),
+              'auto': tr('Automatic'),
               'padup': tr('Pad it'),
               'split': tr('Split it'),
             },
@@ -2002,6 +2048,123 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             ]),
       ];
 
+  /// The levels that this yamabiko has: one from before there were any has none.
+  List<String> get _adsLevels => _strs(_defaults['ads_levels']);
+
+  static String _adsWord(String level) => switch (level) {
+        'off' => tr('Off'),
+        'standard' => tr('Standard'),
+        'ultra' => tr('Ultra'),
+        _ => level,
+      };
+
+  Widget _ads() => AdsToday(
+      ads: widget.api.ads,
+      builder: (context, now) {
+        final until = now?.paused;
+        final paused = until != null && until.isAfter(DateTime.now());
+        final on = now != null && now.lists.isNotEmpty;
+        return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Group(title: tr('Adverts'), children: [
+                _choice(
+                    'ads_level',
+                    tr('Block adverts and trackers'),
+                    tr('For this device and those that go through it. Ultra '
+                        'also blocks what systems and applications report '
+                        'about their use.'),
+                    {for (final l in _adsLevels) l: _adsWord(l)}),
+                if (on)
+                  Setting(
+                      label: paused
+                          ? tr('Paused until {time}', {'time': clock(until)})
+                          : tr('Pause'),
+                      control: Wrap(spacing: 8, children: [
+                        for (final (word, minutes) in paused
+                            ? [(tr('Go on'), 0)]
+                            : [
+                                (tr('{n} minutes', {'n': 5}), 5),
+                                (tr('1 hour'), 60)
+                              ])
+                          OutlinedButton(
+                              key: ValueKey('ads:pause:$minutes'),
+                              onPressed: () => _pauseAds(minutes),
+                              child: Text(word)),
+                      ])),
+              ]),
+              if (on) ...[
+                BarHeading(tr('Blocked today'),
+                    trailing: Text(
+                        [
+                          tr('{n} times', {'n': counted(now.total)}),
+                          // It began to count when yamabiko started.
+                          if (now.from case final from?
+                              when from.hour + from.minute > 0)
+                            tr('since {time}', {'time': clock(from)}),
+                        ].join(' · '),
+                        style:
+                            TextStyle(fontSize: 12, color: context.inkSoft))),
+                if (now.most.isNotEmpty)
+                  AdsBoard(now.most,
+                      onAllow: _saving || widget.readOnly ? null : _allow),
+              ],
+              Group(title: tr('Let through'), children: [
+                _list('ads_allow', tr('Sites that are not blocked'),
+                    tr('Each with all names under it.'),
+                    hint: 'example.com'),
+              ]),
+              Group(title: tr('Lists'), children: [
+                if (on)
+                  for (final l in now.lists)
+                    Setting(
+                        label: adListName(l.list),
+                        help: [
+                          if (l.at != null)
+                            tr('{n} names, as of {time}', {
+                              'n': counted(l.names),
+                              'time': '${l.at!.month}/${l.at!.day} '
+                                  '${clock(l.at!)}'
+                            }),
+                          if (l.problem.isNotEmpty)
+                            tr('not fetched: {why}', {'why': l.problem}),
+                          if (l.at == null && l.problem.isEmpty)
+                            tr('being fetched'),
+                        ].join(' · ')),
+                _list(
+                    'ads_lists',
+                    tr('More lists'),
+                    tr('An address, or a file beside the configuration: names, '
+                        'hosts, or the forms of AdGuard and dnsmasq.'),
+                    hint: 'https://example.com/ads.txt'),
+              ]),
+            ]);
+      });
+
+  Future<void> _pauseAds(int minutes) async {
+    try {
+      await widget.api.pauseAds(minutes);
+    } catch (e) {
+      if (mounted) _tell('$e', ok: false);
+    }
+  }
+
+  /// Lets a site through at once. What else was changed here still waits for
+  /// a save.
+  Future<void> _allow(Advert a) async {
+    final clean = !_formEdited;
+    await _write(() async {
+      final now = await widget.api.getFields()
+        ..remove('defaults');
+      now['ads_allow'] = {..._strs(now['ads_allow']), a.site}.toList();
+      final note = await widget.api.saveFields(now);
+      _given['ads_allow'] = now['ads_allow'];
+      _f['ads_allow'] = {..._strs(_f['ads_allow']), a.site}.toList();
+      if (clean) _asRead = _said;
+      return note;
+    });
+  }
+
   List<Widget> _upkeep() => [
         Group(
             title: _phone
@@ -2012,12 +2175,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 // These are in the bar where that has the room.
                 Setting(
                     label: tr('Language'),
-                    control: _dropdown(
-                        lang.value.name,
-                        {for (final l in Lang.values) l.name: langNames[l]!},
-                        (v) => saveLang(Lang.values.byName(v)),
-                        key: const ValueKey('set:lang'),
-                        width: 160)),
+                    control: Choice(langNames, lang.value,
+                        key: const ValueKey('set:lang'), onChanged: saveLang)),
                 _to('look', tr('Line colour'), () => pickLook(context)),
               ],
               if (widget.onLog case final to?) _to('log', tr('Log'), to),
@@ -2228,41 +2387,32 @@ class _DurationFieldState extends State<DurationField> {
         ),
       );
     }
-    return Row(mainAxisSize: MainAxisSize.min, children: [
-      SizedBox(
-        width: 84,
-        child: Field(
-          initialValue: _number,
-          textAlign: TextAlign.right,
-          keyboardType: TextInputType.number,
-          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-          decoration: InputDecoration(
-              isDense: true, hintText: durationParts(widget.whenEmpty)?.$1),
-          onChanged: (v) {
-            _number = v;
+    return Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          SizedBox(
+            width: 84,
+            child: Field(
+              initialValue: _number,
+              textAlign: TextAlign.right,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: InputDecoration(
+                  isDense: true, hintText: durationParts(widget.whenEmpty)?.$1),
+              onChanged: (v) {
+                _number = v;
+                _say();
+              },
+            ),
+          ),
+          Choice({'s': tr('s'), 'm': tr('min'), 'h': tr('h')}, _unit,
+              onChanged: (v) {
+            setState(() => _unit = v);
             _say();
-          },
-        ),
-      ),
-      const SizedBox(width: 8),
-      SizedBox(
-        width: 128,
-        child: DropdownButtonFormField<String>(
-          isExpanded: true,
-          initialValue: _unit,
-          decoration: const InputDecoration(isDense: true),
-          items: [
-            DropdownMenuItem(value: 's', child: Text(tr('seconds'))),
-            DropdownMenuItem(value: 'm', child: Text(tr('minutes'))),
-            DropdownMenuItem(value: 'h', child: Text(tr('hours'))),
-          ],
-          onChanged: (v) {
-            setState(() => _unit = v ?? _unit);
-            _say();
-          },
-        ),
-      ),
-    ]);
+          }),
+        ]);
   }
 }
 
@@ -2496,41 +2646,21 @@ class _NodeDialogState extends State<NodeDialog> {
                 if (!onPhone || transport != 'udp')
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
-                    child: DropdownButtonFormField<String>(
-                      key: const ValueKey('node-transport'),
-                      isExpanded: true,
-                      initialValue: transport,
-                      decoration: InputDecoration(
-                          isDense: true,
-                          labelText: tr('Transport'),
-                          helperText: takenBy(transport),
-                          helperMaxLines: 3),
-                      items: [
-                        for (final t in transports().entries)
-                          DropdownMenuItem(value: t.key, child: Text(t.value)),
-                      ],
-                      onChanged: (v) {
-                        _n['transport'] = v ?? transport;
-                        _setDisguise(_disguise);
-                      },
-                    ),
+                    child: MenuField(transports(), transport,
+                        key: const ValueKey('node-transport'),
+                        label: tr('Transport'),
+                        help: takenBy(transport), onChanged: (v) {
+                      _n['transport'] = v;
+                      _setDisguise(_disguise);
+                    }),
                   ),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
-                  child: DropdownButtonFormField<String>(
-                    key: ValueKey('node-disguise:$transport'),
-                    isExpanded: true,
-                    initialValue: _disguise,
-                    decoration: InputDecoration(
-                        isDense: true,
-                        labelText: tr('Disguise'),
-                        helperText: tr('A server from 312.25 on follows it.')),
-                    items: [
-                      for (final d in disguises().entries)
-                        DropdownMenuItem(value: d.key, child: Text(d.value)),
-                    ],
-                    onChanged: (v) => _setDisguise(v ?? _disguise),
-                  ),
+                  child: MenuField(disguises(), _disguise,
+                      key: const ValueKey('node-disguise'),
+                      label: tr('Disguise'),
+                      help: tr('A server from 312.25 on follows it.'),
+                      onChanged: _setDisguise),
                 ),
                 if (_disguise == 'look')
                   _field('sni', tr('Site'),

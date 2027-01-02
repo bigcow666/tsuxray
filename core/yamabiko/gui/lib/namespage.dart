@@ -7,6 +7,8 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import 'ads.dart';
+import 'choosing.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
@@ -97,6 +99,10 @@ String reason(String verdict, String by) {
     return tr("a name of this network's own");
   }
   if (by.isEmpty) return tr('no rule covers it');
+  if (adParts(by) case (final list, final entry)) {
+    return tr('an advert, by {list} · {entry}',
+        {'list': adListName(list), 'entry': entry});
+  }
   final (rule, entry) = ruleParts(by);
   if (rule == null) return tr('rule {rule}', {'rule': by});
   // The file of a list, without the path or the address it is at.
@@ -115,6 +121,13 @@ String reason(String verdict, String by) {
 /// for the site, or for what a list has of it that is longer, since of two
 /// rules the arbiter takes the longer. It is a new one where there is none.
 Rule ruleFor(NameDecision d, List<Rule> rules) {
+  if (adParts(d.by) != null) {
+    // but for a rule about the very name
+    return rules
+            .where((r) => !r.off && r.kind == 'domain' && r.what == d.name)
+            .firstOrNull ??
+        Rule('domain', d.name, 'direct');
+  }
   final (by, entry) = ruleParts(d.by);
   bool within(String name) => name == d.site || name.endsWith('.${d.site}');
   if (by != null && (by.kind == 'suffix' || by.kind == 'domain')) {
@@ -318,6 +331,21 @@ class _NamesViewState extends State<NamesView> with Follow {
                   ],
                 ]),
             if (r != null) _figures(r),
+            if (r != null && r.stat('wrong') > 0)
+              Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(
+                      tr(
+                          'Another DNS on this machine had a wrong address for '
+                          '{name} ({addr}). It opens at the right one. '
+                          '{n} so far',
+                          {
+                            'name': r.stats['wrong_name'],
+                            'addr': r.stats['wrong_addr'],
+                            'n': r.stat('wrong')
+                          }),
+                      key: const ValueKey('names-wrong'),
+                      style: TextStyle(fontSize: 12, color: context.inkSoft))),
             if (_note != null)
               Padding(padding: const EdgeInsets.only(top: 12), child: _said()),
             const SizedBox(height: 14),
@@ -515,19 +543,16 @@ class WayChip extends StatelessWidget {
       ]),
     );
     if (onWay == null) return chip;
-    return PopupMenuButton<String>(
-      tooltip: tip ?? tr('Choose which way it goes'),
-      onSelected: onWay,
-      itemBuilder: (context) => [
-        PopupMenuItem(
-            enabled: false,
-            height: 34,
-            child: Text(about,
-                style: TextStyle(fontSize: 12, color: context.inkSoft))),
-        for (final way in ways)
-          PopupMenuItem(value: way, height: 40, child: Text(word(way))),
-      ],
-      child: chip,
-    );
+    return MenuUnder({for (final way in ways) way: word(way)},
+        ways.where((way) => word(way) == text).firstOrNull,
+        again: true,
+        about: about,
+        onChanged: onWay,
+        builder: (_, open, show) => Tooltip(
+            message: tip ?? tr('Choose which way it goes'),
+            child: InkWell(
+                onTap: show,
+                borderRadius: BorderRadius.circular(6),
+                child: chip)));
   }
 }

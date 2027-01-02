@@ -193,6 +193,7 @@ class ThingsRow extends StatelessWidget {
             onTap: () => _open(context, t)),
       if (others.isNotEmpty)
         PopupMenuButton<Thing>(
+          popUpAnimationStyle: quick,
           key: ValueKey('things:$machine'),
           tooltip: tr('Other ports'),
           position: PopupMenuPosition.under,

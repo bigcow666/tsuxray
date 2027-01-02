@@ -1,5 +1,6 @@
 # yamabiko — tsubasa TUN split-tunnel client. Linux; needs CAP_NET_ADMIN +
 # /dev/net/tun. It goes to /etc/systemd/system. Config: /etc/tsubasa/yamabiko.toml (PSK there or in yamabiko.env).
+# The panel and `yamabiko -install` make a service of the same name there, that runs /usr/local/libexec/yamabiko: have one of the two.
 [Unit]
 Description=yamabiko (tsubasa TUN split-tunnel client)
 Documentation=https://github.com/AFK-in-RL/tsubasa

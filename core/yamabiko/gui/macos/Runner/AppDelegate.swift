@@ -14,6 +14,14 @@ class AppDelegate: FlutterAppDelegate {
     return true
   }
 
+  // To quit is asked about (lib/main.dart), but not where the whole Mac ends:
+  // that says why.
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    let why = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(
+      forKeyword: AEKeyword(kAEQuitReason))
+    return why == nil ? super.applicationShouldTerminate(sender) : .terminateNow
+  }
+
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }

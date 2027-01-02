@@ -48,7 +48,7 @@ class JourneyLine extends StatelessWidget {
             top: 24,
             bottom: 0,
             child: CustomSingleChildLayout(
-                delegate: _Under(at[i] - end(i - 1)),
+                delegate: Under(at[i] - end(i - 1)),
                 child: Text(text,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -84,19 +84,22 @@ class JourneyLine extends StatelessWidget {
 }
 
 /// A name in the middle under its stop, as far as its room lets it.
-class _Under extends SingleChildLayoutDelegate {
+class Under extends SingleChildLayoutDelegate {
   final double stop;
-  _Under(this.stop);
+  Under(this.stop);
 
   @override
-  BoxConstraints getConstraintsForChild(BoxConstraints room) => room.loosen();
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) =>
+      constraints.loosen();
 
   @override
-  Offset getPositionForChild(Size room, Size name) => Offset(
-      (stop - name.width / 2).clamp(0, max(0, room.width - name.width)), 0);
+  Offset getPositionForChild(Size size, Size childSize) => Offset(
+      (stop - childSize.width / 2)
+          .clamp(0, max(0, size.width - childSize.width)),
+      0);
 
   @override
-  bool shouldRelayout(_Under old) => old.stop != stop;
+  bool shouldRelayout(Under oldDelegate) => oldDelegate.stop != stop;
 }
 
 class _StopsPainter extends CustomPainter {

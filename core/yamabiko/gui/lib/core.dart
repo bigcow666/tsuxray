@@ -389,17 +389,9 @@ class CoreLauncher {
   /// start yamabiko (keeper.go), by the socket it listens on for its user. False
   /// if none does.
   static Future<bool> askKeeper(String socket) async {
-    final at = InternetAddress(socket, type: InternetAddressType.unix);
     for (var i = 0;; i++) {
-      final String said;
-      try {
-        final s = await Socket.connect(at, 0);
-        s.write('POST /start HTTP/1.0\r\nContent-Length: 0\r\n\r\n');
-        said = await utf8.decoder.bind(s).join();
-        s.destroy();
-      } on SocketException {
-        return false;
-      }
+      final said = await _say(socket, '/start');
+      if (said == null) return false;
       if (said.startsWith(RegExp(r'HTTP/1\.\d 204'))) return true;
       // 409: it runs. One told to stop does until its adapter is closed.
       if (!said.startsWith(RegExp(r'HTTP/1\.\d 409'))) {
@@ -407,6 +399,33 @@ class CoreLauncher {
       }
       if (i == 30) return true;
       await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+  }
+
+  /// Tells that part where this [panel] is, which has the service go when the
+  /// panel does (panels.go): on a Mac the application, and else its program.
+  Future<void> sayWhere({String? panel}) async {
+    final at = panel ?? Platform.resolvedExecutable;
+    final end = at.indexOf('.app/Contents/');
+    await _say(_next(config, 'keeper.sock'), '/panel',
+        end < 0 ? at : at.substring(0, end + 4));
+  }
+
+  /// Says [what] to the one that listens there, and returns its answer. Null if
+  /// none does.
+  static Future<String?> _say(String socket, String path,
+      [String what = '']) async {
+    try {
+      final s = await Socket.connect(
+          InternetAddress(socket, type: InternetAddressType.unix), 0);
+      final body = utf8.encode(what);
+      s.write('POST $path HTTP/1.0\r\nContent-Length: ${body.length}\r\n\r\n');
+      s.add(body);
+      final said = await utf8.decoder.bind(s).join();
+      s.destroy();
+      return said;
+    } on SocketException {
+      return null;
     }
   }
 

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/netstack"
@@ -34,6 +35,8 @@ type flowsView struct {
 	own   []netip.Addr // the adapter's: a connection from one goes into the tunnel
 	match *procmatch.Latest
 	now   func() time.Time
+
+	over atomic.Pointer[func(*flows.Flow)] // is told of each connection that has ended (liveClient.brought)
 
 	mu   sync.Mutex
 	seen map[uint64]*seenFlow // what the last look had, by flowView.ID
@@ -84,6 +87,11 @@ func newFlowsView(own ...netip.Addr) *flowsView {
 			v.own = append(v.own, a)
 		}
 	}
+	v.book.Ended = func(f *flows.Flow) {
+		if over := v.over.Load(); over != nil {
+			(*over)(f)
+		}
+	}
 	// A connection that comes to nothing is over before the next look: whose
 	// it is, is found out as it opens.
 	v.book.Opened = func(f *flows.Flow) {
@@ -128,6 +136,9 @@ func (v *flowsView) name(addr netip.Addr) (name, site string) {
 	return v.desk.NameOf(addr)
 }
 
+// booked is where the context of a connection has its *flows.Flow.
+type booked struct{}
+
 // bookedDialer keeps the book of the connections it opens.
 type bookedDialer struct {
 	netstack.Dialer
@@ -144,15 +155,18 @@ func (a *appsRouter) beside(k flowKey) flows.Way {
 
 var errRefused = errors.New("a rule has it go nowhere")
 
-// refused has it be seen that k is let go nowhere, by w.
-func (v *flowsView) refused(k flowKey, w approute.Way, apps *appsRouter) {
+// refused has it be seen that k, for name if that is known, is let go nowhere, by w.
+func (v *flowsView) refused(k flowKey, name string, w approute.Way, apps *appsRouter) {
 	if v == nil {
 		return
 	}
 	var of procmatch.Process
-	name, why := "", errRefused
+	why := errRefused
 	if apps != nil {
-		of, name = apps.router.Load().Is(k)
+		var said string
+		if of, said = apps.router.Load().Is(k); name == "" {
+			name = said
+		}
 	}
 	if name == "" {
 		name, _ = v.name(k.Dst.Addr())
@@ -176,7 +190,7 @@ func (d bookedDialer) DialContext(ctx context.Context, network, addr string) (ne
 	}
 	k := flowKey{UDP: network[0] == 'u', Src: d.from(ctx), Dst: netip.AddrPortFrom(dst.Unmap(), uint16(pn))}
 	f := d.view.book.Open(k.UDP, k.Src, k.Dst, host, d.way(k))
-	c, err := d.Dialer.DialContext(ctx, network, addr)
+	c, err := d.Dialer.DialContext(context.WithValue(ctx, booked{}, f), network, addr)
 	if err != nil {
 		f.End(err)
 		return nil, err
@@ -240,10 +254,11 @@ func (v *flowsView) look(carried []packets, inUse string) []flowView {
 		}
 		s := v.seen[f.ID]
 		if s == nil {
-			s = &seenFlow{since: now, name: host}
-			if s.name == "" {
-				s.name, s.site = v.name(dst.Addr())
-			}
+			s = &seenFlow{since: now}
+			s.name, s.site = v.name(dst.Addr())
+		}
+		if host != "" && host != s.name { // it may have said so since the last look
+			s.name, s.site = host, ""
 		}
 		if !began.IsZero() {
 			s.since = began
@@ -275,7 +290,8 @@ func (v *flowsView) look(carried []packets, inUse string) []flowView {
 		if p, ok := whose(f.UDP, f.Src); ok && f.Problem() == "" {
 			proc = p
 		}
-		add(f.UDP, f.Src, f.Dst, f.Host, f.Began, proc, flowView{Exit: f.Way.Exit, Lane: f.Way.Lane, By: f.Way.By, Line: f.Way.Line, Refused: f.Refused,
+		host, way := f.To()
+		add(f.UDP, f.Src, f.Dst, host, f.Began, proc, flowView{Exit: way.Exit, Lane: way.Lane, By: way.By, Line: way.Line, Refused: f.Refused,
 			Counted: true, Up: up, Down: down, IdleMS: now.Sub(last).Milliseconds(), Problem: f.Problem()})
 	}
 	for _, c := range carried {

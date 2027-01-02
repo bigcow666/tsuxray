@@ -155,6 +155,8 @@ const Map<String, String> ja = {
   'Starting': '起動中',
   'Restart service': '再起動',
   'Stop service': '運行停止',
+  'Stop service?': '運行を停止しますか？',
+  'This closes the tunnel.': 'トンネルを閉じます。',
   'Line colour': 'ラインカラー',
   'Day': 'ライト',
   'Night': 'ダーク',
@@ -168,6 +170,9 @@ const Map<String, String> ja = {
   'Show': '表示',
   'Run at startup': 'ログイン時に起動',
   'Quit': '終了',
+  'Quit yamabiko?': 'yamabiko を終了しますか？',
+  'This closes the tunnel. To keep it running, close the window instead.':
+      'トンネルも閉じます。動かしたままにするには、ウィンドウだけを閉じてください。',
   'Saved. yamabiko takes its settings when it starts.':
       '保存しました。設定は yamabiko の起動時に反映されます。',
   'Saved.': '保存しました。',
@@ -186,6 +191,9 @@ const Map<String, String> ja = {
 
   // The service page.
   'Service stopped': '運行停止中',
+  'Status not available': '運行情報を取得できません',
+  'The VPN is on and does not answer. Turn it off and on again.':
+      'VPN はオンですが、応答がありません。一度オフにしてから、もう一度オンにしてください。',
   'Stopped': '停止中',
   'The system ended the VPN, most likely for the memory it took.':
       'システムが VPN を終了しました。メモリの使いすぎが原因と考えられます。',
@@ -311,6 +319,8 @@ const Map<String, String> ja = {
   'questions': '件',
   '{n} sorted by a probe': 'うちプローブで判定 {n} 件',
   '{n} IPv6 questions answered empty': 'IPv6 の問い合わせ {n} 件に空の応答',
+  'Another DNS on this machine had a wrong address for {name} ({addr}). It opens at the right one. {n} so far':
+      'この端末の別の DNS が {name} に誤ったアドレス（{addr}）を返していました。正しいアドレスで開きます。これまでに {n} 件',
   'Probes': 'プローブ',
   '{n} names sorted with their site · {checked} answers checked, {corrected} corrected':
       'サイトに合わせて振り分け {n} 件 · 応答の再確認 {checked} 件、訂正 {corrected} 件',
@@ -319,6 +329,7 @@ const Map<String, String> ja = {
   '{out} out, {in} in, {failed} failed': 'トンネル外 {out}、トンネル内 {in}、失敗 {failed}',
   '{out} out, {in} in': 'トンネル外 {out}、トンネル内 {in}',
   'nothing found': '見つかりません',
+  'Choose': '選択',
   'Choose which way it goes': '行き先を選ぶ',
   '{name} and all under it': '{name} とその配下すべて',
   'Suffix': 'サフィックス',
@@ -485,14 +496,15 @@ const Map<String, String> ja = {
   'unchanged': '変更なし',
   'the pre-shared key': '事前共有キー',
   'What stays off the tunnel': 'トンネルを通さないもの',
-  'Home country': '国内とみなす国',
+  'Name or code': '名称またはコード',
+  'Home country': '国内とみなす国・地域',
   'The networks registered to it are kept off the tunnel, and names are sorted as for a client there.':
       'その国に登録されたネットワークはトンネルを通さず、名前はその国のクライアントとして振り分けます。',
   'IPv6': 'IPv6',
   'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, this machine needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
       '拒否すると、アプリは IPv4 に切り替わり、トンネルを迂回する通信はなくなります。任せると、IPv6 は yamabiko がないときと同じように出ていきます。トンネル経由にする場合は、この端末の IPv4 アドレスの後ろに IPv6 アドレス（サーバーがクライアントに割り当てるネットワークのもの）を書きます。直結するものは IPv4 で通ります。',
-  'Refused while the tunnel is up': 'トンネル稼働中は拒否',
-  'Left to the network': 'ネットワークに任せる',
+  'Refused': '拒否',
+  'Left alone': 'ネットワークに任せる',
   'Through the tunnel': 'トンネル経由',
   'Networks that go direct as well': 'ほかに直結するネットワーク',
   'A home network or an office, for example.': '自宅や職場のネットワークなど。',
@@ -511,7 +523,7 @@ const Map<String, String> ja = {
   'On': 'オン',
   'Off': 'オフ',
   'Categories are from': 'カテゴリの取得元',
-  'Country': '国',
+  'Country': '国・地域',
   'Device': '端末',
   'In Lua, true of the connections it is about. Or a file, as office.lua.':
       'Lua の式で、対象の接続のとき真になるものです。office.lua のようなファイル名でもかまいません。',
@@ -552,10 +564,10 @@ const Map<String, String> ja = {
       '{what} はネットワークではありません。203.0.113.0/24 のように書きます。',
   '{what} is not the address of a device, as 192.168.1.50 is.':
       '{what} は端末のアドレスではありません。192.168.1.50 のように書きます。',
-  'A name for a server that rules go by, or for the nearest of several.':
-      'ルールで使うサーバーの名前です。複数なら最も近いものを使います。',
-  'A name for a server that rules go by, or for the nearest of several. It needs servers and the adapter.':
-      'ルールで使うサーバーの名前です。複数なら最も近いものを使います。サーバーとアダプターが必要です。',
+  'A name for a server that rules go by. Of several it is the nearest, or they share what goes there.':
+      'ルールで使うサーバーの名前です。複数なら最も近いものを使うか、全体で分担します。',
+  'A name for a server that rules go by. Of several it is the nearest, or they share what goes there. It needs servers and the adapter.':
+      'ルールで使うサーバーの名前です。複数なら最も近いものを使うか、全体で分担します。サーバーとアダプターが必要です。',
   'It is not a rule.': 'ルールではありません。',
   '{name} cannot name a lane.': '{name} は支線の名前にできません。',
   'A lane\'s name has letters, digits, - and _, 32 at most.':
@@ -678,7 +690,7 @@ const Map<String, String> ja = {
       'アダプターにリゾルバーを設定すると、トンネル経由で問い合わせます。',
   'The usual ones': '既定のもの',
   'These': '指定する',
-  'The system\'s, left as they are': 'システムの設定のまま',
+  'The system\'s': 'システムの設定',
   'Sorting names': 'ドメイン名の振り分け',
   'Sort names': 'ドメイン名で振り分ける',
   'Off: by address alone.': 'オフの場合はアドレスだけで振り分けます。',
@@ -769,12 +781,11 @@ const Map<String, String> ja = {
   'It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s anti-cheat may refuse its driver.':
       'WinDivert の 2 つのファイルを yamabiko.exe と同じフォルダーに置く必要があります。ゲームのアンチチートがそのドライバーを拒むことがあります。',
   'Fake-TCP': 'fake-TCP',
-  'UDP, or fake-TCP where it is faster': 'UDP、速ければ fake-TCP',
+  'The faster of both': '速いほう',
   'A server from 312.25 on follows it.': 'サーバーが合わせます（312.25 以降）。',
   'Each datagram begins': '各データグラムの先頭',
-  'As suits the connection': '接続に合わせる',
-  'With nothing fixed': '固定の内容なし',
-  'As a TLS record': 'TLS レコード風',
+  'Nothing fixed': '固定の内容なし',
+  'A TLS record': 'TLS レコード',
   'As a visit to a site': 'サイトの閲覧に見せる',
   'None': 'なし',
   'Site': 'サイト',
@@ -796,6 +807,25 @@ const Map<String, String> ja = {
   'From fresh source ports, with a handshake of its own; connections go on across it. Empty: 15 minutes for one that looks like a visit to a site, never for another. 0: never.':
       '新しい送信元ポートと独自のハンドシェイクで作り直します。接続はそのまま続きます。空欄：サイトの閲覧に見せるものは約 15 分、それ以外は切り替えない。0：切り替えない。',
   'When a flow is cut, go on by another': 'フローが切られたら別のフローで続ける',
+  'Have the server begin them where that helps': '効果があればサーバー側から始める',
+  'Some networks end only what begins at your side. The server has to be new.':
+      'こちらから始めたものだけを切るネットワークがあります。新しいサーバーが必要です。',
+  'In at': '入場',
+  '{country}, the nearest': '{country}・最寄り',
+  'The nearest': '最寄りの 1 台',
+  'Shared by site': 'サイトごとに分担',
+  'Shared by connection': '接続ごとに分担',
+  'Lets the rest go first': 'ほかの通信を優先',
+  'By the rules': 'ルール',
+  'Global': 'グローバル',
+  'Global: everything goes by the server in use, whatever the rules say.':
+      'グローバル：ルールに関係なく、すべて使用中のサーバーを通ります。',
+  'All else': 'その他すべて',
+  'Everything': 'すべて',
+  'Closed: no server is known to come out there': '運休中：出口がその国にあるサーバーがありません',
+  'Find out where each server comes out': '各サーバーの出口の場所を調べる',
+  'Asks 1.1.1.1 once through each.': 'サーバーごとに一度、1.1.1.1 に問い合わせます。',
+  'Out at': '出場',
   'Some networks end each after a few dozen packets. Off, the session is made anew.':
       '数十パケットでフローを切るネットワークがあります。オフの場合、切られるとセッションを作り直します。',
   'Keepalive every': 'キープアライブの間隔',
@@ -806,7 +836,6 @@ const Map<String, String> ja = {
   'Some paths drop datagrams of certain sizes.': '経路によっては特定のサイズのデータグラムを破棄します。',
   'Measured': '自動検出',
   'A datagram of a dropped size': '破棄されるサイズのデータグラム',
-  'Whichever costs less': 'コストの小さいほう',
   'Pad it': '詰める',
   'Split it': '分割する',
   'Keep measuring': '測定を続ける',
@@ -854,9 +883,9 @@ const Map<String, String> ja = {
   'Write the path\'s figures to the log every': '経路の数値をログに書く間隔',
   'Loss, delay and what repair did, as a summary. Empty: never.':
       '損失、遅延、修復の結果をまとめて書きます。空欄：書かない。',
-  'seconds': '秒',
-  'minutes': '分',
-  'hours': '時間',
+  's': '秒',
+  'min': '分',
+  'h': '時間',
   'Another server has that name.': '同じ名前のサーバーがあります。',
   'Hide': '隠す',
   'what to call it': '呼び名',
@@ -1076,6 +1105,34 @@ const Map<String, String> ja = {
   'Continue': '続ける',
   'yamabiko is not running. Its configuration is read-only.':
       'yamabiko は停止中です。設定は表示のみです。',
+  // adverts
+  'Adverts': '広告',
+  'Standard': '標準',
+  'Ultra': 'ウルトラ',
+  'Block adverts and trackers': '広告とトラッカーをブロック',
+  'For this device and those that go through it. Ultra also blocks what systems and applications report about their use.':
+      'この端末と、ここを経由する端末が対象です。「ウルトラ」では、システムやアプリが送信する利用状況もブロックします。',
+  'Paused until {time}': '{time} まで一時停止中',
+  'Pause': '一時停止',
+  'Go on': '再開',
+  '{n} minutes': '{n} 分',
+  '1 hour': '1 時間',
+  'Blocked today': '本日のブロック',
+  '{n} times': '{n} 回',
+  'since {time}': '{time} から',
+  'Let through': '許可',
+  'Sites that are not blocked': 'ブロックしないサイト',
+  'Each with all names under it.': '配下のドメインもすべて含みます。',
+  '{n} names, as of {time}': '{n} 件のドメイン、{time} 更新',
+  'not fetched: {why}': '取得できませんでした：{why}',
+  'being fetched': '取得中',
+  'More lists': 'その他の一覧',
+  'An address, or a file beside the configuration: names, hosts, or the forms of AdGuard and dnsmasq.':
+      'URL、または設定ファイルと同じ場所にあるファイル。ドメインのみ、hosts、AdGuard、dnsmasq の形式に対応します。',
+  'Times': '回数',
+  'Show less': '折りたたむ',
+  'Show all {n}': '{n} 件すべて表示',
+  'an advert, by {list} · {entry}': '広告の一覧 {list} · {entry}',
 };
 
 /// The Chinese table (Simplified), key for key what the Japanese one has.
@@ -1092,6 +1149,8 @@ const Map<String, String> zh = {
   'Starting': '正在启动',
   'Restart service': '重新启动',
   'Stop service': '停止运行',
+  'Stop service?': '停止运行？',
+  'This closes the tunnel.': '连接将断开。',
   'Line colour': '线路颜色',
   'Day': '浅色',
   'Night': '深色',
@@ -1105,6 +1164,9 @@ const Map<String, String> zh = {
   'Show': '显示',
   'Run at startup': '开机启动',
   'Quit': '退出',
+  'Quit yamabiko?': '退出 yamabiko？',
+  'This closes the tunnel. To keep it running, close the window instead.':
+      '连接将一并断开。如需继续运行，关闭窗口即可。',
   'Saved. yamabiko takes its settings when it starts.':
       '已保存。设置在 yamabiko 启动时生效。',
   'Saved.': '已保存。',
@@ -1121,6 +1183,9 @@ const Map<String, String> zh = {
   'yamabiko could not be started: {error}': '无法启动 yamabiko：{error}',
   // The service page.
   'Service stopped': '已停止运行',
+  'Status not available': '无法取得运行状况',
+  'The VPN is on and does not answer. Turn it off and on again.':
+      'VPN 已开启，但没有应答。请关闭后重新开启。',
   'Stopped': '已停止',
   'The system ended the VPN, most likely for the memory it took.':
       'VPN 已被系统终止，可能是内存占用超过了系统限制。',
@@ -1243,6 +1308,8 @@ const Map<String, String> zh = {
   'questions': '次查询',
   '{n} sorted by a probe': '其中 {n} 次由探测判定',
   '{n} IPv6 questions answered empty': '{n} 次 IPv6 查询返回空应答',
+  'Another DNS on this machine had a wrong address for {name} ({addr}). It opens at the right one. {n} so far':
+      '这台设备上别的 DNS 给了 {name} 一个错的地址（{addr}），已改为打开正确的。至今 {n} 次',
   'Probes': '探测',
   '{n} names sorted with their site · {checked} answers checked, {corrected} corrected':
       '{n} 个域名随站点分流 · 复查应答 {checked} 次，纠正 {corrected} 次',
@@ -1251,6 +1318,7 @@ const Map<String, String> zh = {
   '{out} out, {in} in, {failed} failed': '隧道外 {out}，隧道内 {in}，失败 {failed}',
   '{out} out, {in} in': '隧道外 {out}，隧道内 {in}',
   'nothing found': '未找到',
+  'Choose': '选择',
   'Choose which way it goes': '选择去向',
   '{name} and all under it': '{name} 及其下所有域名',
   'Suffix': '后缀',
@@ -1412,14 +1480,15 @@ const Map<String, String> zh = {
   'unchanged': '不修改',
   'the pre-shared key': '预共享密钥',
   'What stays off the tunnel': '不经隧道的流量',
-  'Home country': '所在国家',
+  'Name or code': '名称或代码',
+  'Home country': '所在国家/地区',
   'The networks registered to it are kept off the tunnel, and names are sorted as for a client there.':
       '登记在该国的网段不经隧道，域名按该国客户端的解析结果分流。',
   'IPv6': 'IPv6',
   'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, this machine needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
       '拒绝：应用改用 IPv4，没有流量绕过隧道。由本地网络处理：IPv6 直接发出，与未运行 yamabiko 时相同。经隧道：需在本机的 IPv4 地址之后填写一个 IPv6 地址（取自服务端分配给客户端的网段），直连流量仅使用 IPv4。',
-  'Refused while the tunnel is up': '隧道开启时拒绝',
-  'Left to the network': '由本地网络处理',
+  'Refused': '拒绝',
+  'Left alone': '由本地网络处理',
   'Through the tunnel': '经隧道',
   'Networks that go direct as well': '其他直连网段',
   'A home network or an office, for example.': '例如家庭或办公室的网络。',
@@ -1438,7 +1507,7 @@ const Map<String, String> zh = {
   'On': '启用',
   'Off': '停用',
   'Categories are from': '分类文件的网址',
-  'Country': '国家',
+  'Country': '国家/地区',
   'Device': '设备',
   'In Lua, true of the connections it is about. Or a file, as office.lua.':
       '用 Lua 写，对匹配的连接为真。也可以填文件名，例如 office.lua。',
@@ -1478,10 +1547,10 @@ const Map<String, String> zh = {
       '{what} 不是网段，应如 203.0.113.0/24。',
   '{what} is not the address of a device, as 192.168.1.50 is.':
       '{what} 不是设备地址，应如 192.168.1.50。',
-  'A name for a server that rules go by, or for the nearest of several.':
-      '供规则使用的服务器名称；设多台时用最近的一台。',
-  'A name for a server that rules go by, or for the nearest of several. It needs servers and the adapter.':
-      '供规则使用的服务器名称；设多台时用最近的一台。需要已添加服务器，并使用网卡模式。',
+  'A name for a server that rules go by. Of several it is the nearest, or they share what goes there.':
+      '供规则使用的服务器名称；设多台时，用最近的一台，或由它们分担。',
+  'A name for a server that rules go by. Of several it is the nearest, or they share what goes there. It needs servers and the adapter.':
+      '供规则使用的服务器名称；设多台时，用最近的一台，或由它们分担。需要已添加服务器，并使用网卡模式。',
   'It is not a rule.': '不是规则。',
   '{name} cannot name a lane.': '{name} 不能用作分线名称。',
   'A lane\'s name has letters, digits, - and _, 32 at most.':
@@ -1600,7 +1669,7 @@ const Map<String, String> zh = {
       '为网卡设置解析器后，域名经隧道查询。',
   'The usual ones': '常用解析器',
   'These': '指定',
-  'The system\'s, left as they are': '保持系统设置',
+  'The system\'s': '系统设置',
   'Sorting names': '域名分流',
   'Sort names': '按域名分流',
   'Off: by address alone.': '关闭后仅按地址分流。',
@@ -1687,12 +1756,11 @@ const Map<String, String> zh = {
   'It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s anti-cheat may refuse its driver.':
       '需将 WinDivert 的两个文件放入 yamabiko.exe 所在的文件夹；部分游戏的反作弊系统可能拒绝其驱动。',
   'Fake-TCP': 'fake-TCP',
-  'UDP, or fake-TCP where it is faster': 'UDP 或 fake-TCP，取较快者',
+  'The faster of both': '两者中较快的',
   'A server from 312.25 on follows it.': '服务器自动适应（需 312.25 或更新版本）。',
   'Each datagram begins': '每个数据报的开头',
-  'As suits the connection': '随连接而定',
-  'With nothing fixed': '无固定内容',
-  'As a TLS record': '伪装为 TLS 记录',
+  'Nothing fixed': '无固定内容',
+  'A TLS record': 'TLS 记录',
   'As a visit to a site': '伪装为访问网站',
   'None': '无',
   'Site': '网站',
@@ -1713,6 +1781,25 @@ const Map<String, String> zh = {
   'From fresh source ports, with a handshake of its own; connections go on across it. Empty: 15 minutes for one that looks like a visit to a site, never for another. 0: never.':
       '更换源端口并重新握手，已有连接不受影响。留空：伪装为访问网站时约 15 分钟，其他情况不更换。0：不更换。',
   'When a flow is cut, go on by another': '一条流被切断时，换一条继续',
+  'Have the server begin them where that helps': '有用时改由服务器先发起',
+  'Some networks end only what begins at your side. The server has to be new.':
+      '有的网络只切断从你这边发起的。服务器也要是新版。',
+  'In at': '进站',
+  '{country}, the nearest': '{country} · 最近',
+  'The nearest': '走最近的',
+  'Shared by site': '按网站分担',
+  'Shared by connection': '按连接分担',
+  'Lets the rest go first': '让其他先走',
+  'By the rules': '按规则',
+  'Global': '全局',
+  'Global: everything goes by the server in use, whatever the rules say.':
+      '全局：不看规则，全部走使用中的服务器。',
+  'All else': '其余全部',
+  'Everything': '全部',
+  'Closed: no server is known to come out there': '停运：没有出口在该国的服务器',
+  'Find out where each server comes out': '查询各服务器的出口位置',
+  'Asks 1.1.1.1 once through each.': '经每台服务器向 1.1.1.1 查询一次。',
+  'Out at': '出站',
   'Some networks end each after a few dozen packets. Off, the session is made anew.':
       '有的网络让每条流只通过几十个包就切断。关闭后，切断时重建会话。',
   'Keepalive every': '保活间隔',
@@ -1723,7 +1810,6 @@ const Map<String, String> zh = {
   'Some paths drop datagrams of certain sizes.': '部分线路会丢弃特定长度的数据报。',
   'Measured': '自动测定',
   'A datagram of a dropped size': '对被丢弃长度的处理',
-  'Whichever costs less': '自动选择开销较小者',
   'Pad it': '填充',
   'Split it': '拆分',
   'Keep measuring': '持续测量',
@@ -1770,9 +1856,9 @@ const Map<String, String> zh = {
   'Write the path\'s figures to the log every': '线路数据写入日志的间隔',
   'Loss, delay and what repair did, as a summary. Empty: never.':
       '丢包、延迟和修复效果的汇总。留空：不写入。',
-  'seconds': '秒',
-  'minutes': '分钟',
-  'hours': '小时',
+  's': '秒',
+  'min': '分钟',
+  'h': '小时',
   'Another server has that name.': '已有同名的服务器。',
   'Hide': '隐藏',
   'what to call it': '自定义名称',
@@ -1989,4 +2075,32 @@ const Map<String, String> zh = {
   'Continue': '继续',
   'yamabiko is not running. Its configuration is read-only.':
       'yamabiko 未运行，配置只能查看。',
+  // adverts
+  'Adverts': '广告',
+  'Standard': '标准',
+  'Ultra': '极限',
+  'Block adverts and trackers': '拦截广告和跟踪',
+  'For this device and those that go through it. Ultra also blocks what systems and applications report about their use.':
+      '对本机和经由它上网的设备有效。极限还拦截系统和应用上报的使用统计。',
+  'Paused until {time}': '已暂停，至 {time}',
+  'Pause': '暂停',
+  'Go on': '恢复',
+  '{n} minutes': '{n} 分钟',
+  '1 hour': '1 小时',
+  'Blocked today': '今日已拦截',
+  '{n} times': '{n} 次',
+  'since {time}': '自 {time} 起',
+  'Let through': '放行',
+  'Sites that are not blocked': '不拦截的网站',
+  'Each with all names under it.': '包括其下所有域名。',
+  '{n} names, as of {time}': '{n} 个域名，更新于 {time}',
+  'not fetched: {why}': '未能下载：{why}',
+  'being fetched': '正在下载',
+  'More lists': '其他名单',
+  'An address, or a file beside the configuration: names, hosts, or the forms of AdGuard and dnsmasq.':
+      '网址，或配置旁的文件。支持纯域名、hosts、AdGuard 和 dnsmasq 格式。',
+  'Times': '次数',
+  'Show less': '收起',
+  'Show all {n}': '显示全部 {n} 项',
+  'an advert, by {list} · {entry}': '广告名单 {list} · {entry}',
 };

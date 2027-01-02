@@ -37,6 +37,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
+  // The panel ends by leaving the loop, with its window there yet. What the
+  // window still gets to hear is not for a Flutter that is half gone.
+  window.Destroy();
 
   ::CoUninitialize();
   return EXIT_SUCCESS;

@@ -128,16 +128,35 @@ func domesticNow(list []names.Server, out func() (iface, gateway string)) func()
 	}
 }
 
-// nearOf is names.Options.Near for a machine whose own network has asks for its resolvers. A name that the internet is not to
-// have is asked of those of them that are on a home network: one on the internet knows no more of it than another.
-func nearOf(asks func() []names.Server, outside func(ctx context.Context, network, address string) (net.Conn, error)) func(name string) names.Resolver {
-	return func(name string) names.Resolver {
-		if !names.Kept(name) {
+// nearOf is names.Options.Near for a machine whose own network has asks for its resolvers. Those of them that are on a home network are
+// asked for a name that the internet is not to have, for one on the internet knows no more of it than another; and otherwise for no more than
+// what is under the suffix that this network says is its own, and does not exist: whoever runs it may have it say google.com. Another
+// network that it is in and does not go out by, that of a VPN beside this say, is asked for whatever does not exist.
+func nearOf(asks func() []names.Server, outside func(ctx context.Context, network, address string) (net.Conn, error)) func(name string, absent bool) names.Resolver {
+	return func(name string, absent bool) names.Resolver {
+		kept, itself := names.Kept(name), false
+		if !kept && !absent {
 			return nil
 		}
-		return &names.Upstream{Current: func() []names.Server {
-			return slices.DeleteFunc(slices.Clone(asks()), func(s names.Server) bool { return !s.Addr.Addr().IsPrivate() && !s.Addr.Addr().IsLinkLocalUnicast() })
-		}, Dial: outside}
+		var others []netip.Addr
+		for _, n := range netcfg.Networks() {
+			if own := names.Under(name, n.Suffix); !n.Out && (own || absent) {
+				others = append(others, n.Resolvers...)
+			} else if n.Out && own {
+				itself = true
+			}
+		}
+		switch {
+		case len(others) > 0:
+			return &names.Upstream{Servers: plainResolvers(others), Dial: new(net.Dialer).DialContext}
+		case kept || itself:
+			return &names.Upstream{Current: func() []names.Server {
+				return slices.DeleteFunc(slices.Clone(asks()), func(s names.Server) bool {
+					return !itself && !s.Addr.Addr().IsPrivate() && !s.Addr.Addr().IsLinkLocalUnicast()
+				})
+			}, Dial: outside}
+		}
+		return nil
 	}
 }
 

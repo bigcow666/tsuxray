@@ -4,6 +4,7 @@ package yamabiko
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -27,6 +28,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/local"
 	"github.com/AFK-in-RL/tsubasa/metrics"
+	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/news"
 	"github.com/AFK-in-RL/tsubasa/procmatch"
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -241,7 +243,8 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		}
 		return err
 	}
-	status := func() map[string]any {
+	// stands is of the status what a tray shows: the exits, which is used, and whether it has answered.
+	stands := func() map[string]any {
 		active, exits, twins := "", exits, map[string]string(nil)
 		if i := cli.ActiveServer(); i >= 0 && i < len(exits) {
 			active = exits[i]
@@ -250,14 +253,31 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			active = l.ActiveExit()
 			exits, twins = l.all()
 		}
-		m := map[string]any{
-			"active":  active,
-			"version": version.Version,
-			"exits":   exits,
-			"stats":   metrics.Snapshot(cli.Stats(), cli.Hops()),
+		m := map[string]any{"active": active, "exits": exits}
+		if l, ok := cli.(*liveClient); ok && l.Rest() != "" {
+			m["rest"] = l.Rest() // the lane that has all of which no rule says otherwise
 		}
 		if len(twins) > 0 {
 			m["machines"] = twins // the exits of the config that are machines of the network, and their names there
+		}
+		// Until the first session is up: whose, and what came of the last try.
+		if w, ok := cli.(interface {
+			Waiting() (name, problem string, waiting bool)
+		}); ok {
+			if name, problem, waiting := w.Waiting(); waiting {
+				m["waiting"] = map[string]string{"name": name, "problem": problem}
+			}
+		}
+		return m
+	}
+	status := func() map[string]any {
+		m := stands()
+		m["version"], m["stats"] = version.Version, metrics.Snapshot(cli.Stats(), cli.Hops())
+		if eff != nil {
+			m["mode"] = eff.now().Str("route.mode", modeRules)
+		}
+		if serviceRun.user != "" {
+			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
 		}
 		// The streams negotiation, as the phone application reads it:
 		// whether this session carries streams and datagrams on them,
@@ -281,17 +301,6 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			streams["open"] = oc.StreamsOpen()
 		}
 		m["streams"] = streams
-		if serviceRun.user != "" {
-			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
-		}
-		// Until the first session is up: whose, and what came of the last try.
-		if w, ok := cli.(interface {
-			Waiting() (name, problem string, waiting bool)
-		}); ok {
-			if name, problem, waiting := w.Waiting(); waiting {
-				m["waiting"] = map[string]string{"name": name, "problem": problem}
-			}
-		}
 		if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
 			if paths := p.Paths(); len(paths) >= 1 {
 				m["paths"] = pathsJSON(paths)
@@ -320,6 +329,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		}
 		if sv, ok := cli.(interface{ Servers() []serverView }); ok {
 			m["servers"] = sv.Servers() // each client that runs, and its session's paths
+			if l, ok := cli.(*liveClient); ok {
+				if where := l.Where(); len(where) > 0 {
+					m["where"] = where // each exit is entered and comes out, of which that is known
+				}
+			}
 		} else if s := scoreOf(cli); s != nil {
 			m["score"] = s // of the one server a proxy has
 		}
@@ -353,6 +367,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		if !others {
 			return "" // the same rules: nothing to say, nothing disturbed
 		}
+		netcfg.ForgetNames()
 		return "; the rules about names took effect at once"
 	}
 	if apps != nil {
@@ -414,6 +429,34 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 	mux.HandleFunc("/switch", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		// ?mode= has the rules say where things go, or everything go by the server in use, and ?rest= has a lane or a country in
+		// the place of that server. They are settings as any.
+		if mode, rest := r.URL.Query().Get("mode"), r.URL.Query().Get("rest"); mode != "" || rest != "" {
+			configMu.Lock()
+			defer configMu.Unlock()
+			err := editFields(cfgPath, func(f *cfgFields) error {
+				if mode != "" {
+					f.RouteMode = strings.TrimPrefix(mode, modeRules)
+				}
+				f.Active = cmp.Or(rest, f.Active)
+				return nil
+			})
+			d, perr := (*conf.Doc)(nil), err
+			if err == nil {
+				d, perr = conf.ParseFile(cfgPath)
+			}
+			if perr != nil {
+				http.Error(w, perr.Error(), http.StatusBadRequest)
+				return
+			}
+			log.Printf("yamabiko: from the panel: %s%s", strings.TrimSpace(mode+" "+rest), takes(w, d))
+			if elsewhere {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			writeJSON(w, status())
 			return
 		}
 		name := r.URL.Query().Get("exit")
@@ -887,20 +930,20 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 					if n.Look != "" { // the node takes sessions from the look's handshake alone
 						pcfg.Look, pcfg.LookName, pcfg.Obfs, pcfg.TwoKeys = n.Look, n.SNI, false, n.Hello == "browser"
 					}
+					at, err := serverAddr(n.Server) // as the client finds it: the exit that names are asked for by may be gone
+					if err != nil {
+						continue
+					}
 					for range times {
 						var rtt time.Duration
-						var err error
 						if n.Via != "" {
 							// Through its chain, as the client goes: the first relay
 							// under the chain's key, the server under its own.
-							var first *net.UDPAddr
-							if first, err = net.ResolveUDPAddr("udp", n.Server); err == nil {
-								hop := pcfg
-								hop.PSK = pskFor(n.Via)
-								rtt, err = relay.ProbeVia(ctx, first, hop, pcfg)
-							}
+							hop := pcfg
+							hop.PSK = pskFor(n.Via)
+							rtt, err = relay.ProbeVia(ctx, at, hop, pcfg)
 						} else {
-							rtt, err = relay.Probe(ctx, n.Server, pcfg)
+							rtt, err = relay.Probe(ctx, at.String(), pcfg)
 						}
 						if err != nil {
 							break
@@ -924,7 +967,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		writeJSON(w, append(out, theNode.Load().stats()...))
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		if requireGET(w, r) {
+		switch {
+		case !requireGET(w, r):
+		case r.URL.Query().Has("brief"): // it is told of with each packet, and followed all the time
+			answerAfter(w, r, &sessionNews, 0, time.Second, stands)
+		default:
 			answer(w, r, &sessionNews, 0, status)
 		}
 	})
@@ -941,6 +988,36 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		answer(w, r, &desk.News, 0, func() map[string]any {
 			return map[string]any{"enabled": true, "stats": desk.Snapshot(), "recent": desk.Recent()}
 		})
+	})
+	// GET /ads: what has been blocked as an advert today, by which lists, and how these are (adsReport).
+	mux.HandleFunc("GET /ads", func(w http.ResponseWriter, r *http.Request) {
+		if desk == nil {
+			http.Error(w, "the names desk is off", http.StatusNotFound)
+			return
+		}
+		answerAfter(w, r, &desk.News, time.Minute, time.Second, func() map[string]any {
+			d, err := (*conf.Doc)(nil), error(nil)
+			if eff != nil {
+				d = eff.now()
+			} else if d, err = conf.ParseFile(cfgPath); err != nil {
+				return map[string]any{"problem": err.Error()}
+			}
+			return adsReport(d, beside, desk)
+		})
+	})
+	// POST /ads/pause?minutes=N: none is blocked for so long, up to a day; 0: they are again.
+	mux.HandleFunc("POST /ads/pause", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(r.URL.Query().Get("minutes"))
+		if err != nil || n < 0 || n > 24*60 {
+			http.Error(w, "minutes= is a number up to 1440", http.StatusBadRequest)
+			return
+		}
+		names.PauseAds(time.Now().Add(time.Duration(n) * time.Minute))
+		netcfg.ForgetNames()
+		if desk != nil {
+			desk.News.Tell()
+		}
+		writeJSON(w, map[string]int{"minutes": n})
 	})
 	// GET /names/try?name=N: which way a name would go and why, asking nobody.
 	mux.HandleFunc("/names/try", func(w http.ResponseWriter, r *http.Request) {
@@ -1018,7 +1095,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		default:
 			lane := laneOfWay(way)
 			exit = l.exitOf(lane)
-			if on := rs.lanes[lane]; d != nil && len(on) == 1 {
+			if on := rs.lanes[lane]; d != nil && len(on) == 1 && inCountry(on[0]) == "" {
 				exit = on[0]
 			} else if d != nil && len(on) > 1 && !slices.Contains(on, exit) {
 				exit = "" // which is the nearest is known once it runs

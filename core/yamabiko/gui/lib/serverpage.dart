@@ -8,6 +8,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'choosing.dart';
 import 'afar.dart';
 import 'editing.dart';
 import 'flowspage.dart';
@@ -625,20 +626,9 @@ class _ServerSettingsViewState extends State<ServerSettingsView> {
           help: s.fixed.isEmpty ? help : s.fixed,
           control: options == null
               ? _control(s, hint: hint)
-              : SizedBox(
-                  width: 280,
-                  child: DropdownButtonFormField<String>(
-                      key: ValueKey('server:$name#$_loads'),
-                      isExpanded: true,
-                      initialValue: _value(s),
-                      items: [
-                        for (final o in {...options.keys, s.value})
-                          DropdownMenuItem(
-                              value: o,
-                              child: Text(options[o] ?? o,
-                                  overflow: TextOverflow.ellipsis))
-                      ],
-                      onChanged: _canSet(s) ? (v) => _change(s, v!) : null)))
+              : Choice<String>(options, _value(s),
+                  key: ValueKey('server:$name#$_loads'),
+                  onChanged: _canSet(s) ? (v) => _change(s, v) : null))
     ];
   }
 

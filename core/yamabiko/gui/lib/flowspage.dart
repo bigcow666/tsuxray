@@ -7,6 +7,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'asks.dart';
+import 'choosing.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'namespage.dart';
@@ -674,28 +675,17 @@ class _ProgramWay extends StatelessWidget {
             Icon(Icons.arrow_drop_down, size: 16, color: context.inkSoft),
         ]);
     if (onWay == null) return plates;
-    return PopupMenuButton<String>(
-      key: ValueKey('send:$program'),
-      tooltip: tr('Choose which way it goes'),
-      onSelected: onWay,
-      itemBuilder: (context) => [
-        PopupMenuItem(
-            enabled: false,
-            height: 34,
-            child: Text(program,
-                style: TextStyle(fontSize: 12, color: context.inkSoft))),
-        for (final way in {'', ...ways, if (rule != null) rule!})
-          PopupMenuItem(
-              value: way,
-              height: 40,
-              child: Row(children: [
-                Expanded(child: Text(_FlowsViewState._wayWord(way))),
-                if (way == (rule ?? ''))
-                  Icon(Icons.check, size: 16, color: context.lineColor),
-              ])),
-      ],
-      child: plates,
-    );
+    return MenuUnder({
+      for (final way in {'', ...ways, if (rule != null) rule!})
+        way: _FlowsViewState._wayWord(way)
+    }, rule ?? '',
+        key: ValueKey('send:$program'),
+        again: true,
+        about: program,
+        onChanged: onWay,
+        builder: (_, open, show) => Tooltip(
+            message: tr('Choose which way it goes'),
+            child: InkWell(onTap: show, child: plates)));
   }
 }
 

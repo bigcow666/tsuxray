@@ -15,10 +15,11 @@ import (
 // own (hostReply), or a stand-in (stand.go).
 
 const (
-	typeA    = 1
-	typeAAAA = 28
-	typeOPT  = 41
-	classIN  = 1
+	typeA     = 1
+	typeAAAA  = 28
+	typeOPT   = 41
+	typeHTTPS = 65
+	classIN   = 1
 
 	rcodeOK       = 0
 	rcodeServFail = 2
@@ -179,6 +180,13 @@ func reply(query []byte, q question, rcode int) []byte {
 	binary.BigEndian.PutUint16(out[6:], 0) // and nothing else
 	binary.BigEndian.PutUint16(out[8:], 0)
 	binary.BigEndian.PutUint16(out[10:], 0)
+	return out
+}
+
+// questionOf is the message that msg is an answer to.
+func questionOf(msg []byte, q question) []byte {
+	out := reply(msg, q, rcodeOK)
+	binary.BigEndian.PutUint16(out[2:], flagRD)
 	return out
 }
 

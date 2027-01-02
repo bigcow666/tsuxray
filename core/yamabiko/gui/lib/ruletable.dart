@@ -8,6 +8,8 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'choosing.dart';
+import 'countries.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
@@ -199,11 +201,15 @@ class _RuleTableState extends State<RuleTable> {
     _changed();
   }
 
+  static String _what(Rule r) => r.kind == 'country'
+      ? '${countryName(r.what)} ${r.what.toUpperCase()}'
+      : r.what;
+
   List<Rule> get _shown {
     final want = _find.text.trim().toLowerCase();
     return [
       for (final r in _all)
-        if ('${kindWord(r.kind)} ${r.what} ${widget.choices.word(r.way)}'
+        if ('${kindWord(r.kind)} ${_what(r)} ${widget.choices.word(r.way)}'
             .toLowerCase()
             .contains(want))
           r
@@ -362,38 +368,21 @@ class _RuleTableState extends State<RuleTable> {
           child: Field(
               key: ValueKey('try-$key'),
               keyboardType: keyboard,
-              style: const TextStyle(fontSize: 13),
+              // As high as the keys beside it, on a desktop too.
+              style: const TextStyle(fontSize: 13, height: 18 / 13),
               decoration: InputDecoration(
                   isDense: true,
+                  visualDensity: VisualDensity.standard,
                   hintText: hint,
                   contentPadding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
               onChanged: set,
               onFieldSubmitted: (_) => _try()),
         );
-    Widget choice<T>(String key, double width, T now, Map<T, String> words,
-            ValueChanged<T> set) =>
-        SizedBox(
-          width: width,
-          child: DropdownButton<T>(
-              key: ValueKey('try-$key'),
-              isExpanded: true,
-              isDense: true,
-              underline: const SizedBox.shrink(),
-              style: Theme.of(context)
-                  .textTheme
-                  .bodyMedium!
-                  .copyWith(fontSize: 13, color: context.ink),
-              value: now,
-              items: [
-                for (final MapEntry(:key, :value) in words.entries)
-                  DropdownMenuItem(value: key, child: Text(value)),
-              ],
-              onChanged: (v) {
-                setState(() => set(v as T));
-                if (_asked > 0) _try();
-              }),
-        );
+    void Function(T) said<T>(ValueChanged<T> set) => (v) {
+          setState(() => set(v));
+          if (_asked > 0) _try();
+        };
     final to = field('to', tr('name or address'), (v) => _trial.to = v);
     final more = [
       if (widget.choices.kinds.contains('app'))
@@ -402,37 +391,44 @@ class _RuleTableState extends State<RuleTable> {
         field('device', '192.168.1.50', (v) => _trial.device = v, width: 140),
       field('port', '443', (v) => _trial.port = v,
           width: 76, keyboard: TextInputType.number),
-      choice('udp', 64, _trial.udp, const {false: 'TCP', true: 'UDP'},
-          (v) => _trial.udp = v),
+      KeyRow(const {false: 'TCP', true: 'UDP'}, _trial.udp,
+          key: const ValueKey('try-udp'),
+          height: 34,
+          onChanged: said<bool>((v) => _trial.udp = v)),
       if (_timed) ...[
         field('time', '21:30', (v) => _trial.time = v, width: 76),
-        choice(
-            'day',
-            72,
-            _trial.day,
-            [
-              tr('Today'),
-              tr('Mon'),
-              tr('Tue'),
-              tr('Wed'),
-              tr('Thu'),
-              tr('Fri'),
-              tr('Sat'),
-              tr('Sun')
-            ].asMap(),
-            (v) => _trial.day = v),
+        SizedBox(
+          width: 84,
+          height: 34,
+          child: MenuField(
+              [
+                tr('Today'),
+                tr('Mon'),
+                tr('Tue'),
+                tr('Wed'),
+                tr('Thu'),
+                tr('Fri'),
+                tr('Sat'),
+                tr('Sun')
+              ].asMap(),
+              _trial.day,
+              key: const ValueKey('try-day'),
+              padding: const EdgeInsets.fromLTRB(10, 8, 0, 8),
+              onChanged: said<int>((v) => _trial.day = v)),
+        ),
       ],
     ];
     final ask = FilledButton.tonal(
         key: const ValueKey('try'),
         style: FilledButton.styleFrom(
             minimumSize: const Size(0, 34),
+            visualDensity: VisualDensity.standard,
             padding: const EdgeInsets.symmetric(horizontal: 14),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap),
         onPressed: _try,
         child: Text(tr('Try it')));
     // One line where the address has 200 left beside what else there is.
-    final wide = 640 + (widget.gateway ? 148 : 0) + (_timed ? 164 : 0);
+    final wide = 690 + (widget.gateway ? 148 : 0) + (_timed ? 176 : 0);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(
@@ -517,7 +513,7 @@ class _RuleTableState extends State<RuleTable> {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(fontSize: 12, color: on ? context.inkSoft : ink));
-    final what = Text(rule.what,
+    final what = Text(_what(rule),
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: rule.kind == 'lua'
@@ -701,23 +697,14 @@ class _RuleDialogState extends State<RuleDialog> {
     Widget choice(Key key, String label, String now, Iterable<String> all,
             String Function(String) word, ValueChanged<String> set,
             {String? help}) =>
-        DropdownButtonFormField<String>(
+        MenuField({
+          for (final one in {...all, now}) one: word(one)
+        }, now,
             key: key,
-            initialValue: now,
-            isExpanded: true,
-            decoration: InputDecoration(
-                isDense: true,
-                labelText: label,
-                helperText: help,
-                helperMaxLines: 3),
-            items: [
-              for (final one in {...all, now})
-                DropdownMenuItem(
-                    value: one,
-                    child: Text(word(one), overflow: TextOverflow.ellipsis))
-            ],
+            label: label,
+            help: help,
             onChanged: (v) => setState(() {
-                  set(v!);
+                  set(v);
                   _why = null;
                 }));
     final help = kindHelp(_kind, _way);
@@ -738,24 +725,33 @@ class _RuleDialogState extends State<RuleDialog> {
                   if (!c.ways(v).contains(_way)) _way = 'direct';
                 }),
                 const SizedBox(height: 14),
-                Field(
-                    key: const ValueKey('rule-what'),
-                    controller: _what,
-                    autofocus: widget.rule == null,
-                    minLines: _kind == 'lua' ? 2 : 1,
-                    maxLines: _kind == 'lua' ? 6 : 1,
-                    style: _kind == 'lua' ? mono.copyWith(fontSize: 13) : null,
-                    decoration: InputDecoration(
-                        isDense: true,
-                        hintText: kindHint(_kind, _way),
-                        helperText: help.isEmpty ? null : help,
-                        helperMaxLines: 3,
-                        errorText: _why,
-                        errorMaxLines: 4),
-                    onChanged: (_) {
-                      if (_why != null) setState(() => _why = null);
-                    },
-                    onFieldSubmitted: (_) => _done()),
+                if (_kind == 'country')
+                  CountryField(_what.text,
+                      key: const ValueKey('rule-what'),
+                      none: false,
+                      title: tr('Country'),
+                      help: help,
+                      onChanged: (v) => setState(() => _what.text = v))
+                else
+                  Field(
+                      key: const ValueKey('rule-what'),
+                      controller: _what,
+                      autofocus: widget.rule == null,
+                      minLines: _kind == 'lua' ? 2 : 1,
+                      maxLines: _kind == 'lua' ? 6 : 1,
+                      style:
+                          _kind == 'lua' ? mono.copyWith(fontSize: 13) : null,
+                      decoration: InputDecoration(
+                          isDense: true,
+                          hintText: kindHint(_kind, _way),
+                          helperText: help.isEmpty ? null : help,
+                          helperMaxLines: 3,
+                          errorText: _why,
+                          errorMaxLines: 4),
+                      onChanged: (_) {
+                        if (_why != null) setState(() => _why = null);
+                      },
+                      onFieldSubmitted: (_) => _done()),
                 if (_kind == 'lua') ...[
                   const SizedBox(height: 10),
                   Wrap(spacing: 5, runSpacing: 5, children: [

@@ -56,6 +56,57 @@ var tunIO atomic.Pointer[androidPacketIO]
 
 var tunRouter atomic.Pointer[androidRouter]
 
+// tunGeneration counts tunnel runs in this process (3913 old-flow
+// cleanup). Every flow a run places or ends is tagged with its
+// generation; stopping the run (tunnel restart, node switch, manual
+// disconnect) clears that whole generation before the adapter
+// closes, so applications' pooled sockets die then and there
+// instead of being reused stale into the next run. A fresh process
+// starts again at one with empty tables, where the routers' orphan
+// rule resets the previous process's sockets on their next packet.
+// Each Android identity (main/clone, formal/coexist) is its own
+// process with its own counter and tables, so generations never
+// cross identities.
+var tunGeneration atomic.Uint64
+
+// flowClearer is a netstack engine's old-flow clearing (3913).
+type flowClearer interface {
+	ClearFlows(gen uint64, idleBefore time.Time) (tcp, udp int)
+	PendingOut() int
+}
+
+// ClearStaleFlows is the screen-wake half of the 3913 cleanup: flows
+// idle for at least idle are reset (TCP) or dropped (UDP) in both
+// engines and both routers, for every application; recently active
+// flows are untouched, so waking the phone never cuts a live
+// connection. The shell calls it once per wake after a real screen
+// off; nothing polls and nothing is held resident for it. It reports
+// the TCP and UDP flows the engines took and the placements the
+// routers took out of service.
+func ClearStaleFlows(idle time.Duration) (tcp, udp, placed int) {
+	r := tunRouter.Load()
+	if r == nil {
+		return 0, 0, 0
+	}
+	idleBefore := r.now().Add(-idle)
+	if fc, ok := r.direct.(flowClearer); ok {
+		t, u := fc.ClearFlows(0, idleBefore)
+		tcp, udp = tcp+t, udp+u
+	}
+	if r.streams != nil {
+		if fc, ok := r.streams.engine.(flowClearer); ok {
+			t, u := fc.ClearFlows(0, idleBefore)
+			tcp, udp = tcp+t, udp+u
+		}
+		placed += r.streams.clearStaleFlows(idleBefore)
+	}
+	t, u := r.clearStaleFlows(idleBefore)
+	placed += t + u
+	log.Printf("yamabiko: 旧流清理(熄屏唤醒, 闲置>=%s): 引擎 tcp %d 已 RST/udp %d, 路由放置 %d 条清出; 活跃流不动",
+		idle, tcp, udp, placed)
+	return tcp, udp, placed
+}
+
 // androidConfigPath is where the application keeps the configuration
 // file it handed RunAndroidTun as text, told by SetAndroidConfigPath
 // before the run. Only the control socket is named beside it (see
@@ -217,6 +268,8 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	defer tunIO.CompareAndSwap(io, nil)
 	ipv6Mode, _ := parseRouteIPv6(doc.Str("route.ipv6", "")) // validated by prepare
 	router := newAndroidRouter(mode, ipv6Mode, androidDirectRanges(doc), manual, smart, io.writeBack)
+	gen := tunGeneration.Add(1)
+	router.gen = gen
 	router.pureV6 = doc.Bool("android.pure-v6", false)
 	// The effective split, in the log where a diagnosis reads it:
 	// mode and route.ipv6 as the core actually runs them, plus
@@ -266,6 +319,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	// engine) so a disconnect can be read after the fact; the router
 	// names destinations from the DNS answers it has seen.
 	directEngine.SetConnLog("direct", router.nameOf)
+	directEngine.SetGeneration(gen)
 	router.direct = directEngine
 
 	// New TCP connections bound for the tunnel go as streams when the exit
@@ -280,6 +334,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	var streamEngine *netstack.Engine
 	{
 		streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
+		streams.gen = gen
 		streams.http3, streams.toApps = http3, out // official VN when false; paste true allows
 		streams.onVN = func(dst netip.Addr) { router.logRefusal("VN", dst) }
 		if !router.pureV6 {
@@ -313,6 +368,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 				return fmt.Errorf("stream engine: %w", err)
 			}
 			streamEngine.SetConnLog("stream", router.nameOf)
+			streamEngine.SetGeneration(gen)
 			streams.engine = streamEngine
 			// The gVisor streamEngine handles every stream flow,
 			// as upstream, at the official TUN MTU 1380 as at any other MTU.
@@ -371,6 +427,40 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 
 	cleanup := func() {
 		updSocks.closeAll()
+		// 3913: clear this run's whole generation while the engines'
+		// output pumps still run and the adapter is still open, so
+		// the resets reach the applications' pooled sockets before
+		// the TUN closes. Cancelling ctx first (the old order) could
+		// stop the pumps with resets still queued, leaving pooled
+		// sockets alive to be reused stale into the next run — the
+		// restart/node-switch half of the stale-pool slowness. The
+		// drain wait is bounded and happens only on the way out.
+		{
+			tcp, udp := directEngine.ClearFlows(gen, time.Time{})
+			placed := router.clearGenerationFlows(gen)
+			if streamEngine != nil {
+				t, u := streamEngine.ClearFlows(gen, time.Time{})
+				tcp, udp = tcp+t, udp+u
+			}
+			if router.streams != nil {
+				placed += router.streams.clearGenerationFlows(gen)
+			}
+			if tcp+udp+placed > 0 {
+				deadline := time.Now().Add(200 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					pending := directEngine.PendingOut()
+					if streamEngine != nil {
+						pending += streamEngine.PendingOut()
+					}
+					if pending == 0 {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				log.Printf("yamabiko: 旧流清理(隧道重启/切节点, 代次 %d): 引擎 tcp %d 已 RST/udp %d, 路由放置 %d 条清出",
+					gen, tcp, udp, placed)
+			}
+		}
 		stop()
 		if w, ok := client.(interface{ Wait() }); ok {
 			w.Wait()

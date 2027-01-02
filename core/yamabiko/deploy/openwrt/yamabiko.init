@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# yamabiko on a router with OpenWrt (deploy/yamabiko-openwrt.md). This goes to
+# yamabiko on a router with OpenWrt (docs/openwrt.md). This goes to
 # /etc/init.d/yamabiko, the program to /usr/bin, its configuration to /etc/tsubasa/yamabiko.toml.
 
 USE_PROCD=1

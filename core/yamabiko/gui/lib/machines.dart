@@ -5,7 +5,9 @@
 
 import 'dart:math';
 
+import 'countries.dart';
 import 'l10n.dart';
+import 'whereabouts.dart';
 
 /// What the names of the network's machines end in, where an exit is one.
 const insideSuffix = '.internal';
@@ -23,6 +25,15 @@ const insideSuffix = '.internal';
 String exitInside(String name, [String by = '']) =>
     '${by.isEmpty ? '' : '$by>'}$name$insideSuffix';
 
+/// What stands for all exits that come out in a country, as the configuration
+/// has it: country:jp.
+String exitsIn(String code) => 'country:${code.toLowerCase()}';
+
+/// The code of the country that [exit] stands for the exits of; null for one.
+String? countryOf(String exit) => exit.toLowerCase().startsWith('country:')
+    ? exit.toLowerCase().substring(8)
+    : null;
+
 /// The exits a yamabiko has, each once. One of its configuration may be a
 /// machine of the network as well: [machines] has its name there. Its own name
 /// is for the way its link says then, and NAME.internal for whichever way the
@@ -30,7 +41,17 @@ String exitInside(String name, [String by = '']) =>
 class Exits {
   final List<String> all;
   final Map<String, String> machines;
-  const Exits([this.all = const [], this.machines = const {}]);
+
+  /// Where each is entered and comes out, of which that is known.
+  final Map<String, Whereabouts> where;
+  const Exits(
+      [this.all = const [], this.machines = const {}, this.where = const {}]);
+
+  /// What stands for all that come out in a country, for each in which one
+  /// does.
+  List<String> get countries => [
+        for (final cc in {for (final w in where.values) w.out}) exitsIn(cc)
+      ]..sort();
 
   /// The one of them that an exit is, however it is reached.
   String plain(String exit) {
@@ -58,6 +79,9 @@ class Exits {
   /// An exit as it is said in a sentence.
   String words(String exit) {
     if (exit.isEmpty) return tr('Direct');
+    if (countryOf(exit) case final cc?) {
+      return tr('{country}, the nearest', {'country': countryName(cc)});
+    }
     final one = plain(exit), by = insideExit(exit)?.$2 ?? '';
     final name = one.contains('=') ? one.substring(0, one.indexOf('=')) : one;
     return by.isNotEmpty

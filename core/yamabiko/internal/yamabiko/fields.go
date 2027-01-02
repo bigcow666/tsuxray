@@ -30,6 +30,11 @@ type fieldDefaults struct {
 	// is about without a lane or an exit.
 	Kinds []string `json:"kinds"`
 	Ways  []string `json:"ways"`
+	// By is the words by which a lane of several is dealt out (deal), and Goes those that say when it goes.
+	By   []string `json:"by"`
+	Goes []string `json:"goes"`
+	// AdsLevels is what ads.level can be.
+	AdsLevels []string `json:"ads_levels"`
 }
 
 // cfgFields is the structured, GUI-friendly view of a yamabiko config. The
@@ -93,6 +98,7 @@ type cfgFields struct {
 	// the defaults, and an empty list leaves the system's DNS alone, so the two
 	// must stay apart on the way through the form.
 	RouteIPv6 string   `json:"route_ipv6"`
+	RouteAuto *bool    `json:"route_auto,omitempty"` // whether yamabiko sets routes (setsRoutes)
 	DNS       []string `json:"dns"`
 	// RouteSplit is route.split, read where the adapter is the system's;
 	// absent stays absent.
@@ -103,14 +109,21 @@ type cfgFields struct {
 	// RouteGeosite is route.geosite, where the file is had from that geosite rules are of; "": where they
 	// are kept (names.Categories).
 	RouteGeosite string `json:"route_geosite,omitempty"`
-	Control      string `json:"control"`
-	Metrics      string `json:"metrics"`
-	Reorder      bool   `json:"reorder"`
-	ReorderHold  string `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
-	ReorderDepth int    `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
-	Paths        int    `json:"paths"`
-	RenewFlows   *bool  `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
-	AppsSmartDNS string `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
+	// AdsLevel is ads.level, "off", "standard" or "ultra", AdsLists more lists, and AdsAllow what is open all the same.
+	AdsLevel     string   `json:"ads_level,omitempty"`
+	AdsLists     []string `json:"ads_lists,omitempty"`
+	AdsAllow     []string `json:"ads_allow,omitempty"`
+	RouteMode    string   `json:"route_mode,omitempty"` // route.mode: "global" has everything go by the server in use, whatever the rules say
+	Control      string   `json:"control"`
+	Metrics      string   `json:"metrics"`
+	Reorder      bool     `json:"reorder"`
+	ReorderHold  string   `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
+	ReorderDepth int      `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
+	Paths        int      `json:"paths"`
+	RenewFlows   *bool    `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
+	AskWhere     *bool    `json:"ask_where,omitempty"`      // whether a page is asked for through each exit, that says where it comes out
+	Knock        *bool    `json:"knock,omitempty"`          // whether the server begins flows where those begun here are cut (knock.go in relay)
+	AppsSmartDNS string   `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
 	// The names desk ([names]). Absent fields leave the key out of the file,
 	// so that its default holds; a client that does not know them does not
 	// turn the desk off by leaving them out.
@@ -139,11 +152,12 @@ type cfgFields struct {
 	MeshFind       *bool    `json:"mesh_find,omitempty"`
 	// [android]: the Android TUN split; absent stays absent, so the
 	// defaults (split, no manual rules) hold.
-	AndroidMode   string   `json:"android_mode,omitempty"`
-	AndroidRules  []string `json:"android_rules,omitempty"`
-	AndroidSmart  string   `json:"android_smart_domains,omitempty"`
-	AndroidDirect string   `json:"android_direct_domains,omitempty"`
-	AndroidPureV6 *bool    `json:"android_pure_v6,omitempty"`
+	AndroidMode        string   `json:"android_mode,omitempty"`
+	AndroidRules       []string `json:"android_rules,omitempty"`
+	AndroidSmart       string   `json:"android_smart_domains,omitempty"`
+	AndroidDirect      string   `json:"android_direct_domains,omitempty"`
+	AndroidPureV6      *bool    `json:"android_pure_v6,omitempty"`
+	AndroidRingSegment *int     `json:"android_ring_segment,omitempty"`
 	// The subscription the nodes were last fetched from: its address, when
 	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
 	// update replaces; nodes added by hand are not among them and stay.
@@ -192,85 +206,96 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 			RouteGeosite:  names.Categories,
 			Kinds:         ruleKinds(),
 			Ways:          ways,
+			By:            []string{bySite, byConnection},
+			Goes:          []string{goesLast},
+			AdsLevels:     []string{adsOff, "standard", "ultra"},
 		},
-		Active:         d.Str("active", ""),
-		TunAddr:        d.Str("tun-addr", ""),
-		LetIn:          boolField(d, "let-in"),
-		Tun:            d.Str("tun", "yamabiko0"),
-		TunMTU:         tunMTU(d),
-		MTU:            d.Int("mtu", 1452),
-		MaxRate:        d.Str("max-rate", ""),
-		ConnWindow:     d.Str("conn-window", ""),
-		Transport:      configTransport(d),
-		Mode:           d.Str("mode", ""),
-		SocksListen:    d.Str("socks-listen", ""),
-		Window:         d.Str("window", "auto"),
-		Policy:         d.Str("policy", "auto"),
-		Calibrate:      d.Bool("calibrate", true),
-		PMTU:           d.Bool("pmtu", true),
-		Keepalive:      d.Str("keepalive", "15s"),
-		Hop:            d.Str("hop", ""),
-		Report:         d.Str("report", ""),
-		Autotune:       d.Str("autotune", ""),
-		Verbose:        d.Bool("verbose", false),
-		FECEnabled:     d.Bool("fec.enabled", false),
-		FECGen:         d.Int("fec.gen", 16),
-		FECMin:         d.Int("fec.min", 0),
-		FECTarget:      d.Float("fec.target", 0),
-		FECHARQ:        d.Bool("fec.harq", true),
-		CCEnabled:      d.Bool("cc.enabled", false),
-		ObfsEnabled:    d.Bool("obfs.enabled", false),
-		ObfsPrefix:     d.Str("obfs.prefix", ""),
-		Look:           lookField(d),
-		LookName:       strings.TrimSpace(d.Str("look-name", "")),
-		ServerPorts:    serverPorts(d),
-		Domestic:       home,
-		Direct:         d.Strs("route.direct"),
-		RouteRules:     ruleLines(d),
-		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
-		RouteSplit:     d.Str("route.split", ""),
-		RouteRefresh:   d.Str("route.refresh", ""),
-		RouteGeosite:   d.Str("route.geosite", ""),
-		DNS:            dnsField(d),
-		Control:        d.Str("control", ""),
-		Metrics:        d.Str("metrics", ""),
-		Reorder:        d.Bool("reorder", true),
-		ReorderHold:    d.Str("reorder-hold", ""),
-		ReorderDepth:   d.Int("reorder-depth", 0),
-		Paths:          d.Int("paths", 1),
-		RenewFlows:     boolField(d, "renew-flows"),
-		AppsSmartDNS:   proxyDNSField(d),
-		NamesEnabled:   boolField(d, "names.enabled"),
-		NamesAuto:      boolField(d, "names.auto"),
-		NamesRemember:  boolField(d, "names.remember"),
-		NamesAtOnce:    boolField(d, "names.at-once"),
-		NamesDomestic:  strsField(d, "names.domestic"),
-		NamesProbe:     strsField(d, "names.probe"),
-		NamesSubnet:    d.Str("names.subnet", ""),
-		NamesStale:     d.Str("names.serve-stale", ""),
-		StreamsTCP:     boolField(d, "streams.tcp"),
-		StreamsUDP:     boolField(d, "streams.udp"),
-		StreamsH3:      boolField(d, "streams.http3"),
-		SocksAllow:     strsField(d, "socks.allow"),
-		SocksNoKey:     strsField(d, "socks.no-key"),
-		GatewayEnabled: boolField(d, "gateway.enabled"),
-		GatewayLAN:     strsField(d, "gateway.lan"),
-		MeshDir:        d.Str("mesh.dir", ""),
-		MeshFind:       boolField(d, "mesh.find"),
-		AndroidMode:    d.Str("android.mode", ""),
-		AndroidRules:   strsField(d, "android.rules"),
-		AndroidSmart:   d.Str("android.smart-domains", ""),
-		AndroidDirect:  d.Str("android.direct-domains", ""),
-		AndroidPureV6:  boolField(d, "android.pure-v6"),
-		SubURL:         d.Str("subscription.url", ""),
-		SubUpdated:     d.Str("subscription.updated", ""),
-		SubNodes:       d.Strs("subscription.nodes"),
-		SocksKeys:      socksKeys(d),
-		Lanes:          lanesField(d),
-		controlToken:   d.Str("control-token", ""),
-		viaPassword:    d.Str("via-password", ""),
-		diag:           d.Str("diag", ""),
-		failover:       d.Str("failover", ""),
+		Active:             d.Str("active", ""),
+		TunAddr:            d.Str("tun-addr", ""),
+		LetIn:              boolField(d, "let-in"),
+		Tun:                d.Str("tun", "yamabiko0"),
+		TunMTU:             tunMTU(d),
+		MTU:                d.Int("mtu", 1452),
+		MaxRate:            d.Str("max-rate", ""),
+		ConnWindow:         d.Str("conn-window", ""),
+		Transport:          configTransport(d),
+		Mode:               d.Str("mode", ""),
+		SocksListen:        d.Str("socks-listen", ""),
+		Window:             d.Str("window", "auto"),
+		Policy:             d.Str("policy", "auto"),
+		Calibrate:          d.Bool("calibrate", true),
+		PMTU:               d.Bool("pmtu", true),
+		Keepalive:          d.Str("keepalive", "15s"),
+		Hop:                d.Str("hop", ""),
+		Report:             d.Str("report", ""),
+		Autotune:           d.Str("autotune", ""),
+		Verbose:            d.Bool("verbose", false),
+		FECEnabled:         d.Bool("fec.enabled", false),
+		FECGen:             d.Int("fec.gen", 16),
+		FECMin:             d.Int("fec.min", 0),
+		FECTarget:          d.Float("fec.target", 0),
+		FECHARQ:            d.Bool("fec.harq", true),
+		CCEnabled:          d.Bool("cc.enabled", false),
+		ObfsEnabled:        d.Bool("obfs.enabled", false),
+		ObfsPrefix:         d.Str("obfs.prefix", ""),
+		Look:               lookField(d),
+		LookName:           strings.TrimSpace(d.Str("look-name", "")),
+		ServerPorts:        serverPorts(d),
+		Domestic:           home,
+		Direct:             d.Strs("route.direct"),
+		RouteRules:         ruleLines(d),
+		RouteIPv6:          d.Str("route.ipv6", routeIPv6Block),
+		RouteAuto:          boolField(d, "route.auto"),
+		RouteSplit:         d.Str("route.split", ""),
+		RouteRefresh:       d.Str("route.refresh", ""),
+		RouteGeosite:       d.Str("route.geosite", ""),
+		RouteMode:          d.Str("route.mode", ""),
+		AdsLevel:           d.Str("ads.level", ""),
+		AdsLists:           d.Strs("ads.lists"),
+		AdsAllow:           d.Strs("ads.allow"),
+		DNS:                dnsField(d),
+		Control:            d.Str("control", ""),
+		Metrics:            d.Str("metrics", ""),
+		Reorder:            d.Bool("reorder", true),
+		ReorderHold:        d.Str("reorder-hold", ""),
+		ReorderDepth:       d.Int("reorder-depth", 0),
+		Paths:              d.Int("paths", 1),
+		RenewFlows:         boolField(d, "renew-flows"),
+		AskWhere:           boolField(d, "ask-where"),
+		Knock:              boolField(d, "knock"),
+		AppsSmartDNS:       proxyDNSField(d),
+		NamesEnabled:       boolField(d, "names.enabled"),
+		NamesAuto:          boolField(d, "names.auto"),
+		NamesRemember:      boolField(d, "names.remember"),
+		NamesAtOnce:        boolField(d, "names.at-once"),
+		NamesDomestic:      strsField(d, "names.domestic"),
+		NamesProbe:         strsField(d, "names.probe"),
+		NamesSubnet:        d.Str("names.subnet", ""),
+		NamesStale:         d.Str("names.serve-stale", ""),
+		StreamsTCP:         boolField(d, "streams.tcp"),
+		StreamsUDP:         boolField(d, "streams.udp"),
+		StreamsH3:          boolField(d, "streams.http3"),
+		SocksAllow:         strsField(d, "socks.allow"),
+		SocksNoKey:         strsField(d, "socks.no-key"),
+		GatewayEnabled:     boolField(d, "gateway.enabled"),
+		GatewayLAN:         strsField(d, "gateway.lan"),
+		MeshDir:            d.Str("mesh.dir", ""),
+		MeshFind:           boolField(d, "mesh.find"),
+		AndroidMode:        d.Str("android.mode", ""),
+		AndroidRules:       strsField(d, "android.rules"),
+		AndroidSmart:       d.Str("android.smart-domains", ""),
+		AndroidDirect:      d.Str("android.direct-domains", ""),
+		AndroidPureV6:      boolField(d, "android.pure-v6"),
+		AndroidRingSegment: intField(d, "android.ring-segment"),
+		SubURL:             d.Str("subscription.url", ""),
+		SubUpdated:         d.Str("subscription.updated", ""),
+		SubNodes:           d.Strs("subscription.nodes"),
+		SocksKeys:          socksKeys(d),
+		Lanes:              lanesField(d),
+		controlToken:       d.Str("control-token", ""),
+		viaPassword:        d.Str("via-password", ""),
+		diag:               d.Str("diag", ""),
+		failover:           d.Str("failover", ""),
 	}
 }
 
@@ -353,6 +378,14 @@ func boolField(d *conf.Doc, key string) *bool {
 	return &v
 }
 
+func intField(d *conf.Doc, key string) *int {
+	if !d.Has(key) {
+		return nil
+	}
+	v := d.Int(key, 0)
+	return &v
+}
+
 // strsField is a list key that is in the file (never nil then, even empty), or
 // nil when it is not.
 func strsField(d *conf.Doc, key string) []string {
@@ -366,7 +399,7 @@ func strsField(d *conf.Doc, key string) []string {
 // spelled out when the key is absent. Never nil, so a form that sends it back
 // unchanged keeps what it was shown.
 func dnsField(d *conf.Doc) []string {
-	if d.Has("dns") {
+	if d.Has("dns") || !setsRoutes(d) {
 		return append([]string{}, d.Strs("dns")...)
 	}
 	return append([]string{}, defaultDNS...)
@@ -466,6 +499,12 @@ func composeTOML(f cfgFields, password string) string {
 	if f.RenewFlows != nil {
 		fmt.Fprintf(&b, "renew-flows = %v\n", *f.RenewFlows)
 	}
+	if f.AskWhere != nil {
+		fmt.Fprintf(&b, "ask-where = %v\n", *f.AskWhere)
+	}
+	if f.Knock != nil {
+		fmt.Fprintf(&b, "knock = %v\n", *f.Knock)
+	}
 	if f.Keepalive != "" {
 		fmt.Fprintf(&b, "keepalive = %s\n", q(f.Keepalive))
 	}
@@ -522,14 +561,32 @@ func composeTOML(f cfgFields, password string) string {
 	if v := strings.TrimSpace(f.RouteIPv6); v != "" {
 		fmt.Fprintf(&b, "ipv6 = %s\n", q(v))
 	}
+	if f.RouteAuto != nil {
+		fmt.Fprintf(&b, "auto = %v\n", *f.RouteAuto)
+	}
 	if v := strings.TrimSpace(f.RouteRefresh); v != "" {
 		fmt.Fprintf(&b, "refresh = %s\n", q(v))
 	}
 	if v := strings.TrimSpace(f.RouteGeosite); v != "" {
 		fmt.Fprintf(&b, "geosite = %s\n", q(v))
 	}
+	if f.RouteMode != "" {
+		fmt.Fprintf(&b, "mode = %s\n", q(f.RouteMode))
+	}
 	if v := strings.TrimSpace(f.RouteSplit); v != "" {
 		fmt.Fprintf(&b, "split = %s\n", q(v))
+	}
+	if f.AdsLevel != "" || len(f.AdsLists)+len(f.AdsAllow) > 0 {
+		b.WriteString("\n[ads]\n")
+		if f.AdsLevel != "" {
+			fmt.Fprintf(&b, "level = %s\n", q(f.AdsLevel))
+		}
+		if len(f.AdsLists) > 0 {
+			fmt.Fprintf(&b, "lists = %s\n", arr(f.AdsLists))
+		}
+		if len(f.AdsAllow) > 0 {
+			fmt.Fprintf(&b, "allow = %s\n", arr(f.AdsAllow))
+		}
 	}
 	if v := strings.TrimSpace(f.AppsSmartDNS); v != "" {
 		fmt.Fprintf(&b, "\n[apps]\nsmart-dns = %s\n", q(v))
@@ -600,7 +657,7 @@ func composeTOML(f cfgFields, password string) string {
 	if f.MeshDir != "" {
 		fmt.Fprintf(&b, "dir = %s\n", q(f.MeshDir))
 	}
-	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" || strings.TrimSpace(f.AndroidDirect) != "" || f.AndroidPureV6 != nil {
+	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" || strings.TrimSpace(f.AndroidDirect) != "" || f.AndroidPureV6 != nil || f.AndroidRingSegment != nil {
 		b.WriteString("\n[android]\n")
 		if v := strings.TrimSpace(f.AndroidMode); v != "" {
 			fmt.Fprintf(&b, "mode = %s\n", q(v))
@@ -616,6 +673,9 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if f.AndroidPureV6 != nil {
 			fmt.Fprintf(&b, "pure-v6 = %v\n", *f.AndroidPureV6)
+		}
+		if f.AndroidRingSegment != nil {
+			fmt.Fprintf(&b, "ring-segment = %d\n", *f.AndroidRingSegment)
 		}
 	}
 	if len(f.Lanes) > 0 {

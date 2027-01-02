@@ -16,6 +16,9 @@ import (
 //   - for ServeStale after it has run out, at once too, saying it holds 30 seconds (RFC 8767,
 //     section 4), while the question goes on to renew it.
 //
+// That a name has no HTTPS record is such an answer too, for as long as its SOA says. Windows asks for one with each name that it
+// looks up, and waits: to the sites that have none some programs began each connection 50 to 150 ms late, 44 ms from the server.
+//
 // Every address given is still one a resolver gave, and goes to the application after the routes
 // it calls for. One kept too long costs a connection to an address the name has since left, once.
 // Answers of the domestic resolvers, which are near, are not kept. The others are kept across
@@ -77,13 +80,13 @@ func keptTTLs(msg []byte, qend int) (offs []int, least uint32, ok bool) {
 }
 
 // keepLocked keeps msg, the tunnel's answer to q, if it is one worth keeping:
-// a full answer, with records, that says it holds at all.
+// a full answer, with records or that there is no HTTPS one, that says it holds at all.
 func (d *Desk) keepLocked(q question, msg []byte, now time.Time) {
 	if d.opt().ServeStale <= 0 || len(msg) < dnsHeader {
 		return
 	}
 	flags := binary.BigEndian.Uint16(msg[2:])
-	if flags&0xF != rcodeOK || flags&0x0200 != 0 || binary.BigEndian.Uint16(msg[6:]) == 0 {
+	if flags&0xF != rcodeOK || flags&0x0200 != 0 || binary.BigEndian.Uint16(msg[6:]) == 0 && q.Type != typeHTTPS {
 		return
 	}
 	offs, least, ok := keptTTLs(msg, q.end)
@@ -208,7 +211,7 @@ func (d *Desk) fromCache(u datagram, q question, dec Decision, now time.Time) (s
 	}
 	changes := d.learnLocked(now, q.Name, verdict, rule, addrs)
 	d.noteLocked(now, q, dec, addrs, changes)
-	d.enqueue(changes, func() { _ = d.opt().ToApp(pkt) })
+	d.enqueue(changes, func() { d.toApp(pkt) })
 	return true, forward
 }
 

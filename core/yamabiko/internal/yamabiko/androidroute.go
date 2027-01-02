@@ -421,6 +421,7 @@ type dnsKey struct {
 }
 
 type androidRouter struct {
+	gen  uint64 // run generation new flows are tagged with (3913)
 	mode androidMode
 	ipv6 string // route.ipv6: block, direct or tunnel
 	// pureV6 marks an exit with no IPv4 egress (android.pure-v6):
@@ -704,7 +705,7 @@ func (r *androidRouter) tcpOrphan(pkt []byte) (orphan, rst bool) {
 		return false, false
 	}
 	if len(r.flows) < maxFlows {
-		r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now}
+		r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now, gen: r.gen}
 	}
 	r.maybeSweepLocked(now, false) // never a SYN here (see above)
 	return true, flags&tcpRST != 0
@@ -724,7 +725,7 @@ func (r *androidRouter) recordTCPFlow(pkt []byte) {
 		// No flow yet, or only a remembered orphan on this tuple:
 		// this SYN is a fresh connection, not the orphan's.
 		if len(r.flows) < maxFlows || f != nil {
-			r.flows[k] = &flowState{verdict: names.Proxy, last: now}
+			r.flows[k] = &flowState{verdict: names.Proxy, last: now, gen: r.gen}
 		}
 	}
 	r.mu.Unlock()
@@ -1976,13 +1977,13 @@ func (r *androidRouter) orphan6(pkt []byte, dst netip.Addr, verdict names.Verdic
 		// Fresh connection (or a reconnect on a remembered
 		// orphan's tuple): record it and let it through.
 		if len(r.flows) < maxFlows || f != nil {
-			r.flows[k] = &flowState{stream: true, verdict: verdict, last: now}
+			r.flows[k] = &flowState{stream: true, verdict: verdict, last: now, gen: r.gen}
 		}
 		r.mu.Unlock()
 		return false
 	case f == nil:
 		if len(r.flows) < maxFlows {
-			r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now}
+			r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now, gen: r.gen}
 		}
 	case f.verdict == names.Block && f.closing:
 		f.last = now
@@ -2084,7 +2085,7 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 	}
 	verdict := r.verdictLocked(dst, now)
 	if ok {
-		f := &flowState{stream: verdict == names.Direct, verdict: verdict, last: now}
+		f := &flowState{stream: verdict == names.Direct, verdict: verdict, last: now, gen: r.gen}
 		if flags&(tcpFIN|tcpRST) != 0 {
 			f.closing = true
 		}
@@ -2191,6 +2192,68 @@ func (r *androidRouter) sweepLocked(now time.Time) {
 			delete(r.names, a)
 		}
 	}
+}
+
+// clearStaleFlows is the router half of the 3913 screen-wake
+// cleanup: placements idle since before idleBefore are taken out of
+// service for every application, not one named app. A TCP placement
+// becomes an orphan tombstone, so the pooled socket's next data
+// packet is reset in place (tcpOrphan) and the application
+// reconnects, while a fresh SYN on the tuple re-places as usual; a
+// UDP placement is dropped, so the next datagram is placed afresh
+// and dials a new flow. Recently active placements are untouched,
+// and manually blocked placements stay blocked. The engines reset
+// the same flows at their ends (netstack ClearFlows); packet-form
+// flows, which no engine ends, are caught by the tombstone alone.
+// Event-driven only; no timer, no polling.
+func (r *androidRouter) clearStaleFlows(idleBefore time.Time) (tcp, udp int) {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, f := range r.flows {
+		if !f.last.Before(idleBefore) || f.verdict == names.Block {
+			continue
+		}
+		if k.UDP {
+			delete(r.flows, k)
+			udp++
+		} else {
+			f.verdict, f.closing, f.last = names.Block, true, now
+			tcp++
+		}
+	}
+	if tcp+udp > 0 {
+		r.fastValid = false // the fast path must not skip a tombstone
+	}
+	return tcp, udp
+}
+
+// clearGenerationFlows takes every placement of generation gen out
+// of service (3913 tunnel restart / node switch), however fresh:
+// TCP placements tombstone as in clearStaleFlows, UDP placements
+// drop. The next run's router starts empty and its orphan rule
+// covers the same sockets; this makes the clearing explicit and
+// counted at the stop itself, before the adapter closes.
+func (r *androidRouter) clearGenerationFlows(gen uint64) int {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for k, f := range r.flows {
+		if f.gen != gen || f.verdict == names.Block {
+			continue
+		}
+		if k.UDP {
+			delete(r.flows, k)
+		} else {
+			f.verdict, f.closing, f.last = names.Block, true, now
+		}
+		n++
+	}
+	if n > 0 {
+		r.fastValid = false
+	}
+	return n
 }
 
 func (r *androidRouter) toTunnel(pkt []byte) bool {
