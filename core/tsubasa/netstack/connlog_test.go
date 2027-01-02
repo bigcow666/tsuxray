@@ -194,7 +194,7 @@ func TestSpliceStatsFirstEndpoint(t *testing.T) {
 	// App sends, the remote write fails: remote reset.
 	app := newSpliceFake(nil, []byte("hello"))
 	remote := newSpliceFake(reset)
-	r := spliceStats(app, remote, 0, nil, nil)
+	r := spliceStats(app, remote, 0, nil, nil, nil)
 	if r.firstEndpoint != "remote-write" {
 		t.Errorf("remote write failure: firstEndpoint=%q, want remote-write", r.firstEndpoint)
 	}
@@ -205,7 +205,7 @@ func TestSpliceStatsFirstEndpoint(t *testing.T) {
 	// write refused are not counted as delivered down.
 	app = newSpliceFake(reset)
 	remote = newSpliceFake(nil, []byte("hello"))
-	r = spliceStats(app, remote, 0, nil, nil)
+	r = spliceStats(app, remote, 0, nil, nil, nil)
 	if r.firstEndpoint != "app-write" {
 		t.Errorf("app write failure: firstEndpoint=%q, want app-write", r.firstEndpoint)
 	}

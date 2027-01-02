@@ -7,9 +7,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -34,6 +37,9 @@ import (
 //     (link.Credit), and the next stands by when those are spent;
 //   - and any other asks for one of which nothing is known, and carries nothing else meanwhile.
 //
+// Some of those networks count what is begun inside alone. So that the server begins a flow (knock.go) is kept as a site is, under
+// a name of its own, and the first to be tried.
+//
 // None of it is done without a flow that was cut, and none at all with Config.NoRenew.
 const (
 	// A flow that is cut after so many is as good as one that is not: the next one's hello is less than a
@@ -44,6 +50,9 @@ const (
 	// One cut may have been an accident, and was if the next goes on past there. Of the last few the middle counts: some
 	// have the ports of one before them, and are cut sooner than others.
 	cutsBelieved, cutsKept = 2, 5
+	// Those that had carried much (flowGoesOn) end by accident too, all at once when a router is started again: whether that was one is
+	// asked again after a while.
+	manyCutFor = 10 * time.Minute
 	// After fewer than these it is taken for no accident until that is known: another flow finds it out, and what there is to carry
 	// need not stand still a second time for it.
 	cutSoon = 64
@@ -70,6 +79,7 @@ type flowState struct {
 	stock   *pingPong           // what stands by for it and those after it, once that is so
 	rests   bool                // clock-gated: it is cut soon, and another path's is not, which has all there is to carry
 	waiting atomic.Bool         // it has said its hello, and has no answer yet
+	used    bool                // the path goes by it, and it does not only stand by (begins)
 	leaves  atomic.Bool         // another is being opened in its place (nextFlow)
 }
 
@@ -173,6 +183,13 @@ func (c Config) knows(unanswered int) (k known) {
 			k.fresh, k.hopes = append(k.fresh, name), k.hopes || slices.Contains(given, name)
 		}
 	}
+	if c.knocks && k.cut < flowGoesOn && (k.rule || k.feared()) {
+		if _, on := far.On[atPort(byServer, port)]; on {
+			k.on, k.rule = append(k.on, byServer), true // no other is believed to go on for that
+		} else if time.Since(far.Off[atPort(byServer, port)]) > knockAgain {
+			k.fresh = slices.Insert(k.fresh, 0, byServer)
+		}
+	}
 	return k
 }
 
@@ -233,7 +250,14 @@ func (k known) by(site string, is role) choice {
 // stands for them all, as the connections of a page go to several.
 func (c Config) choose(is role, nth, unanswered int) choice {
 	k := c.knows(unanswered)
-	if len(k.on)+len(k.fresh)+len(k.off) > 1 {
+	if is == carries && len(k.fresh) > 0 && k.fresh[0] == byServer {
+		k.fresh = k.fresh[1:] // another finds out: to ask for it takes a round trip, and may be for nothing
+	}
+	n := len(k.on) + len(k.fresh)
+	if is != scouts || slices.Contains(k.off, c.shun) { // else one that is cut is no other: there is nothing to find out about it
+		n += len(k.off)
+	}
+	if n > 1 {
 		for _, of := range []*[]string{&k.on, &k.fresh, &k.off} {
 			*of = slices.DeleteFunc(*of, func(name string) bool { return name == c.shun })
 		}
@@ -256,6 +280,8 @@ func (c Config) choose(is role, nth, unanswered int) choice {
 // roleOf is what a path of l's session is.
 func (k known) roleOf(l *link.Link, path uint8) role {
 	switch {
+	case slices.Contains(k.on, byServer):
+		return carries // there is nothing to find out, and one that comes back is not begun by the server
 	case l.IsApart(path) && l.OnApart():
 		return lone
 	case path != 0 || l.CarriedBeside(path) >= k.beyond():
@@ -265,12 +291,12 @@ func (k known) roleOf(l *link.Link, path uint8) role {
 }
 
 // chooseOn is choose for a path of l's session.
-func (c Config) chooseOn(l *link.Link, path uint8) choice {
+func (c Config) chooseOn(l *link.Link, path uint8, is role) choice {
 	nth := int(path)
 	if !l.PeerAnnounced(crypto.CapElsewhere) {
 		nth = 0 // it stands for one site
 	}
-	return c.choose(c.knows(0).roleOf(l, path), nth, 0)
+	return c.choose(is, nth, 0)
 }
 
 // past is that of what the flow goes by.
@@ -339,6 +365,8 @@ func (f *flowState) lends() {
 	}
 	l.Credit(f.path, credit)
 	switch {
+	case cfg.trial > 0 && f.waiting.Load():
+		l.Mark(f.path, 0, false) // what finds out goes at once, and is to leave room for the answer to the hello
 	case cfg.trial > 0:
 		l.Mark(f.path, cfg.trial, true)
 	case f.rests:
@@ -377,19 +405,27 @@ func (f *flowState) wentOn() bool {
 		return false
 	}
 	if rule := f.cfg.Sites.goesOn(f.cfg.kind, f.cfg.site, f.cfg.to.Port()); rule && f.cfg.limps { // which it is stays here (said)
-		f.cfg.notef("flows to %v that ask for one of the sites go on: on by those", f.to)
+		what := "ask for one of the sites"
+		if f.cfg.site == byServer {
+			what = "the server begins"
+		}
+		f.cfg.notef("flows to %v that %s go on: on by those", f.to, what)
 	}
 	f.cfg.choice = choice{site: f.cfg.site, at: f.cfg.at}
-	f.lends()
+	if f.cfg.serves == 0 { // else another path goes on by it (grant)
+		f.lends()
+	}
 	return true
 }
 
 // begins is for a flow that a path has from here on. asked is what went last on the one before, if that fell silent.
 func (f *flowState) begins(mw *multiWire, asked [][]byte) {
 	f.mu.Lock()
+	f.used, f.cfg.beside = true, nil
 	l, credit, trial := f.link, f.cfg.credit, f.cfg.trial
-	if len(asked) > 0 && l.PeerAnnounced(crypto.CapProbed) {
-		// All that waits would go at once, and if the last was cut this one with it, before there was word of either.
+	if len(asked) > 0 && l.PeerAnnounced(crypto.CapProbed) && !slices.Contains(f.cfg.knows(0).on, f.cfg.site) {
+		// All that waits would go at once, and if the last was cut this one with it, before there was word of either. (One that is known
+		// to go on is not.)
 		f.held = max(l.Carried(f.path), 2*flowLeast)
 	}
 	if trial > 0 && credit > 0 {
@@ -424,6 +460,11 @@ func (c *Client) goOn(l *link.Link, tun wireConn) {
 		if was := f.was.Swap(nil); was != nil {
 			if was.cut {
 				c.wasCut(l, mw, f, was.carried)
+			} else {
+				f.mu.Lock()
+				before := f.before
+				f.mu.Unlock()
+				before.untried(true)
 			}
 			f.told()
 		}
@@ -432,9 +473,13 @@ func (c *Client) goOn(l *link.Link, tun wireConn) {
 		}
 		switch due := l.FlowDue(path); {
 		case due && f.wentOn():
+			c.grant(l, mw, f)
 		case due && !f.stocked():
 			f.mu.Lock()
 			deep := f.cfg.depth(l.HandshakeRTT())
+			if len(f.cfg.knows(0).on) > 0 {
+				deep = f.cfg.depth(0) // the next is the last
+			}
 			if !l.Has(crypto.CapCredit) && !f.cfg.lookSegments() {
 				deep = 1 // of the hellos for a path it knows the last alone, and the next one's has to wait
 			}
@@ -448,6 +493,34 @@ func (c *Client) goOn(l *link.Link, tun wireConn) {
 		case due || !f.waiting.Load() && l.FlowSilent(path):
 			go c.nextFlow(l, mw, f)
 		}
+	}
+}
+
+// grant has the path that f is to find a way for go on by f itself, which is known to go on, and closes the one that this was found out by: a
+// session has no more of them than it is to have.
+func (c *Client) grant(l *link.Link, mw *multiWire, f *flowState) {
+	f.mu.Lock()
+	by, to, underTCP := f.path, uint8(f.cfg.serves-1), f.cfg.Transport == "faketcp"
+	if f.cfg.serves == 0 {
+		f.mu.Unlock()
+		return
+	}
+	f.path, f.cfg.serves = to, 0
+	f.mu.Unlock()
+	silent := l.FlowSilent(to)
+	if was := mw.stateOf(to); !silent && (was == nil || was.past() == 0) {
+		mw.close(by) // that one has come to go on meanwhile
+		l.ClosePath(by)
+		return
+	}
+	if silent {
+		l.FlowOver(to)
+	}
+	mw.move(by, to)
+	l.ClosePath(by)
+	f.begins(mw, nil)
+	if silent && mw.flowsOf(underTCP) == 1 {
+		c.sendAgain()
 	}
 }
 
@@ -488,7 +561,9 @@ func (c *Client) prefetch(l *link.Link, mw *multiWire, f *flowState, k known) {
 	go func() {
 		defer c.seeking.Store(false)
 		if path, ok := l.SparePath(); ok {
-			if err := c.drawFlow(l, mw, path, placeAt(f.to), c.cfg().on(underTCP)); err != nil {
+			by := c.cfg().on(underTCP)
+			by.serves = int(f.path) + 1
+			if err := c.drawFlow(l, mw, path, placeAt(f.to), by); err != nil {
 				c.cfg().logf("path %d: %v", path, err)
 			}
 		}
@@ -512,29 +587,70 @@ type standing struct {
 // A network that lets a flow have so many datagrams knows it by the port that it comes from, and counts on where the last one from there was,
 // whoever had that, until it has been silent for minutes. The system draws a port that one of a few hundred before it had.
 const (
-	portFirst, portCount = 49152, 1 << 14  // those that are nobody's
-	portRests            = 8 * time.Minute // before one is had again, if no more are needed than that allows
-	portsAhead           = 32              // so many at a time the next run is told of, where they are
+	portFirst, portCount = 1 << 15, 1 << 15  // those that no program is known by
+	portRests            = 8 * time.Minute   // in which the clock goes round,
+	portLeast            = 210 * time.Second // and before one is had again: what was measured is 180 s, and a flow is there for a while
+	portsFree            = 2048              // so many may be had one right after another
+	portsAhead           = 32                // so many at a time the next run is told of, where they are
 )
 
-// port renames a flow onto the next of a ring of ports. It goes round by the clock, and further where more are needed, in an order that the
-// password draws: nobody on the way can tell what is next, and the next run goes on where this one is.
+// port renames a flow onto the next of a ring of ports, in an order that nobody on the way can tell. Where a run begins in it the clock says,
+// or the run before, if that came further. Each machine has an order of its own: of two behind one address that share a password, one
+// would follow at the heels of the other, onto ports that were all had a moment ago.
 func (s *Sites) port(psk []byte) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	clock := time.Now().UnixNano() / int64(portRests/portCount)
-	s.turn = max(s.turn+1, clock)
+	if s.known.Order == 0 && s.Save != nil {
+		s.known.Order = rand.Uint64() | 1
+		s.changed()
+	}
+	now := time.Now().UnixNano()
+	clock := now / int64(portRests/portCount)
+	if s.turn++; !s.begun {
+		s.turn, s.begun = max(s.turn, clock), true
+	}
 	if s.turn > max(clock, s.known.Turn) {
 		s.known.Turn = s.turn + portsAhead
 		s.changed()
 	}
-	x := int(s.turn % portCount)
-	for i := range 4 { // a Feistel network of 14 bits
-		h := hmac.New(sha256.New, psk)
-		h.Write([]byte{'p', byte(i), byte(x & 127)})
-		x = x&127<<7 | x>>7 ^ int(h.Sum(nil)[0]&127)
+	s.had[s.turn/portsAhead%int64(len(s.had))] = now
+	for x := int(s.turn % portCount); ; {
+		for i := range 4 { // a Feistel network of 16 bits
+			h := hmac.New(sha256.New, psk)
+			h.Write(binary.LittleEndian.AppendUint64([]byte{'p', byte(i), byte(x)}, s.known.Order))
+			x = x&255<<8 | x>>8 ^ int(h.Sum(nil)[0])
+		}
+		if x < portCount { // or it is none of them, and what that is taken to is asked for
+			if s.ringSegmentSet { // identity segment only (ring.go)
+				return portFirst + s.ringSegment*ringSegmentCount + x%ringSegmentCount
+			}
+			return portFirst + x
+		}
 	}
-	return portFirst + x
+}
+
+// portIn is how long it is until the next flow is to have one of the ring, of which so many are there to be had; who asks next is behind that.
+// From one that a flow had a moment ago it would be cut at once, and so would all others once the ring has been gone round. So but for the
+// first they are so far apart that there is one at any time: what is left, and what has rested by then, lasts until the next of those
+// that were had has.
+func (s *Sites) portIn(span int64) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, run, n := time.Now().UnixNano(), s.turn/portsAhead, int64(len(s.had))
+	for s.rested = max(s.rested, run-n+1); s.rested < run && now-s.had[s.rested%n] > int64(portLeast); {
+		s.rested++
+	}
+	used := s.turn - s.rested*portsAhead
+	if used < portsFree {
+		return 0
+	}
+	apart := int64(0)
+	for i, left := s.rested, span-used; i <= run; i, left = i+1, left+portsAhead {
+		apart = max(apart, (s.had[i%n]+int64(portLeast)-now)/max(left, 1))
+	}
+	at := max(s.next, now)
+	s.next = at + apart
+	return time.Duration(at - now)
 }
 
 // trips is within how many round trips a flow that opens is answered.
@@ -546,8 +662,11 @@ func (c Config) trips() int {
 }
 
 // depth is how many stand by for a path whose flows are cut soon: enough for the time that one takes to open, which is long where the
-// way is, and one more, for one of them may be lost.
-func (c Config) depth(rtt time.Duration) int { return max(c.trips()+1, int(rtt/flowsApart)) }
+// way is, and one more, for one of them may be lost. Of those that carry more than flowGoesOn fewer carry as much.
+func (c Config) depth(rtt time.Duration) int {
+	each := max(c.credit, flowGoesOn)
+	return (max(c.trips()+1, int(rtt/flowsApart))*flowGoesOn + each - 1) / each
+}
 
 // standBy has flows opened for f's path by cfg until the stock is over, or the session: so many stand by, or are under way, a part of
 // them at each port that they may go to, for one that is shut is to hold up no other.
@@ -569,6 +688,10 @@ func (c *Client) fill(ctx context.Context, s *pingPong, l *link.Link, path uint8
 	for range deep {
 		credit <- struct{}{}
 	}
+	span := cfg.Sites.ringSpan()
+	if cfg.Transport != "faketcp" && runtime.GOOS == "windows" {
+		span /= 2 // the system gives them, and has no more (dialWire)
+	}
 	var late atomic.Int64
 	late.Store(int64(soon))
 	open := func(cfg Config) {
@@ -582,7 +705,15 @@ func (c *Client) fill(ctx context.Context, s *pingPong, l *link.Link, path uint8
 			c.cfg().logf("path %d: another flow to %v: %v", path, to, err)
 			return
 		}
-		if next, ok := w.(*lookFlow); ok {
+		next, look := w.(*lookFlow)
+		if look {
+			if by := next.config(); by.site == byServer && wait.Stop() { // to have the server begin it took a round trip
+				in := soon
+				if by.findsOut() {
+					in += lookResend // nobody waits for it: its hello may be lost once
+				}
+				wait.Reset(in)
+			}
 			in, done := context.WithTimeout(ctx, handshakeTimeout)
 			answered = next.answeredBy(in)
 			done()
@@ -591,6 +722,9 @@ func (c *Client) fill(ctx context.Context, s *pingPong, l *link.Link, path uint8
 			late.Store(int64(soon))
 		}
 		if !answered || !s.hand(ctx, l, w) {
+			if look {
+				next.config().untried(answered)
+			}
 			_ = w.Close()
 		}
 		if answered {
@@ -603,6 +737,13 @@ func (c *Client) fill(ctx context.Context, s *pingPong, l *link.Link, path uint8
 		case <-credit:
 		case <-ctx.Done():
 			return
+		}
+		if in := cfg.Sites.portIn(span); in > 0 {
+			select {
+			case <-time.After(in):
+			case <-ctx.Done():
+				return
+			}
 		}
 		if l.Left() {
 			return
@@ -652,41 +793,69 @@ func (f *lookFlow) answeredBy(ctx context.Context) bool {
 	}
 }
 
+// hails is to be called each time that a flow is asked whether it goes.
+func (c Config) hails() {
+	if c.beside != nil {
+		c.beside()
+	}
+}
+
+// silentAsks is what a silent flow was asked.
+type silentAsks struct {
+	mu sync.Mutex
+	ws [][]byte
+}
+
+func (a *silentAsks) ask(l *link.Link, mw *multiWire, path uint8) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for range 3 {
+		w := l.KeepaliveOn(path)
+		a.ws = append(a.ws, w)
+		_, _ = mw.Write(w)
+	}
+	a.ws = a.ws[max(len(a.ws)-30, 0):]
+}
+
+func (a *silentAsks) last() [][]byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ws
+}
+
 // nextFlow has f's path go on by another flow, f being spent, or carrying nothing any more for all that is known: by one that
-// stands by, or that opens now. If f fell silent both are asked at one moment, and f has the path again if it answers first;
-// if of what went on it at that moment nothing has come, it was cut (link.AskCut).
+// stands by, or that opens now. If f fell silent both are asked at one moment, each time that one is, and f has the path again if it
+// answers first; if of what went on it at those moments nothing has come, it was cut (link.AskCut).
 func (c *Client) nextFlow(l *link.Link, mw *multiWire, f *flowState) {
 	if l.Left() || !f.leaves.CompareAndSwap(false, true) {
 		return
-	}
-	silent, asked := l.FlowSilent(f.path), [][]byte(nil)
-	if silent {
-		for range 3 {
-			w := l.KeepaliveOn(f.path)
-			asked = append(asked, w)
-			_, _ = mw.Write(w)
-		}
-		c.nexts.Add(1)
-		defer c.nexts.Add(-1)
 	}
 	f.mu.Lock()
 	s, cfg, fell := f.stock, f.cfg, time.Now()
 	f.fell = fell
 	f.mu.Unlock()
-	several := len(cfg.goesTo(f.to)) > 1
+	silent, several := l.FlowSilent(f.path), len(cfg.goesTo(f.to)) > 1
+	var asked silentAsks
+	if silent {
+		cfg.beside = func() { asked.ask(l, mw, f.path) }
+		c.nexts.Add(1)
+		defer c.nexts.Add(-1)
+	}
 	if s == nil {
 		if !several {
 			cfg.shun = cfg.site
 		}
 		s = c.standBy(l, f, cfg, 1)
 		defer s.over()
+	} else {
+		cfg.hails()
 	}
 	if silent && several {
 		s.shut, s.from = placeAt(f.to), fell
 	}
 	for {
 		news := l.PathNews()
-		if l.Left() || silent && !l.FlowSilent(f.path) {
+		if l.Left() || silent && !l.FlowSilent(f.path) || mw.stateOf(f.path) != f { // the last: it goes on by one that was given to it (grant)
 			f.leaves.Store(false)
 			return
 		}
@@ -696,21 +865,33 @@ func (c *Client) nextFlow(l *link.Link, mw *multiWire, f *flowState) {
 			return
 		case next := <-s.ready:
 			_, st := parted(next.wireConn)
-			cfg := st.config()
-			k := cfg.knows(0)
-			late := cfg.limps && (len(k.on) > 0 || k.cut == 0) || placeAt(st.to) == s.shut && cfg.at.Before(s.from) // it was opened before that was known
+			by := st.config()
+			k := by.knows(0)
+			others := slices.ContainsFunc(k.on, func(site string) bool { return site != cfg.shun }) // by that one nothing arrives any more
+			stale := by.limps && (others || k.cut == 0)                                             // it was opened before that was known, as those were that stand by,
+			late := stale || placeAt(st.to) == s.shut && by.at.Before(s.from) ||                    // or before that place was
+				silent && !l.FlowSilent(f.path) // or f has answered
 			if late {
+				by.untried(true)
 				_ = next.Close()
 			} else {
 				if silent {
 					c.cfg().logf("path %d: nothing arrives at %v by its flow any more, and by another it does at %v: on by that", f.path, f.to, st.to)
 					c.wentOnAt.Store(time.Now().UnixNano())
 				}
-				c.onBy(l, mw, f, next.wireConn, asked)
+				c.onBy(l, mw, f, next.wireConn, asked.last())
 			}
 			close(next.used)
 			if !late {
 				return
+			}
+			if stale {
+				s.over()
+				f.mu.Lock()
+				f.stock = nil
+				f.mu.Unlock()
+				s = c.standBy(l, f, cfg, cfg.depth(0))
+				defer s.over()
 			}
 		}
 	}

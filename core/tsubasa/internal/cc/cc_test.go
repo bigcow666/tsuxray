@@ -338,7 +338,7 @@ func TestEstimatorSkipsAnOutage(t *testing.T) {
 func TestASenderItsWindowHoldsForgetsNoSendOnItsWay(t *testing.T) {
 	p := newPath()
 	r := p.e.rate
-	r.bw.update(r.round, 60e6)
+	r.bw.update(r.round, 60e6, 1)               // 314.72: in, the share that arrived
 	r.minRTT, r.pathSampled = time.Second, true // a window of a hundred megabytes and more
 	const sends = 3 * sendRing
 	for c := uint64(1); c <= sends; c++ {

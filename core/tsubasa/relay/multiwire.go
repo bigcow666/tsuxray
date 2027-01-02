@@ -34,7 +34,7 @@ type multiWire struct {
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
 
-	in     chan *[]byte  // the skid buffer of all paths: datagrams read, each in room from multiReadPool
+	in     chan arrival  // the skid buffer of all paths: datagrams read, each in room from multiReadPool
 	failed chan error    // the first wire's read error: without it there is no session
 	closed chan struct{} // closed by Close
 	once   sync.Once
@@ -51,7 +51,13 @@ type pathWire struct {
 	w    wireConn
 	st   *flowState
 	to   *net.UDPAddr // where it goes, of one that the handshake went out on
+	past atomic.Bool  // its path has gone on by another, or is closed
 	gone atomic.Bool  // closed on purpose: its reader ends without a word
+}
+
+type arrival struct {
+	b  *[]byte
+	by *pathWire
 }
 
 // usualDatagram is the room that a datagram is read into: more than any has on a path of 1500
@@ -70,7 +76,7 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan *[]byte, 256),
+		in:     make(chan arrival, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
@@ -156,13 +162,24 @@ func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
 	m.fan() // before the first is another
-	old := m.paths[path].Swap(pw)
+	m.tristate(m.paths[path].Swap(pw))
+	go m.read(pw)
+	return true
+}
+
+// move gives a path the wire of another, which has none from here on.
+func (m *multiWire) move(from, to uint8) { m.tristate(m.paths[to].Swap(m.paths[from].Swap(nil))) }
+
+// close takes a path's wire from it.
+func (m *multiWire) close(path uint8) { m.tristate(m.paths[path].Swap(nil)) }
+
+// tristate is for a wire that no path drives any more, nil if there was none.
+func (m *multiWire) tristate(old *pathWire) {
 	m.noteLooks()
-	go m.read(path, pw)
 	if old != nil {
+		old.past.Store(true)
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
 	}
-	return true
 }
 
 func (m *multiWire) noteLooks() {
@@ -217,10 +234,10 @@ func (m *multiWire) fan() {
 	m.direct.Lock()
 	_ = first.w.SetReadDeadline(time.Time{})
 	m.direct.Unlock()
-	go m.read(0, first)
+	go m.read(first)
 }
 
-func (m *multiWire) read(path uint8, pw *pathWire) {
+func (m *multiWire) read(pw *pathWire) {
 	room := usualDatagram
 	for {
 		bp := multiReadPool.Get().(*[]byte)
@@ -250,7 +267,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 				_ = pw.w.SetReadDeadline(time.Time{})
 				continue
 			}
-			if path == 0 {
+			if m.paths[0].Load() == pw {
 				// The session's first path is where it was made, and where a client
 				// learns that its server has gone: its error is the wire's.
 				select {
@@ -270,7 +287,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 		}
 		*bp = (*bp)[:n]
 		select {
-		case m.in <- bp:
+		case m.in <- arrival{bp, pw}:
 		case <-m.closed:
 			multiReadPool.Put(bp)
 			return
@@ -288,13 +305,13 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		m.direct.Unlock()
 	}
 	select {
-	case bp := <-m.in: // one that is waiting is taken though the deadline has passed
-		return m.take(p, bp), nil
+	case a := <-m.in: // one that is waiting is taken though the deadline has passed
+		return a.take(p), nil
 	default:
 	}
 	select {
-	case bp := <-m.in:
-		return m.take(p, bp), nil
+	case a := <-m.in:
+		return a.take(p), nil
 	case err := <-m.failed:
 		return 0, err
 	case <-m.deadline.Passed():
@@ -304,9 +321,15 @@ func (m *multiWire) Read(p []byte) (int, error) {
 	}
 }
 
-func (m *multiWire) take(p []byte, bp *[]byte) int {
-	n := copy(p, *bp)
-	multiReadPool.Put(bp)
+func (a arrival) take(p []byte) int {
+	n := copy(p, *a.b)
+	multiReadPool.Put(a.b)
+	if f := a.by.st; f != nil && a.by.past.Load() {
+		f.mu.Lock()
+		l, path := f.link, f.path
+		f.mu.Unlock()
+		l.Late(path) // not the next one's
+	}
 	return n
 }
 

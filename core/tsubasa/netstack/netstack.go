@@ -106,6 +106,7 @@ type Engine struct {
 	conns     map[*relayConn]struct{} // every live relay, for whole-engine close
 	closeOnce sync.Once
 	connLog   atomic.Pointer[connLogger] // nil: no per-connection logging
+	gen       atomic.Uint64              // run generation new flows are tagged with (3913)
 
 	// The connections to this machine's programs (own.go).
 	ownMu  sync.RWMutex
@@ -332,9 +333,78 @@ type relayConn struct {
 	app     net.Conn
 	abort   func() // TCP only: expedited endpoint teardown (RST)
 	remote  net.Conn
+	// gen is the run generation that created the flow (3913 old-flow
+	// cleanup): a tunnel restart or node switch clears the whole
+	// previous generation, a screen wake clears only long-idle flows.
+	gen uint64
+	// lastActive is when a byte last crossed either way (UnixNano),
+	// stamped by the splice copies at most once a second per flow.
+	lastActive atomic.Int64
 
 	abortOnce sync.Once
 }
+
+// touch stamps activity, at most once a second: the idle bound it
+// feeds is minutes, and a stamp per chunk would be hot-path work.
+func (rc *relayConn) touch() {
+	now := time.Now().UnixNano()
+	if now-rc.lastActive.Load() >= int64(time.Second) {
+		rc.lastActive.Store(now)
+	}
+}
+
+// SetGeneration tags flows created from now on with gen, the run
+// generation (3913). The Android shell sets it once per tunnel run;
+// desktop runs leave it zero and clear nothing by generation.
+func (e *Engine) SetGeneration(gen uint64) { e.gen.Store(gen) }
+
+// ClearFlows resets every live flow of generation gen (zero: any
+// generation) that has been idle since before idleBefore (zero: however
+// fresh), and reports how many TCP and UDP flows it took. TCP app ends
+// are aborted, so the application's pooled socket dies at once and it
+// reconnects instead of reusing a stale connection; remotes are
+// closed. It does not stop the engine: flows created afterwards, and
+// flows it did not take, carry on. No timer drives it — the shell
+// calls it on tunnel stop (previous generation) and on screen wake
+// (long-idle only), so it costs nothing while traffic flows.
+func (e *Engine) ClearFlows(gen uint64, idleBefore time.Time) (tcp, udp int) {
+	e.mu.Lock()
+	var take []*relayConn
+	for rc := range e.conns {
+		if gen != 0 && rc.gen != gen {
+			continue
+		}
+		if !idleBefore.IsZero() && rc.lastActive.Load() >= idleBefore.UnixNano() {
+			continue
+		}
+		take = append(take, rc)
+	}
+	e.mu.Unlock()
+	for _, rc := range take {
+		if rc.network == "udp" {
+			udp++
+		} else {
+			tcp++
+		}
+		rc.abortApp()
+		e.mu.Lock()
+		remote := rc.remote
+		e.mu.Unlock()
+		if remote != nil {
+			_ = remote.Close()
+		}
+	}
+	if len(take) > 0 {
+		log.Printf("[conn] 旧流清理 %d 条 (tcp %d 已 RST, udp %d)", len(take), tcp, udp)
+	}
+	return tcp, udp
+}
+
+// PendingOut is how many stack-produced packets still wait to be
+// written to the TUN: a caller resetting flows on the way out waits
+// for it to drain (bounded) so the resets reach the applications
+// before the adapter closes.
+func (e *Engine) PendingOut() int { return e.ep.NumQueued() }
 
 // abortOnceDo sends the reset at most once, however many teardown
 // paths (engine close, splice error, dial failure) race to it.
@@ -354,6 +424,7 @@ func (rc *relayConn) abortApp() {
 // and logging how many there were.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		e.ep.Attach(nil) // of a stack that is closed the first fragment takes a lock for good, and the next waits for that
 		e.mu.Lock()
 		e.cancel()
 		conns := make([]*relayConn, 0, len(e.conns))
@@ -387,6 +458,8 @@ func (e *Engine) Close() {
 // the forwarder callback, before the relay goroutine starts, so a flow
 // accepted just before Close is still enumerated by it.
 func (e *Engine) register(rc *relayConn) bool {
+	rc.gen = e.gen.Load()
+	rc.lastActive.Store(time.Now().UnixNano())
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ctx.Err() != nil {
@@ -524,7 +597,7 @@ func (e *Engine) relay(rc *relayConn) {
 	if cl != nil && network == "tcp" {
 		on256 = func(at time.Time) { cl.downMark256(network, dst, started, at) }
 	}
-	r := spliceStats(app, remote, idle, rc.abortOnceDo, on256)
+	r := spliceStats(app, remote, idle, rc.abortOnceDo, on256, rc.touch)
 	cl.closed(network, dst, started, r, e.ctx.Err() != nil)
 }
 
@@ -597,14 +670,14 @@ func (d *downDiag) observe(now time.Time, total int64) (crossed256 bool) {
 // UDP never signals EOF on its own; TCP (idle == 0) relies on EOF/CloseWrite.
 // TCP has no idle timeout here: a silent long-lived connection stays up until
 // a side closes it or the engine stops.
-func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil, nil) }
+func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil, nil, nil) }
 
 // spliceStats splices a (app side) with b (remote). abortA, when set,
 // ends the app side with a reset on any copy error — the remote dying
 // (stream token rotated, target reset) must kill the pooled app socket
 // at once, not half-close it with FIN for the pool to reuse. A clean
 // remote EOF still half-closes gracefully.
-func spliceStats(a, b net.Conn, idle time.Duration, abortA func(), on256 func(time.Time)) spliceResult {
+func spliceStats(a, b net.Conn, idle time.Duration, abortA func(), on256 func(time.Time), touch func()) spliceResult {
 	type dirResult struct {
 		fromRemote bool
 		bytes      int64
@@ -644,7 +717,7 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func(), on256 func(ti
 			}
 		}()
 		if idle > 0 {
-			n, err, endpoint, last, firstAt = copyIdleStats(dst, src, dstName, srcName, idle, &sharedActive)
+			n, err, endpoint, last, firstAt = copyIdleStats(dst, src, dstName, srcName, idle, &sharedActive, touch)
 		} else {
 			var cb func(time.Time)
 			var dg *downDiag
@@ -652,7 +725,7 @@ func spliceStats(a, b net.Conn, idle time.Duration, abortA func(), on256 func(ti
 				cb = on256
 				dg = &diag
 			}
-			n, err, endpoint, firstAt = copyEndpoint(dst, src, dstName, srcName, dg, cb)
+			n, err, endpoint, firstAt = copyEndpoint(dst, src, dstName, srcName, dg, cb, touch)
 			if n > 0 {
 				last = time.Now()
 			}
@@ -713,12 +786,15 @@ var spliceBufPool = sync.Pool{New: func() any {
 // diag, when non-nil (downlink only), observes each chunk for
 // the 3891 milestones/stalls; on256 fires once at the 256KB
 // crossing. Both nil on the uplink: zero behaviour change.
-func copyEndpoint(dst, src net.Conn, dstName, srcName string, diag *downDiag, on256 func(time.Time)) (total int64, err error, endpoint string, firstAt time.Time) {
+func copyEndpoint(dst, src net.Conn, dstName, srcName string, diag *downDiag, on256 func(time.Time), touch func()) (total int64, err error, endpoint string, firstAt time.Time) {
 	bufp := spliceBufPool.Get().(*[]byte)
 	defer spliceBufPool.Put(bufp)
 	buf := *bufp
 	for {
 		nr, rerr := src.Read(buf)
+		if nr > 0 && touch != nil {
+			touch()
+		}
 		if nr > 0 && firstAt.IsZero() {
 			firstAt = time.Now()
 		}
@@ -758,14 +834,14 @@ func copyEndpoint(dst, src net.Conn, dstName, srcName string, diag *downDiag, on
 func copyIdle(dst, src net.Conn, idle time.Duration) {
 	var shared atomic.Int64
 	shared.Store(time.Now().UnixNano())
-	copyIdleStats(dst, src, "dst", "src", idle, &shared)
+	copyIdleStats(dst, src, "dst", "src", idle, &shared, nil)
 }
 
 // sharedActive is the flow's last-activity instant across both
 // directions: this direction's read deadline firing is a reap only when
 // the other direction has also been silent for idle; otherwise the
 // deadline extends to sharedActive+idle and the flow lives.
-func copyIdleStats(dst, src net.Conn, dstName, srcName string, idle time.Duration, sharedActive *atomic.Int64) (total int64, err error, endpoint string, lastActive time.Time, firstAt time.Time) {
+func copyIdleStats(dst, src net.Conn, dstName, srcName string, idle time.Duration, sharedActive *atomic.Int64, touch func()) (total int64, err error, endpoint string, lastActive time.Time, firstAt time.Time) {
 	// 16 KiB, not 64: silent flows are held for udpRelayIdle (five
 	// minutes), and two of these buffers ride every held flow. A datagram
 	// larger than the buffer is truncated by the read; through a 1380-MTU
@@ -776,6 +852,9 @@ func copyIdleStats(dst, src net.Conn, dstName, srcName string, idle time.Duratio
 		n, rerr := src.Read(buf)
 		if n > 0 && firstAt.IsZero() {
 			firstAt = time.Now()
+		}
+		if (n > 0 || rerr == nil) && touch != nil {
+			touch()
 		}
 		if n > 0 || rerr == nil { // zero-length UDP datagrams are still messages
 			if _, werr := dst.Write(buf[:n]); werr != nil {

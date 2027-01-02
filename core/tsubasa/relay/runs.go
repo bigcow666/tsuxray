@@ -4,6 +4,8 @@ package relay
 
 import (
 	"cmp"
+	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -116,10 +118,31 @@ func (j *joins) try(l *link.Link, ws [][]byte, logf func(string, ...any)) (ask [
 		if k = eopOf(sealed, nil, i); k-i > 1 {
 			j.next = now.Add(time.Second) // the answer may not come
 			j.state.CompareAndSwap(joinsUnknown, joinsTrying)
-			return l.AskAfter(sealed[i:k], func(came bool) { j.told(came, logf) })
+			return l.AskAfter(sealed[i:k], func(came, known bool) {
+				if known {
+					j.told(came, logf)
+				}
+			})
 		}
 	}
 	return nil
+}
+
+// flowJoins is whether that is so by one flow (Config.Garbles).
+type flowJoins struct {
+	to    netip.AddrPort
+	joins *joins
+}
+
+// joinsTo is that by the flow that a path has now, to an address.
+func (ss *serverSession) joinsTo(path uint8, to *net.UDPAddr) *joins {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	f := &ss.asks[path]
+	if at := placeAt(to); f.joins == nil || f.to != at {
+		*f = flowJoins{at, new(joins)}
+	}
+	return f.joins
 }
 
 func (j *joins) done() {
@@ -207,7 +230,18 @@ func (s sock) writeAll(ds [][]byte) bool {
 	}
 	s.runs.mu.Lock()
 	defer s.runs.mu.Unlock()
-	return s.runs.w.write(ds, nil, false) == nil
+	if s.runs.w == nil {
+		return false
+	}
+	err := s.runs.w.write(ds, nil, false)
+	if err != nil && isRefused(err) && s.fall != nil && s.fall.fall() {
+		// Ring refused: batch writer still points at the old socket.
+		// Drop it and let the caller resend one by one on the
+		// system-port socket (sock.Write).
+		s.runs.w = nil
+		return false
+	}
+	return err == nil
 }
 
 // sockRuns is what a client's socket writes several datagrams by.

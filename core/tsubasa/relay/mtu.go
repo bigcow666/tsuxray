@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/link"
 )
@@ -85,20 +86,62 @@ func mtuTo(addr *net.UDPAddr) int {
 type sock struct {
 	*net.UDPConn
 	runs *sockRuns // nil: it takes one datagram at a time
+	fall *ringFall // non-nil: ring-bound, may swap to a system port (ring.go)
+}
+
+func (s sock) current() *net.UDPConn {
+	if s.fall != nil {
+		return s.fall.current()
+	}
+	return s.UDPConn
+}
+
+func (s sock) LocalAddr() net.Addr { return s.current().LocalAddr() }
+
+func (s sock) SetReadDeadline(t time.Time) error {
+	if s.fall != nil {
+		s.fall.mu.Lock()
+		s.fall.deadline = t
+		s.fall.mu.Unlock()
+	}
+	return s.current().SetReadDeadline(t)
+}
+
+func (s sock) Close() error {
+	if s.fall != nil {
+		s.fall.mu.Lock()
+		s.fall.closed = true
+		s.fall.mu.Unlock()
+	}
+	return s.current().Close()
 }
 
 func (s sock) Read(p []byte) (n int, err error) {
-	for n, err = s.UDPConn.Read(p); errors.Is(err, errTooLong); {
-		n, err = s.UDPConn.Read(p)
+	for {
+		conn := s.current()
+		n, err = conn.Read(p)
+		if errors.Is(err, errTooLong) {
+			continue
+		}
+		// A fallback swap closed the socket under this read: read the
+		// new one instead of reporting a broken flow.
+		if err != nil && s.fall != nil && s.current() != conn && !s.fall.isClosed() {
+			continue
+		}
+		return n, err
 	}
-	return n, err
 }
 
 func (s sock) Write(p []byte) (n int, err error) {
 	for range 4 { // those before it were, or this one is
-		if n, err = s.UDPConn.Write(p); !errors.Is(err, errTooLong) {
+		if n, err = s.current().Write(p); !errors.Is(err, errTooLong) {
 			break
 		}
+	}
+	if err != nil && isRefused(err) && s.fall != nil && s.fall.fall() {
+		// The ring port is refused here: the same datagram goes at
+		// once by the system-port socket, no round trip is lost.
+		return s.current().Write(p)
 	}
 	return n, err
 }

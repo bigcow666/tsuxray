@@ -40,9 +40,11 @@ func coalesced(c sock) wireConn {
 
 func (g *groConn) Read(p []byte) (int, error) {
 	if len(g.left) == 0 {
-		n, oobn, _, _, err := g.ReadMsgUDPAddrPort(g.buf, g.oob[:])
-		for errors.Is(err, errTooLong) {
-			n, oobn, _, _, err = g.ReadMsgUDPAddrPort(g.buf, g.oob[:])
+		conn := g.current()
+		n, oobn, _, _, err := conn.ReadMsgUDPAddrPort(g.buf, g.oob[:])
+		for errors.Is(err, errTooLong) || (err != nil && g.fall != nil && g.current() != conn && !g.fall.isClosed()) {
+			conn = g.current() // a ring fallback swapped the socket (ring.go)
+			n, oobn, _, _, err = conn.ReadMsgUDPAddrPort(g.buf, g.oob[:])
 		}
 		if err != nil {
 			return 0, err
