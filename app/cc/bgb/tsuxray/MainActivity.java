@@ -556,7 +556,7 @@ public class MainActivity extends Activity {
         // 退出原因 (OOM/被系统杀/崩溃)。须在建日志页前, 恢复的行
         // 才能进 rebuildLogView。
         LogBus.init(this);
-        LogBus.add("[版本] TsuXray 0.2.0.9 (" + Diagnostics.INTERNAL_BUILD
+        LogBus.add("[版本] TsuXray 0.2.1.0 (" + Diagnostics.INTERNAL_BUILD
                 + " · 核心 " + Diagnostics.CORE_VERSION + ")");
         CoreService.logExitReasons(this, "App 启动");
         migrateLogLevelDefault();
@@ -3461,6 +3461,25 @@ public class MainActivity extends Activity {
         editNote(tunnelForm, "开后强制 IPv6 走隧道 (覆盖自动/禁止档), "
                 + "网页走 IPv6, 纯 IPv4 站打不开, 须套 WARP/"
                 + "中转双栈出口/NAT64。双栈服务端不要开。");
+        // 切连接网络合并开关 (3910): 默认关, 打开同时
+        // renew-flows+knock。存量无字段按生效 renew 显示,
+        // 没拨动保存不写字段, 旧口径零变化 (CutNetPolicy)。
+        final boolean[] cutNetTouched = {false};
+        Switch nodeCutNetSwitch = switchRow(tunnelForm,
+                "切连接网络", old != null && CutNetPolicy.switchInitial(
+                        old.has("cutNet"), old.optBoolean("cutNet", false),
+                        advTomlMode(old) ? advTomlTopValue(
+                                old.optString("advToml", ""),
+                                "renew-flows") : "",
+                        advVal(old, "renew-flows"),
+                        advLegacyTomlOnly(old)));
+        styleEditSwitch(nodeCutNetSwitch);
+        nodeCutNetSwitch.setOnCheckedChangeListener(
+                (v, on) -> cutNetTouched[0] = true);
+        editDivider(tunnelForm);
+        editNote(tunnelForm, "默认关。连接被掐断的网络才开, "
+                + "会更费电; 须 look 伪装节点 + 服务端 314.75。"
+                + "普通网络开只添换连接 churn, 不要开。");
         nodeDisguiseSpinner.setOnItemSelectedListener(
                 new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(
@@ -3991,6 +4010,15 @@ public class MainActivity extends Activity {
                                 && nodeHelloSwitch.isChecked());
                         n.put("pureV6", "tsubasa".equals(type)
                                 && nodePureV6Switch.isChecked());
+                        // 切连接网络开关落盘: 新节点/已有字段/
+                        // 拨动过才写; 存量没拨动不写字段,
+                        // 旧 adv/粘贴口径原样保留不误开不误关。
+                        if ("tsubasa".equals(type)
+                                && CutNetPolicy.shouldWriteField(
+                                        old != null && old.has("cutNet"),
+                                        cutNetTouched[0], old == null))
+                            n.put("cutNet",
+                                    nodeCutNetSwitch.isChecked());
                         JSONObject cleanParams = n.optJSONObject("params");
                         if (cleanParams != null) {
                             cleanParams.remove("also");
@@ -5863,6 +5891,12 @@ public class MainActivity extends Activity {
     }
 
     private void toggle() {
+        if (CoreService.stopping) {
+            // 断开后台进行中: 忽略点击 (含主线程曾被堵时
+            // 排队的迟到点击), 防刚断开又被打开。
+            toast("正在断开…");
+            return;
+        }
         if (CoreService.running) {
             cancelAutoRestart();
             resetStatsDisplay();
@@ -6634,6 +6668,10 @@ i.putExtra("integrated", tsu);
                         && !advTomlHasKey(node, "paths")
                         ? "paths = 4\n" : "")
                 + topLines
+                + CutNetPolicy.configLines(node.has("cutNet"),
+                        node.optBoolean("cutNet", false),
+                        advTomlHasKey(node, "renew-flows"),
+                        advTomlHasKey(node, "knock"))
                 + (forDisplay ? "" : "control = \"127.0.0.1:" + controlPort + "\"\n"
                 + controlTokenLine())
                 + pasteTop
@@ -6716,6 +6754,12 @@ i.putExtra("integrated", tsu);
     private String androidSection(String androidMode, JSONObject node) {
         StringBuilder sb = new StringBuilder();
         sb.append("\n[android]\nmode = \"").append(androidMode).append("\"\n");
+        // 环端口按空间两分段 (只看 userId 主/分身, 与包名无关):
+        // 主屏/分身共用一个 NAT 身份, 不分段时两边 renew 换流
+        // 踩对方刚用过的端口, 对方连接中。正式与共存共用同两段,
+        // 四身份全开仍可互踩 (li 选休息周期长, 接受此代价)。
+        int ringSegment = android.os.Process.myUid() / 100000 != 0 ? 1 : 0;
+        sb.append("ring-segment = ").append(ringSegment).append("\n");
         if (nodePureV6(node)) {
             // 纯 IPv6 服务端: 核心据此保留 AAAA、隧道 DNS 问
             // v6 解析器、强制 IPv6 进隧道 (3886)。
@@ -7617,6 +7661,11 @@ i.putExtra("integrated", tsu);
             // 只写 pref 行 tunnel, 不重复不打架。
             if ("route.ipv6".equals(key) && nodePureV6(node))
                 continue;
+            // 切连接网络开关字段存在时覆盖 adv 表单两键
+            // (开关行统一写, 粘贴仍逐键优先)。
+            if (("renew-flows".equals(key) || "knock".equals(key))
+                    && node.has("cutNet"))
+                continue;
             if ("paths".equals(key)) v = clampPathsValue(v);
             // look=tls 保留不迁移 (官版档, 只配 faketcp,
             // 联动校验统一拦); transport 由节点表单单写。
@@ -8502,14 +8551,29 @@ i.putExtra("integrated", tsu);
     // 嫁接口径 (3877 起, 核心 main.go absent=off), server-ports
     // 未设=任意服务器端口。只打印不改行为, 免靠推断判选站组
     // 是否惰性。
+    // 切连接网络开关字段 (节点 cutNet, 链接参 x-cut-net=1)。
+    private static boolean nodeCutNet(JSONObject n) {
+        return n != null && "tsubasa".equals(nodeType(n))
+                && n.optBoolean("cutNet", false);
+    }
+
     private static String renewPortsSummary(JSONObject n) {
-        String renew = advTomlMode(n) ? advTomlTopValue(
+        String pasteRenew = advTomlMode(n) ? advTomlTopValue(
                 n.optString("advToml", ""), "renew-flows") : "";
-        String renewSrc = "粘贴";
-        if (renew.isEmpty() && !advLegacyTomlOnly(n)) {
-            renew = advVal(n, "renew-flows");
-            renewSrc = "高级参数";
-        }
+        String pasteKnock = advTomlMode(n) ? advTomlTopValue(
+                n.optString("advToml", ""), "knock") : "";
+        boolean legacy = advLegacyTomlOnly(n);
+        boolean effRenew = CutNetPolicy.effectiveRenew(
+                n.has("cutNet"), n.optBoolean("cutNet", false),
+                pasteRenew, advVal(n, "renew-flows"), legacy);
+        boolean effKnock = CutNetPolicy.effectiveKnock(
+                n.has("cutNet"), n.optBoolean("cutNet", false),
+                pasteKnock, advVal(n, "knock"), legacy);
+        String renew = String.valueOf(effRenew);
+        String renewSrc = !pasteRenew.isEmpty() ? "粘贴"
+                : n.has("cutNet") ? "切连接网络开关"
+                : !advVal(n, "renew-flows").isEmpty() && !legacy
+                        ? "高级参数" : "App默认关";
         String ports = advTomlMode(n) ? advTomlTopValue(
                 n.optString("advToml", ""), "server-ports") : "";
         String portsSrc = "粘贴";
@@ -8517,10 +8581,11 @@ i.putExtra("integrated", tsu);
             ports = advVal(n, "server-ports");
             portsSrc = "高级参数";
         }
-        return "选站诊断: renew-flows="
-                + (renew.isEmpty() ? "false(App默认关)"
-                        : renew.toLowerCase(Locale.ROOT)
-                                + "(" + renewSrc + ")")
+        return "选站诊断: 切连接网络="
+                + (nodeCutNet(n) ? "开" : "关")
+                + " renew-flows=" + renew + "(" + renewSrc + ")"
+                + " knock=" + effKnock
+                + (effRenew ? "" : "(renew关惰性)")
                 + " server-ports="
                 + (ports.isEmpty() ? "未设(任意端口)"
                         : ports + "(" + portsSrc + ")");
@@ -8561,6 +8626,8 @@ i.putExtra("integrated", tsu);
         }
         if (nodePureV6(n))
             sb.append(" · 纯IPv6标记(强制tunnel)");
+        if (nodeCutNet(n))
+            sb.append(" · 切连接网络开(更费电)");
         else if ("IPv6".equals(ImportPolicy.serverFamily(
                 hostOf(n.optString("server", "")))))
             sb.append(" · 服务端IPv6");
@@ -9291,6 +9358,21 @@ i.putExtra("integrated", tsu);
                     }
                     p.remove("x-pure-v6");
                 }
+                // 切连接网络扩展参 x-cut-net=1: 官方忽略未知参,
+                // 咱们导入恢复开关字段; 坏值明说忽略不误开。
+                Boolean linkCutNet = null;
+                if (p.has("x-cut-net")) {
+                    linkCutNet = CutNetPolicy.parseBool(
+                            p.optString("x-cut-net", ""));
+                    if (linkCutNet == null)
+                        LogBus.add("导入链接 x-cut-net 值不认已忽略 "
+                                + "(只认 1/0/true/false), 未开切连接网络");
+                    else if (linkCutNet)
+                        LogBus.add("导入链接 x-cut-net=1: "
+                                + "已开切连接网络开关 "
+                                + "(renew+knock, 更费电)");
+                    p.remove("x-cut-net");
+                }
                 // hop 端口段/hop-ports: 核心 hop 只认时长,
                 // 端口段忽略并明说, 不写进配置。
                 if (p.has("hop-ports")) {
@@ -9349,6 +9431,7 @@ i.putExtra("integrated", tsu);
                 n.put("tunAddr", tunAddr);
                 n.put("fecTarget", linkFecTarget);
                 n.put("pureV6", linkPureV6);
+                if (linkCutNet != null) n.put("cutNet", linkCutNet);
                 JSONObject advObj = new JSONObject();
                 if (!advJson.isEmpty()) {
                     // 解析失败必须报错, 不能静默吞掉装没高级参数。
@@ -9857,6 +9940,7 @@ i.putExtra("integrated", tsu);
             m.put("streamsUdp", nodeStreamsUdp(n) ? "开" : "关");
             m.put("hello", nodeHello(n) ? "开" : "关");
             m.put("pureV6", nodePureV6(n) ? "开" : "关");
+            m.put("cutNet", nodeCutNet(n) ? "开" : "关");
             m.put("transport", effectiveTransport(n));
             m.put("tunAddr", nodeTunAddr(n));
             m.put("fecTarget", nodeFecTarget(n));
@@ -10133,6 +10217,7 @@ i.putExtra("integrated", tsu);
                             .append(urlEncode(nodeAlso(n)));
                 if (nodeHello(n)) sb.append("&hello=browser");
                 if (nodePureV6(n)) sb.append("&x-pure-v6=1");
+                if (nodeCutNet(n)) sb.append("&x-cut-net=1");
                 if (!nodeFecTarget(n).isEmpty())
                     sb.append("&x-fec-target=")
                             .append(urlEncode(nodeFecTarget(n)));
@@ -10150,6 +10235,12 @@ i.putExtra("integrated", tsu);
                 JSONObject advOut = new JSONObject(nodeAdv(n).toString());
                 advOut.remove("via-password");
                 advOut.remove("streams.http3");
+                // 开关字段存在时 adv 两键已被开关覆盖, 导出
+                // 不带旧值防再导入打架 (x-cut-net 带开关)。
+                if (n.has("cutNet")) {
+                    advOut.remove("renew-flows");
+                    advOut.remove("knock");
+                }
                 for (String dead : new String[]{"tcp-sni",
                         "tcp-insecure", "cc.compete", "failover",
                         "diag", "sni", "transport"})
@@ -10184,7 +10275,7 @@ i.putExtra("integrated", tsu);
                         "cc", "streams", "streams_udp", "reject_quic",
                         "transport",
                         "x-fec-target", "fec-target", "x-tun-addr", "via", "also",
-                        "hello", "via-password", "x-pure-v6",
+                        "hello", "via-password", "x-pure-v6", "x-cut-net",
                         "adv", "adv_mode", "adv_toml", "look", "sni");
                 if (!extra.isEmpty()) sb.append('&').append(extra);
                 return sb.append(frag).toString();
@@ -10303,6 +10394,7 @@ i.putExtra("integrated", tsu);
             q.add("also=" + urlEncode(nodeAlso(n)));
         if (lookOn && nodeHello(n)) q.add("hello=browser");
         if (nodePureV6(n)) q.add("x-pure-v6=1");
+        if (nodeCutNet(n)) q.add("x-cut-net=1");
         // 以下扩展参官方忽略, 咱们导入恢复。
         if (!nodeFec(n)) q.add("fec=0");
         if (nodeCc(n)) q.add("cc=1");
@@ -10318,6 +10410,10 @@ i.putExtra("integrated", tsu);
         advOut.remove("obfs.prefix");
         advOut.remove("via-password");
         advOut.remove("streams.http3");
+        if (n.has("cutNet")) {
+            advOut.remove("renew-flows");
+            advOut.remove("knock");
+        }
         for (String dead : new String[]{"tcp-sni", "tcp-insecure",
                 "cc.compete", "failover", "diag", "sni",
                 "transport"})
@@ -10334,7 +10430,7 @@ i.putExtra("integrated", tsu);
                 "transport", "x-transport",
                 "x-tun-addr", "x-fec-target", "fec-target",
                 "adv", "adv_mode", "adv_toml", "look", "sni", "via",
-                "also", "hello", "via-password", "x-pure-v6");
+                "also", "hello", "via-password", "x-pure-v6", "x-cut-net");
         if (!extra.isEmpty()) q.add(extra);
         return "tsubasa://"
                 + (cred.isEmpty() ? "" : urlEncode(cred) + "@")

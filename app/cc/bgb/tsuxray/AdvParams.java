@@ -53,5 +53,7 @@ final class AdvParams {
         {"gateway.enabled", "gateway.enabled true/false (空=关) [安卓不生效-桌面参数]", "b"},
         {"gateway.lan", "gateway.lan 列表 逗号分隔 [安卓不生效-桌面参数]", "l"},
         {"streams.http3", "streams.http3 true/false (官方VN拒绝: 默认false=VN逼TCP回退; true=放行QUIC走隧道, 仅粘贴可达)", "b"},
+        {"knock", "knock 服务端先发首包绕切连接网络 true/false (官方默认 true; 本机 renew-flows 默认 false 时惰性, 节点显式 renew-flows=true 才活, 须look+服务端314.75)", "b"},
+        {"ask-where", "ask-where 经隧道探查出口国/背后延迟 true/false (安卓默认 false 防冷探查抢隧道, 官方默认 true; 显式 true 可开, lane/country 须开)", "b"},
     };
 }

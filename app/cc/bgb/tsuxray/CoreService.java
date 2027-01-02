@@ -52,6 +52,10 @@ public class CoreService extends Service {
     private static final int NOTIF_ID = 1;
 
     public static volatile boolean running = false;
+    // 断开进行中 (后台线程停 TUN/核心): 主页开关据此忽略排队
+    // 点击, 防主线程解堵后迟到点击把刚断开的连接又打开。
+    public static volatile boolean stopping = false;
+    private volatile Intent pendingStartAfterStop;
     // 隧道实际传输 (核心回报): ""/udp/faketcp 等。
     public static volatile String tunnelTransport = "";
     // 切换状态供 MainActivity 收尾提示, 不靠固定延时猜。
@@ -577,7 +581,7 @@ public class CoreService extends Service {
                         a.transport = "";
                     }
                     setTunState("failed");
-                    stopAll();
+                    stopAllAsync(false);
                     updateNotificationText("TsuXray 未连接",
                             "中转配置不对, 请打开 App 改 UDP 后连接");
                     return;
@@ -901,7 +905,7 @@ public class CoreService extends Service {
             a.listening = false;
             a.transport = "";
         }
-        stopAll();
+        stopAllAsync(false);
         setTunState("stopped");
         updateNotificationText("TsuXray 未连接",
                 "VPN 权限已被撤销, 请重新连接");
@@ -1050,11 +1054,22 @@ public class CoreService extends Service {
             noNetworkSuspended = false;
             zombieDeferredNoNetwork = false;
             pendingRestart = null;
+            pendingStartAfterStop = null;
             setDesiredRunning(false);
-            stopAll();
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            // 停 TUN 要等子进程退出+VPN 拆除 (双开时数秒),
+            // 绝不在主线程同步等: 2027-01-02 真机手动断开
+            // 主线程堵约 9 秒 ANR。后台停, 主页靠 stopping
+            // 忽略期间的排队点击。
+            running = false;
+            stopAllAsync(true);
             return START_NOT_STICKY;
+        }
+        if (stopping) {
+            // 断开未完又来启动/重启: 只留最新一份, 停完再发,
+            // 不与停 TUN 的拆除竞态建新 TUN。
+            pendingStartAfterStop = intent;
+            stopRequested = false;
+            return START_STICKY;
         }
         boolean restart = intent != null
                 && ACTION_RESTART.equals(intent.getAction());
@@ -2058,9 +2073,7 @@ public class CoreService extends Service {
         setDesiredRunning(false);
         stopRequested = true;
         stopEpoch++;
-        stopAll();
-        stopForeground(STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        stopAllAsync(true);
     }
 
     private static String readConfiguredTransport(File cfg) {
@@ -2683,6 +2696,14 @@ public class CoreService extends Service {
         return ownerUid == myUid;
     }
 
+    // 旧 VPN 拆除判定: ownerUid 真机恒 -1 (读不到归属),
+    // 快照含分身那层且永不消失, 等快照全空必等满 5 秒
+    // (2027-01-02 双开切换/断开实测)。本层拆除后快照
+    // 至少少一层; 单开时少到空。只认变少, 不等全空。
+    static boolean vpnDismantled(int before, int now) {
+        return before > 0 && now < before;
+    }
+
     private java.util.Set<Network> vpnNetworks() {
         java.util.Set<Network> out = new java.util.HashSet<>();
         try {
@@ -2713,26 +2734,36 @@ public class CoreService extends Service {
         return processNameOf(pid) == null;
     }
 
-    private void killTunProcess() {
+    private synchronized void killTunProcess() {
         tunIntentionalKill = true;
         java.util.Set<Network> vpnBefore = vpnNetworks();
         int pid = tunPid > 0 ? tunPid : readTunPidFile();
         long t0 = System.currentTimeMillis();
-        if (pid > 0 && pidAlive(pid) && pidIsTun(pid)) {
+        boolean tunWasAlive = pid > 0 && pidAlive(pid) && pidIsTun(pid);
+        if (tunWasAlive) {
             // 优雅停在先: stopTun 先停核心再关 fd, 顺序对了
-            // netd 才干净拆除。等退出只查进程列表, 心跳刚停
-            // 仍新鲜不能用。3 秒未退才杀进程兜底清 native。
+            // netd 才干净拆除。等 stopped 确认 (核心停+fd 关,
+            // 真机约 0.4 秒), 不等进程退出: stopSelf 后
+            // :tun 进程被系统缓存不退出, 等退出每次切节点
+            // 必吃满 3 秒 (2027-01-02 实测 3-8.5 秒, 切无
+            // 开关节点也卡连接中)。确认后立即杀进程清
+            // native; 3 秒无确认才按旧路杀进程兜底。
             LogBus.add("停旧 TUN: 发停止意图等核心停+fd 关闭 (pid="
                     + pid + ")");
             sendTunStop();
-            if (!waitTunProcessExit(pid, 3000)) {
+            long stopDeadline = System.currentTimeMillis() + 3000;
+            while (!"stopped".equals(tunState)
+                    && System.currentTimeMillis() < stopDeadline) {
+                try { Thread.sleep(25); } catch (Exception ignored) {}
+            }
+            if (!"stopped".equals(tunState)) {
                 LogBus.add("警告: TUN 子进程 " + pid
-                        + " 优雅停 3 秒未退出, 杀进程兜底");
-                android.os.Process.killProcess(pid);
-                if (!waitTunProcessExit(pid, 2000)) {
-                    LogBus.add("警告: TUN 子进程 " + pid
-                            + " 杀后 2 秒仍在, 继续等 VPN 拆除");
-                }
+                        + " 优雅停 3 秒未确认停止, 杀进程兜底");
+            }
+            android.os.Process.killProcess(pid);
+            if (!waitTunProcessExit(pid, 2000)) {
+                LogBus.add("警告: TUN 子进程 " + pid
+                        + " 杀后 2 秒仍在, 继续等 VPN 拆除");
             }
             if (processNameOf(pid) == null) {
                 LogBus.add("旧 TUN 子进程已退出确认 (pid=" + pid
@@ -2742,22 +2773,24 @@ public class CoreService extends Service {
         } else {
             sendTunStop();
         }
-        // 等本 uid 旧 VPN 网络拆除再返回建新 TUN: fd 关闭后
+        // 等本层旧 VPN 网络拆除再返回建新 TUN: fd 关闭后
         // netd 侧 uid 路由规则未拆完就 establish 会 EPERM
-        // 拒写/旧路由截流。轮询最多 5 秒, 分身 VPN 不在
-        // 快照里不误等。超时仍在才警告继续 (不无限挂死)。
-        if (!vpnBefore.isEmpty()) {
+        // 拒写/旧路由截流。ownerUid 真机恒 -1, 快照含分身
+        // 层: 等快照变少一层即本层已拆 (vpnDismantled),
+        // 不等全空。子进程本就没活着时本层早已不在, 不等。
+        // 轮询最多 5 秒, 超时警告继续 (不无限挂死)。
+        if (tunWasAlive && !vpnBefore.isEmpty()) {
             long w0 = System.currentTimeMillis();
             long deadline = w0 + 5000;
+            int leftSize = vpnBefore.size();
             while (System.currentTimeMillis() < deadline) {
                 java.util.Set<Network> now = vpnNetworks();
                 now.retainAll(vpnBefore);
-                if (now.isEmpty()) break;
+                leftSize = now.size();
+                if (vpnDismantled(vpnBefore.size(), leftSize)) break;
                 try { Thread.sleep(50); } catch (Exception ignored) {}
             }
-            java.util.Set<Network> left = vpnNetworks();
-            left.retainAll(vpnBefore);
-            LogBus.add(left.isEmpty()
+            LogBus.add(vpnDismantled(vpnBefore.size(), leftSize)
                     ? "旧 VPN 网络已拆除 (等了 "
                             + (System.currentTimeMillis() - w0) + "ms)"
                     : "警告: 旧 VPN 网络 5 秒未拆除, 继续建新 TUN");
@@ -2795,6 +2828,39 @@ public class CoreService extends Service {
         running = false;
         switchInProgress = false;
         releaseWakeLock();
+    }
+
+    // 后台停全部: stopAll 内等子进程退出+VPN 拆除数秒,
+    // 调用方多在主线程 (断开点击/广播回调), 同步跑必 ANR。
+    // stopping 期间主页忽略开关点击, 新启动 intent 排队
+    // 停完再发。重复调用只跑一轮。
+    private void stopAllAsync(boolean stopSelfAfter) {
+        synchronized (this) {
+            if (stopping) return;
+            stopping = true;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                stopAll();
+                if (stopSelfAfter) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf();
+                }
+            } finally {
+                Intent queued;
+                synchronized (this) {
+                    stopping = false;
+                    queued = pendingStartAfterStop;
+                    pendingStartAfterStop = null;
+                }
+                if (queued != null && !stopRequested) {
+                    try { startService(queued); }
+                    catch (Exception ignored) {}
+                }
+            }
+        }, "core-stop");
+        t.setDaemon(true);
+        t.start();
     }
 
     // geodata 共约 10MB, 不要每次启动/重启 Xray 都重写。

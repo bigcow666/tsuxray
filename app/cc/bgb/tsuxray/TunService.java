@@ -19,6 +19,7 @@ import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -109,13 +110,12 @@ public class TunService extends VpnService {
     // 系统按默认网自动判定, WiFi 自动连接/验证/默认网切换
     // 全归系统, App 不插手。核心 socket 靠 protect() 绕过
     // 本 VPN 接口走系统默认网 (常规 VPN 做法)。
-    // 双开例外 (2310, 真机定性): 先启动者上行 0、后启动
-    // 者上行丢包约 15%——protect 只能绕自己那层 TUN, 绕
-    // 不过先启动的那层 VPN, 与谁是分身谁是主系统无关,
-    // 只看启动顺序。故 establish 前检测: 已有另一层 VPN
-    // 存在 = 本实例是后启动者, 才 bindProcess +
-    // setUnderlying 到已验证物理网绕开; 先启动/单开保持
-    // 只读不钉, WiFi 自动连接归系统 (2250 真机已验)。
+    // 不钉网铁律 (li 2027-01-02「不绑」定版): 双开/单开/集成
+    // 一律不 bindProcess/setUnderlying/bindSocket 钉物理网,
+    // 无例外。环端口 socket 在分身被 netd 拒写 (EPERM) 由核心
+    // 降级系统端口解决 (relay ring.go), 不靠绑网; renew 关时
+    // 核心根本不用环。旧双开后启绑网代码已删, 只剩清残钉
+    // (bindProcessToNetwork(null)/setUnderlyingNetworks(null))。
     // 普通节点出站 socket 在 Xray 子进程, 不在本进程覆
     // 盖内, 行为不变。
     // 这里只被动读: registerNetworkCallback 是监听不是
@@ -131,32 +131,9 @@ public class TunService extends VpnService {
     // caps 回调触发重读的节流时刻: 非观察蜂窝 caps 高频
     // 更新不能每次全量扫描 (发热守卫)。
     private volatile long lastCapsRescanMs = 0;
-    // 双开后启动绑定模式: establish 前判定一次, 会话内不
-    // 翻转 (先启动者后来被另一层顶上时, 后来者自己会绑,
-    // 本实例保持只读正是上行 0 的那侧)。boundNetwork 是
-    // 已绑物理网; wifiYielding 记录正为未验证 WiFi 让路,
-    // 防日志刷屏。
-    private volatile boolean dualBindMode = false;
-    private volatile boolean dualRebuildDone = false;
-    // 双开内部分开: 绑定侧实际 TUN 内层地址 (与只读侧错开,
-    // 同节点同默认 10.9.0.2 时服务端 hub 按内层地址分发回包,
-    // 同址会互抢路由)。establish 时定, 配置 tun-addr 同步改。
+    // 身份定址实际/请求内层地址 (包名xuserId, establish 时定)。
     private volatile String effectiveTunAddr = null;
     private volatile String requestedTunAddr = null;
-    private volatile String dualBindReason = "";
-    private volatile Network boundNetwork = null;
-    // 残钉清绑令牌: 只清本会话 (token+pid) 绑的, 旧会话迟到
-    // 清理不误清新会话/对方 (对方进程绑定本就清不到, 这里防
-    // 本进程旧线程)。
-    private volatile long boundToken = 0;
-    private volatile boolean wifiYielding = false;
-    // 让路起始时刻: 未验证 WiFi 久不验证 (死候选/门户页)
-    // 时不能无限期解绑丢上行, 超时回绑蜂窝; WiFi 后来真
-    // 验证了 caps 回调会再绑 WiFi, 两向都通。
-    private volatile long wifiYieldingSinceMs = 0;
-    // 让路已超时回绑蜂窝的闩锁: 同一未验证候选还在时不
-    // 再反复解绑/回绑; 候选消失或验证后清闩锁。
-    private volatile boolean wifiYieldTimedOut = false;
     private volatile long protectFailCount = 0;
     private volatile long lastProtectFailLogMs = 0;
 
@@ -285,14 +262,14 @@ public class TunService extends VpnService {
     // 全不 bindProcess/setUnderlying/bindSocket 钉物理网,
     // 核心 socket 只 protect() 绕本 VPN 跟随系统默认网,
     // 对齐 v2rayNG 双开不钉。旧后启钉网切空间回来仍连接
-    // 中, 嵌套截获假设无日志直证。身份定址保留。迟判定
-    // 转绑定/延迟重建同受此判定门控, 永不翻转 dualBindMode。
+    // 中, 嵌套截获假设无日志直证。身份定址保留。3910 环
+    // socket 绑网例外已被 li「不绑」否决删除, 此判定恒
+    // false 只作单测守卫, 无活绑网路径。
     static boolean shouldBindPhysical(boolean integrated,
                                       boolean otherVpnPresent) {
         return false;
     }
 
-    private volatile int otherVpnOwnerUid = -1;
     private boolean scanOtherVpn(ConnectivityManager cm) {
         if (cm == null) return false;
         try {
@@ -308,13 +285,6 @@ public class TunService extends VpnService {
                     if (owner > 0 && owner == Process.myUid()) {
                         continue;
                     }
-                    otherVpnOwnerUid = owner;
-                    dualBindReason = "另一层 VPN 已存在 (ownerUid="
-                            + owner + ", 本进程 uid="
-                            + Process.myUid() + ")";
-                } else {
-                    dualBindReason = "另一层 VPN 已存在"
-                            + " (低版本读不到 ownerUid)";
                 }
                 return true;
             }
@@ -353,86 +323,14 @@ public class TunService extends VpnService {
     }
 
 
-    private boolean isCellular(ConnectivityManager cm, Network net) {
-        if (cm == null || net == null) return false;
-        try {
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            return caps != null && caps.hasTransport(
-                    NetworkCapabilities.TRANSPORT_CELLULAR);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private void unbindDual(ConnectivityManager cm) {
-        unbindDual(cm, token);
-    }
-    private void unbindDual(ConnectivityManager cm, long sessionToken) {
-        // 令牌守卫: 旧会话迟到回调/清理线程不误清新会话绑定。
-        // 但当前会话 (sessionToken==token) 清上一会话残钉必须
-        // 放行 (3838): establish 开头 token 已是新会话、
-        // boundToken 是旧会话, 旧守卫直接返回不清残钉。
-        // boundToken=0 是残钉, 允许清。
-        if (boundToken != 0 && boundToken != sessionToken
-                && sessionToken != token) return;
+    // 只清残钉: 解掉本进程可能残留的旧版绑定与 underlying
+    // 声明 (null=系统自动判定), 绝不钉新网。
+    private void clearStalePin(ConnectivityManager cm) {
+        if (cm == null) return;
         try { cm.bindProcessToNetwork(null); }
         catch (Exception ignored) {}
         try { setUnderlyingNetworks(null); }
         catch (Exception ignored) {}
-        boundNetwork = null;
-        boundToken = 0;
-    }
-
-    // 仅双开后启动者调用: 绑物理网绕开先启动那层 (已验证
-    // 优先, 无已验证回退未验证也绑, 3838)。
-    // 不再 WiFi 让路解绑: 已绑蜂窝而未验证 WiFi 出现时旧
-    // 逻辑解绑等验证最长 8 秒, 这段上行嵌套真丢 (分身
-    // 90%); 让路只在有已验证替代网时才换绑, 未验证候选
-    // 不解绑裸奔。WiFi 真验证后 best 切 WiFi 正常换绑。
-    private void applyDualBind(ConnectivityManager cm, Network best,
-                               long sessionToken) {
-        if (cm == null || !dualBindMode) return;
-        wifiYielding = false;
-        wifiYieldingSinceMs = 0;
-        wifiYieldTimedOut = false;
-        if (best == null) {
-            // 无网必解绑 (含 boundNetwork 跟踪为 null 时的
-            // 残钉), 日志只在真解过绑时打防刷屏。
-            boolean wasBound = boundNetwork != null;
-            unbindDual(cm, sessionToken);
-            if (wasBound) {
-                log("双开后启动绑定: 无物理网 (含未验证), 已解绑",
-                        sessionToken);
-            }
-            return;
-        }
-        if (best.equals(boundNetwork)) return;
-        try {
-            boolean ok = cm.bindProcessToNetwork(best);
-            // 3300-dual 验证: bind 返回 true 不等于进程真绑上,
-            // 读回 boundNetwork 核对, 不符重试一次。双开无效
-            // 时日志能定性是没绑/绑错/绑上仍丢。
-            if (ok && !best.equals(cm.getBoundNetworkForProcess())) {
-                ok = cm.bindProcessToNetwork(best)
-                        && best.equals(cm.getBoundNetworkForProcess());
-            }
-            try {
-                // 绑蜂窝只绑进程不声明 underlying=蜂窝: 声明
-                // 底层蜂窝会压 WiFi 自动连 (审查3); WiFi 才声明。
-                setUnderlyingNetworks(isCellular(cm, best)
-                        ? null : new Network[]{best});
-            } catch (Exception ignored) {}
-            boundNetwork = ok ? best : null;
-            boundToken = ok ? sessionToken : 0;
-            log("双开后启动绑定: " + dualBindReason + ", 已绑"
-                    + "物理网 " + describeNetwork(cm, best)
-                    + (ok ? " (已验证 boundNetwork)" : " (bindProcess 未生效)"),
-                    sessionToken);
-        } catch (Exception e) {
-            boundNetwork = null;
-            log("双开后启动绑定失败: " + e
-                    + ", 后启动者上行可能丢包", sessionToken);
-        }
     }
 
     // 只读刷新观察状态: initial=true 是启动时首次读 (读不
@@ -443,19 +341,9 @@ public class TunService extends VpnService {
     private synchronized void observePhysicalNetwork(long sessionToken,
                                                      boolean initial) {
         ConnectivityManager cm = connectivityManager();
-        if (initial && cm != null && !dualBindMode) {
-            try { cm.bindProcessToNetwork(null); }
-            catch (Exception ignored) {}
-            try { setUnderlyingNetworks(null); }
-            catch (Exception ignored) {}
-        }
-        // 双开模式未验证物理网也算可用绑定目标 (3838),
-        // 只读模式仍只认已验证不误报出口。
-        Network best = bestPhysicalNetwork(cm, dualBindMode);
+        if (initial) clearStalePin(cm);
+        Network best = bestPhysicalNetwork(cm, false);
         if (best != null && best.equals(observedPhysicalNetwork)) {
-            // 观察未变也要补绑: establish 前后读到同一张网
-            // 时靠这里生效。
-            applyDualBind(cm, best, sessionToken);
             return;
         }
         long now = System.currentTimeMillis();
@@ -479,7 +367,6 @@ public class TunService extends VpnService {
                         + " 可见或未验证), 出口跟随系统默认网",
                         sessionToken);
             }
-            applyDualBind(cm, null, sessionToken);
             return;
         }
         observedPhysicalNetwork = best;
@@ -489,11 +376,8 @@ public class TunService extends VpnService {
                 + (initial ? " (启动读取)"
                         : " (网络切换, 距上次变化 "
                                 + sinceObservedSec + " 秒)")
-                + (dualBindMode
-                        ? ", 双开后启动模式绑此物理网"
-                        : ", 出口跟随系统默认网, 不钉网络"),
+                + ", 出口跟随系统默认网, 不钉网络",
                 sessionToken);
-        applyDualBind(cm, best, sessionToken);
     }
 
     private void registerNetworkObserver(final long sessionToken) {
@@ -546,15 +430,6 @@ public class TunService extends VpnService {
                                     return;
                                 }
                             } else if (!validated) {
-                                // 双开绑蜂窝时未验证 WiFi 出现
-                                // 要触发让路检查; 其余未验证
-                                // caps 更新不扫 (发热守卫)。
-                                if (dualBindMode && caps != null
-                                        && caps.hasTransport(
-                                                NetworkCapabilities
-                                                    .TRANSPORT_WIFI)) {
-                                    observePhysicalNetwork(token, false);
-                                }
                                 return;
                             } else if (observed != null
                                     && !caps.hasTransport(
@@ -588,61 +463,16 @@ public class TunService extends VpnService {
             catch (Exception ignored) {}
         }
         networkCallback = null;
-        // 只清不钉: 解掉本进程可能残留的旧版绑定与 underlying
-        // 声明 (null=系统自动判定底层), 停 TUN 后不留残钉。
-        if (cm != null) {
-            try { cm.bindProcessToNetwork(null); }
-            catch (Exception ignored) {}
-        }
-        try { setUnderlyingNetworks(null); }
-        catch (Exception ignored) {}
+        clearStalePin(cm);
         observedPhysicalNetwork = null;
         observedPhysicalDesc = null;
         observedSinceMs = 0;
-        boundNetwork = null;
-        // 同步重置 boundToken (3838): 只清实际绑定不重置令
-        // 牌, 下会话 establish 清残钉会被旧令牌守卫挡住。
-        boundToken = 0;
-        wifiYielding = false;
-        wifiYieldingSinceMs = 0;
-        wifiYieldTimedOut = false;
-        dualBindMode = false;
-        dualRebuildDone = false;
-        dualBindReason = "";
     }
 
     // protect 包装: 失败限频打日志并计数, 带当前观察网络与
     // 距变化秒数区分启动/切换窗口瞬时失败与持续失败 (分身
     // 双开 EPERM 判读靠这个)。返回值原样给核心, 行为不变。
-    private volatile long bindSocketFailCount = 0;
     private boolean protectWithLog(int fd, long sessionToken) {
-        // 双开每 socket 先 bindSocket 绑物理网再 protect
-        // (3838): protect 只绕自己那层 TUN, 绕不过先启动
-        // 那层; 进程绑定只影响新 socket 且时机可能晚于核心
-        // 建 socket。逐 socket 绑不依赖进程绑定时机, 探活
-        // 新 path/重连 socket 同样生效。fd 是 int, 经
-        // ParcelFileDescriptor.fromFd dup 后 bindSocket:
-        // dup 与原 fd 同一 socket, 绑 dup 即绑原 socket,
-        // 关 dup 不关原 fd。
-        Network bound = boundNetwork;
-        if (dualBindMode && bound != null) {
-            ParcelFileDescriptor dup = null;
-            try {
-                dup = ParcelFileDescriptor.fromFd(fd);
-                bound.bindSocket(dup.getFileDescriptor());
-            } catch (Exception e) {
-                long count = ++bindSocketFailCount;
-                if (count == 1 || count % 100 == 0) {
-                    log("双开 bindSocket 失败: 累计 " + count
-                            + " 次, " + e
-                            + ", 仍 protect 继续", sessionToken);
-                }
-            } finally {
-                if (dup != null) {
-                    try { dup.close(); } catch (Exception ignored) {}
-                }
-            }
-        }
         boolean ok = protect(fd);
         if (!ok) {
             long count = ++protectFailCount;
@@ -926,43 +756,19 @@ public class TunService extends VpnService {
         Builder builder = new Builder();
         builder.setSession("TsuXray");
         builder.setMtu(mtu);
-        // establish 前判定双开后启动: 已有另一层 VPN 才绑
-        // 物理网绕开; 先启动/单开不声明 underlying, 底层
-        // 由系统按默认网自动判定, WiFi 自动连接归系统。
-        // 实际绑定在 observePhysicalNetwork(initial) 里做
-        // (establish 后、核心启动前), 这里只判定+打日志。
+        // establish 前只读扫描: 清残钉、打网络清单、记另一层
+        // VPN 是否存在 (日志判读用)。不钉网: 底层由系统按
+        // 默认网自动判定, 核心 socket 只 protect。
         ConnectivityManager cm = connectivityManager();
-        {
-            // 先清上一会话残钉再判定: boundNetwork 跟踪重置
-            // 不等于实际解绑, 残钉会让只读侧继续钉旧网。
-            if (cm != null) unbindDual(cm, sessionToken);
-            log("网络清单(scan): " + networkInventory(cm)
-                    + ", 本进程 uid=" + Process.myUid(), sessionToken);
-            boolean otherVpn = scanOtherVpn(cm);
-            dualBindMode = shouldBindPhysical(integrated, otherVpn);
-            // 不再睡 150ms 复扫等对方 establish 进列表:
-            // establish 后立即复扫 + 1.5 秒后重建判定 (见下)
-            // 已覆盖同时启动竞态, 这 150ms 只拖每次单开启动。
-            boundNetwork = null;
-            boundToken = 0;
-            wifiYielding = false;
-            wifiYieldingSinceMs = 0;
-            wifiYieldTimedOut = false;
-            Network physical = bestPhysicalNetwork(cm, dualBindMode);
-            log(dualBindMode
-                    ? "VPN 底层网络: 双开后启动 ("
-                            + dualBindReason
-                            + "), 绑物理网绕开先启动那层"
-                            + "; 已验证优先, 未验证也绑; 当前观察: "
-                            + (physical != null
-                                    ? describeNetwork(cm, physical)
-                                    : "无物理网络") + ")"
-                    : "VPN 底层网络: 跟随系统默认 (只读观察: "
-                            + (physical != null
-                                    ? describeNetwork(cm, physical)
-                                    : "无已验证物理网络") + ")",
-                    sessionToken);
-        }
+        clearStalePin(cm);
+        log("网络清单(scan): " + networkInventory(cm)
+                + ", 本进程 uid=" + Process.myUid(), sessionToken);
+        boolean otherVpn = scanOtherVpn(cm);
+        Network physical = bestPhysicalNetwork(cm, false);
+        log("VPN 底层网络: 跟随系统默认, 不钉网络 (另一层 VPN "
+                + (otherVpn ? "已存在" : "无") + "; 只读观察: "
+                + (physical != null ? describeNetwork(cm, physical)
+                        : "无已验证物理网络") + ")", sessionToken);
         // 双开内部分开 (同节点双开): 绑定侧内层地址末段 +1
         // 与只读侧错开。会话/源端口/paths 本就是两进程各自
         // 独立握手独立 socket, 唯一共享冲突是内层地址: 服务端
@@ -1076,102 +882,7 @@ public class TunService extends VpnService {
             }
         }
         ParcelFileDescriptor fd = builder.establish();
-        // 同时启动竞态: 两侧都在对方 establish 前扫到无
-        // VPN 时双双只读, 后启动者上行照样丢。establish
-        // 后复扫一次 (ownerUid 排除自己): 发现另一层就
-        // 转双开绑定; 对方更晚启动时它自己会扫到并绑,
-        // 本侧保持只读。两侧同理, 不分主系统/分身。
-        if (fd != null && !dualBindMode && shouldBindPhysical(integrated, true) && scanOtherVpn(cm)) {
-            // 同时启动原子判定: 跨主系统/分身无共享文件锁
-            // (各自沙盒), 用系统 VPN 列表+ownerUid 定序:
-            // uid 大者绑、uid 小者只读, 两侧算出同一结论,
-            // 不双绑不双不绑。先启后启的正常顺序在
-            // establish 前已判定, 不走这里。
-            if (otherVpnOwnerUid > 0
-                    && otherVpnOwnerUid > Process.myUid()) {
-                log("VPN 底层网络: 同时启动定序, 对方 uid 大"
-                        + "由对方绑, 本侧只读", sessionToken);
-            } else {
-                dualBindMode = true;
-                log("VPN 底层网络: establish 后复扫发现另一层"
-                        + " VPN (同时启动定序本侧绑), 转双开"
-                        + "后启动绑定: " + dualBindReason,
-                        sessionToken);
-                // 3300-dual: 迟判定转绑定时 TUN 内层地址已定
-                // .2, 只绑物理不改址会与另一侧同址互抢回包
-                // (双开无效)。核心未启动, 关 TUN 重建一次:
-                // 重建走 establish 前判定, 内层错开 .3、配置
-                // tun-addr 同步、绑定在核心 socket 前生效。
-                // 只重建一次防循环 (dualRebuildDone 闩锁)。
-                if (integrated && !dualRebuildDone) {
-                    dualRebuildDone = true;
-                    try { fd.close(); } catch (Exception ignored) {}
-                    return establishTun(mtu, bypass, appMode,
-                            integrated, tunAddr, ipv6Tunnel,
-                            sessionToken);
-                }
-            }
-        }
-        if (fd != null && !dualBindMode && shouldBindPhysical(integrated, true)) {
-            // 对方 establish 晚于本侧复扫的窗口: 1.5 秒后再
-            // 扫一次, 发现另一层且定序归本侧才转绑定。
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                if (token == sessionToken && !dualBindMode
-                        && !dualRebuildDone
-                        && scanOtherVpn(connectivityManager())
-                        && !(otherVpnOwnerUid > 0
-                                && otherVpnOwnerUid
-                                        > Process.myUid())) {
-                    // 延迟命中整会话重建 (3838): 此时核心
-                    // 已启动、path socket 已创建、内层地址
-                    // 已定 .2, 只 bindProcess 救不回旧
-                    // socket 且同址互抢。停核心关 TUN 后
-                    // 重放本会话: establish 前判定双开,
-                    // 内层错开 .3、绑物理网后再起核心,
-                    // 与立即复扫重建路径统一。只重建一次。
-                    dualRebuildDone = true;
-                    log("VPN 底层网络: 延迟复扫发现另一层 VPN,"
-                            + " 整会话重建转双开后启动绑定: "
-                            + dualBindReason, sessionToken);
-                    rebuildDualSession(sessionToken);
-                }
-            }, 1500);
-        }
         return fd;
-    }
-
-    // 延迟复扫命中后的整会话重建 (3838): 工作线程停核心关
-    // TUN, 等集成启动线程退出 (防旧线程迟到 stopTun 误杀
-    // 新核心), 再按保存参数重放。stopTun 会注销观察并清
-    // dualRebuildDone, 重放前重新置闩防循环重建; token 不
-    // 变, CoreService 按 started 事件恢复状态。
-    private void rebuildDualSession(long sessionToken) {
-        Thread t = new Thread(() -> {
-            boolean wasIntegrated = integratedMode;
-            stopTun(sessionToken);
-            long deadline = System.currentTimeMillis() + 10000;
-            while (integratedStarting
-                    && System.currentTimeMillis() < deadline) {
-                try { Thread.sleep(100); } catch (Exception ignored) {}
-            }
-            if (token != sessionToken) return;
-            dualRebuildDone = true;
-            log("双开延迟重建: 旧会话已停, 按双开后启动重建"
-                    + " (内层错开 .3, 绑物理网后起核心)",
-                    sessionToken);
-            if (wasIntegrated) {
-                startTunIntegrated(
-                        lastConfigFile == null ? "config.toml"
-                                : lastConfigFile,
-                        lastBypass, lastAppMode, lastTunAddr,
-                        lastIpv6Tunnel, sessionToken);
-            } else if (lastPort > 0) {
-                startTun(lastPort, lastBypass, lastAppMode,
-                        sessionToken);
-            }
-        }, "dual-rebuild");
-        t.setDaemon(true);
-        t.start();
     }
 
     private synchronized void startTun(int port, String bypass, int appMode,
@@ -1530,6 +1241,10 @@ public class TunService extends VpnService {
     private final java.util.ArrayDeque<String> heldLogLines =
             new java.util.ArrayDeque<>();
     private BroadcastReceiver screenReceiver;
+    // 熄屏时刻 (elapsedRealtime, 3913 唤醒旧流清理): SCREEN_OFF
+    // 记、唤醒判 WakeClearPolicy 后清零防 SCREEN_ON/USER_PRESENT
+    // 双触发。各身份各进程各记各的, 分身互不影响。
+    private volatile long screenOffElapsedMs = 0;
     private volatile long coreEventGen = -1;
     private volatile Thread coreEventThread;
 
@@ -1606,32 +1321,59 @@ public class TunService extends VpnService {
         t.setDaemon(true);
         t.start();
         // 亮屏立刻补查: 熄屏攒的日志刷出 + 核心存活复查,
-        // 熄屏判死不拖到下一个心跳周期之后。
+        // 熄屏判死不拖到下一个心跳周期之后。3913: 同一
+        // receiver 兼记熄屏/唤醒, 真熄屏后唤醒通知核心清
+        // 长闲置旧流 (WakeClearPolicy, 事件驱动零常驻)。
         try {
             screenReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent i) {
+                    String action = i == null ? null : i.getAction();
+                    if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        screenOffElapsedMs =
+                                SystemClock.elapsedRealtime();
+                        return;
+                    }
+                    boolean wake = Intent.ACTION_SCREEN_ON
+                            .equals(action)
+                            || Intent.ACTION_USER_PRESENT
+                            .equals(action);
                     // 3853: 解锁刷 held 日志 (上限 500 行) 不在
                     // :tun 主线程 receiver 里做, 与解锁首包抢
                     // 主线程; 入核心事件队列由工作线程整批刷
                     // 出+补查, 与 logbatch/状态事件同序处理。
                     // 非 logbatch 类, 队列满时挤掉最旧普通日志
-                    // 保它 (见 onEvent)。
-                    String[] e = {"flush-held", "",
-                            String.valueOf(gen)};
-                    if (!coreEventQueue.offer(e)) {
-                        for (String[] q : coreEventQueue) {
-                            if ("logbatch".equals(q[0])) {
-                                coreEventQueue.remove(q);
-                                break;
+                    // 保它 (见 onEvent)。唤醒清旧流同入队列,
+                    // 工作线程调核心, 不堵解锁首包。
+                    java.util.List<String[]> events =
+                            new java.util.ArrayList<>();
+                    if (wake && WakeClearPolicy.shouldClear(
+                            screenOffElapsedMs,
+                            SystemClock.elapsedRealtime())) {
+                        events.add(new String[]{"clear-stale", "",
+                                String.valueOf(gen)});
+                    }
+                    if (wake) screenOffElapsedMs = 0;
+                    events.add(new String[]{"flush-held", "",
+                            String.valueOf(gen)});
+                    for (String[] e : events) {
+                        if (!coreEventQueue.offer(e)) {
+                            for (String[] q : coreEventQueue) {
+                                if ("logbatch".equals(q[0])) {
+                                    coreEventQueue.remove(q);
+                                    break;
+                                }
                             }
+                            coreEventQueue.offer(e);
                         }
-                        coreEventQueue.offer(e);
                     }
                 }
             };
-            registerReceiver(screenReceiver,
-                    new IntentFilter(Intent.ACTION_USER_PRESENT));
+            IntentFilter screenFilter = new IntentFilter();
+            screenFilter.addAction(Intent.ACTION_USER_PRESENT);
+            screenFilter.addAction(Intent.ACTION_SCREEN_ON);
+            screenFilter.addAction(Intent.ACTION_SCREEN_OFF);
+            registerReceiver(screenReceiver, screenFilter);
         } catch (Exception ignored) {}
     }
 
@@ -1655,13 +1397,35 @@ public class TunService extends VpnService {
         }
         // 状态事件即时: 先刷熄屏攒的日志保顺序, 再广播状态。
         flushHeldLogs(sessionToken);
-        if ("flush-held".equals(kind)) {
+        if ("clear-stale".equals(kind)) {
+            // 3913 熄屏唤醒: 只清长闲置流 (核心按闲置门槛判,
+            // 活跃流不动), 全部应用非只 TG; 与切连接网络
+            // 开关独立。旧核心无此符号时 catch 不拦。
+            try {
+                long cleared = Mobile.clearStaleFlows(
+                        WakeClearPolicy.IDLE_SECONDS);
+                log("旧流清理(熄屏唤醒): 清出 " + cleared
+                        + " 条长闲置流/放置 (闲置>="
+                        + WakeClearPolicy.IDLE_SECONDS
+                        + "s, 活跃流不动)", sessionToken);
+            } catch (Throwable e) {
+                log("旧流清理(熄屏唤醒) 核心不支持: " + e,
+                        sessionToken);
+            }
+            checkCoreAlive(sessionToken);
+        } else if ("flush-held".equals(kind)) {
             // 解锁: held 已在上面整批刷出, 再补查存活 (原
             // receiver 主线程的 flush+check, 现工作线程同序)。
             checkCoreAlive(sessionToken);
         } else if ("tunnel-up".equals(kind)) {
             drainMobileLogs(sessionToken);
             log("核心事件: tunnel-up", sessionToken);
+            // 状态直达主进程 (复用 transport-udp 通道): 此前只
+            // 打日志, 主页「隧道连接中」靠 logbatch 里的
+            // "tunnel up" 行翻 UDP; 熄屏攒批/队列满挤掉
+            // logbatch 时该行丢失, 数据面活着 (TG 偶通) 状态
+            // 却永远连接中 (2027-01-02 双开切节点实测)。
+            event("transport-udp", "tunnel up", sessionToken);
         } else if ("core-ended".equals(kind)) {
             if (integratedStarted && !integratedStopping) {
                 onCoreDead(sessionToken,

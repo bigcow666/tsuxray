@@ -15,10 +15,11 @@ import java.util.Map;
 /** 临时监控: 按需10秒采样, 空闲不轮询。进程/线程CPU(%单核)+tun流量。 */
 public final class Diagnostics {
     /** 内部版本号: 10秒监控按钮与监控日志统一带它, 便于区分
-     *  同为 0.2.0.9 的包 (内部标记 3904)。改内部号时只改这一处。 */
-    public static final String INTERNAL_BUILD = "3904";
+     *  同为 0.2.1.0 的包 (内部标记 3913)。改内部号时只改这一处;
+     *  每打一包内部号 +1 不复用 (li 2027-01-02 定)。 */
+    public static final String INTERNAL_BUILD = "3913";
     /** 隧道核心版本: 升核心时只改这一处, 各处文案引用它。 */
-    public static final String CORE_VERSION = "314.03";
+    public static final String CORE_VERSION = "314.75";
 
     private Diagnostics() {}
 

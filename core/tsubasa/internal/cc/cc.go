@@ -351,7 +351,7 @@ func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time, kind Kind, asks
 		e.tags[int(t.n)&(len(e.tags)-1)] = t
 	}
 	if phase == crPhase {
-		r.cr.sent += float64(bytes)
+		r.cr.last = ctr
 	}
 	if !filler {
 		// A filler takes none of the path's window: an end that only
@@ -518,7 +518,6 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			}
 			rs.out = least + sample.Queue
 			rs.queue = sample.Queue
-			r.crRTT(rs.out)
 		}
 		si.told = true
 	}
@@ -528,6 +527,9 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		// known, so it says nothing about rate or loss -- and the counts are
 		// unsigned: their differences would wrap.
 		return sample
+	}
+	if rs.out > 0 {
+		r.crReport(rs.out, a.Bytes, a.RecvAt)
 	}
 	if si != nil {
 		if g := e.tagOf(si.tag); g != nil {
@@ -708,6 +710,8 @@ func (e *Estimator) span(a Ack) (own float64, tooLong uint64) {
 			r.crFate(in, k.bytes-in)
 		}
 	}
+	r.cr.told = a.Ctr
+	r.crJudge()
 	return own, tooLong
 }
 
